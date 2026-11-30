@@ -618,6 +618,13 @@ type ModelPref struct {
 	// Tier is the model's own speed, as SetModelTier: "" usual, "priority"
 	// or "ultrafast".
 	Tier *string `json:"tier,omitempty"`
+	// Override is the reasoning levels the model takes, in place of its
+	// vendor's list's (#8107), as `magpie model spec --reasoning-override`
+	// takes them: none gives the vendor's back
+	Override *[]string `json:"override,omitempty"`
+	// FastOffered, set, is SetModelFastOffered's word: true for a model
+	// that serves Fast though its vendor's list offers no tier
+	FastOffered *bool `json:"fastOffered,omitempty"`
 }
 
 // SetModelPrefs makes the changes to a provider's models, by model id, as
@@ -634,6 +641,17 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 	err := func() error {
 		for _, model := range slices.Sorted(maps.Keys(prefs)) {
 			m, ref := prefs[model], pid+"/"+model
+			// the levels it takes first: those it keeps are of them
+			if m.Override != nil {
+				if err := set(setModelEffortOverride(ref, *m.Override)); err != nil {
+					return err
+				}
+			}
+			if m.FastOffered != nil {
+				if err := set(setModelFastOffered(ref, *m.FastOffered)); err != nil {
+					return err
+				}
+			}
 			if m.Name != nil {
 				if err := set(setModelName(ref, *m.Name)); err != nil {
 					return err
@@ -1220,8 +1238,13 @@ func ServesModel(p Provider, model string) bool { return p.serves(model) }
 // vendor's name, and what a reply says answered is compared with it, so a
 // model asked for by the name the vendor serves it under is not read as
 // another one.
+//
+// A relay's effort family offered as one model (effort_variants.go) is
+// asked for by the id of its default effort, as a request with no effort
+// is (Provider.SentIDAt): the Test button and the key check try the id the
+// relay lists.
 func UpstreamName(p Provider, model string) string {
-	return UpstreamNameIn(settings.Load().Wires(), p.ID, model)
+	return UpstreamNameAsIn(settings.Load().Wires(), p.ID, model, p.SentIDAt(model, ""))
 }
 
 // UpstreamNameIn is UpstreamName over a settings' ModelWires already read,
@@ -1317,6 +1340,11 @@ func SentNameOnIn(wires map[string]string, pid, account, model, effort string) s
 		if own := modelIDsOf(pid).ownOf(model); own != model {
 			return UpstreamNameAsIn(wires, pid, own, antigravitySentID(account, own, effort))
 		}
+	}
+	if account != "antigravity" {
+		// a relay's effort family goes out as the id of the effort sent
+		// (effort_variants.go), as the gateway asked for it
+		return UpstreamNameAsIn(wires, pid, model, SentIDOf(pid, model, effort))
 	}
 	return UpstreamNameAsIn(wires, pid, model, antigravitySentID(account, model, effort))
 }

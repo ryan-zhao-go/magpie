@@ -206,8 +206,8 @@ func autoSeerNote(see string) string {
 
 // AutoVision is the model magpie picks to describe images when the
 // Settings name none: a small model that sees, of the models the user
-// enabled on the providers switched on (smallModel) — a
-// Claude account's, a Codex account's, the cheapest of an API key's,
+// enabled on the providers switched on (smallModel) — the provider it is
+// held to's (heldPick, auto_picks.go), a Claude account's, a Codex account's, the cheapest of an API key's,
 // another account's. One with allowance left goes before one whose every
 // account or key is out of it (smallReady), whatever their order: the
 // one out is picked only when every model that sees is, so that agents
@@ -221,10 +221,13 @@ func AutoVision() string {
 
 // autoVision is AutoVision's pick, and whether it has allowance left.
 func autoVision() (string, bool) {
-	if r := seersRanked(nil); len(r) > 0 {
-		return r[0].model, r[0].ready
+	held := heldPick(slotVision)
+	r := seersRankedHeld(nil, held)
+	if len(r) == 0 {
+		return "", false
 	}
-	return "", false
+	settlePick(slotVision, held, slices.ContainsFunc(r, func(s rankedSeer) bool { return providerOfRef(s.model) == held }), providerOfRef(r[0].model))
+	return r[0].model, r[0].ready
 }
 
 // rankedSeer is a model seersRanked names, and whether it has allowance.
@@ -240,8 +243,17 @@ type rankedSeer struct {
 // passed over for the provider's next one (the describers a failed
 // description already asked, describeWith).
 func seersRanked(skip func(string) bool) []rankedSeer {
+	return seersRankedHeld(skip, heldPick(slotVision))
+}
+
+// seersRankedHeld is seersRanked with held, the provider Image
+// recognition's Automatic pick is held to (heldPick), before every other
+// of its readiness: a Claude account added later doesn't take it over.
+func seersRankedHeld(skip func(string) bool, held string) []rankedSeer {
 	tier := func(p provider.Provider) int {
 		switch {
+		case held != "" && p.ID == held:
+			return -1
 		case p.Account != nil && p.Account.Agent == "claude":
 			return 0
 		case p.Account != nil && p.Account.Agent == "codex":
@@ -398,6 +410,35 @@ func dataURLBytes(src string) ([]byte, bool) {
 	return nil, false
 }
 
+// descriptionsOut counts the descriptions of every Server still being made,
+// for the tests to wait on: one goes on after the request that asked for
+// it ends, and records its own call when it stops (#6487). A count and a
+// channel rather than a WaitGroup: a wait that gave up is still out when
+// the next description begins.
+var descriptionsOut struct {
+	sync.Mutex
+	n    int
+	idle chan struct{} // closed once none is out; nil before the first
+}
+
+func describingBegan() {
+	descriptionsOut.Lock()
+	if descriptionsOut.n == 0 {
+		descriptionsOut.idle = make(chan struct{})
+	}
+	descriptionsOut.n++
+	descriptionsOut.Unlock()
+}
+
+func describingEnded() {
+	descriptionsOut.Lock()
+	descriptionsOut.n--
+	if descriptionsOut.n == 0 {
+		close(descriptionsOut.idle)
+	}
+	descriptionsOut.Unlock()
+}
+
 // describe is what model says of the image at src, asked once for each
 // image: a request that sends it again, or sends it while it is being
 // described, is given the same description. by is the model that
@@ -440,7 +481,9 @@ func (s *Server) describeKeyed(ctx context.Context, model, src, key string) (tex
 		if persistent {
 			s.beginSightSave()
 		}
+		describingBegan()
 		go func() {
+			defer describingEnded()
 			if persistent {
 				defer s.endSightSave()
 			}

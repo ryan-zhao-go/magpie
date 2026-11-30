@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexcat"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
@@ -228,8 +229,9 @@ func parseLogins(b []byte) ([]savedLogin, error) {
 	// signed in before is left out, and gone from the file at its next write
 	out = slices.DeleteFunc(out, func(l savedLogin) bool { return l.Agent == "dimagent" })
 	for i := range out {
-		// a Max 20x saved before it was named Ultra
-		if out[i].Agent == "claude" && out[i].Plan == "max" {
+		// a Max 20x saved before it was named Ultra, and a Pro account
+		// saved before its tier said it was upgraded (claudePlanShown)
+		if out[i].Agent == "claude" && (out[i].Plan == "max" || out[i].Plan == "pro") {
 			if c, ok := parseClaudeCredentials(out[i].Auth); ok {
 				var acct map[string]any
 				_ = json.Unmarshal(out[i].Profile, &acct)
@@ -915,6 +917,28 @@ func CodexSignInWho() string {
 	return l.User + "\x00" + l.Plan
 }
 
+// CodexSignInListed is the models the account Codex is signed in to listed
+// when magpie last asked for its list (KeepAccountsListed), and when that
+// was; ok is false while none is kept. The Codex app's list beside the
+// sign-in (gateway.CodexDesktopCatalog) is the same backend's list for the
+// same account, asked apart: one older than this that lacks a model this
+// has is asked for again, or the app's picker went without a model
+// magpie's own lists had (ANAGABRIELRLki on X: GPT-6.2 Astra).
+func CodexSignInListed() (ids []string, fetched time.Time, ok bool) {
+	l, found := liveLogin("codex")
+	if !found {
+		return nil, time.Time{}, false
+	}
+	ms, at, ok := catalog.Live(accountModels("codex", l.User))
+	if !ok {
+		return nil, time.Time{}, false
+	}
+	for _, m := range ms {
+		ids = append(ids, m.ID)
+	}
+	return ids, at, true
+}
+
 // codexLoginIn is the ChatGPT account Codex is signed in to in its folder
 // home, as Codex keeps it there (auth.json, or the keychain item named by
 // the folder).
@@ -1283,7 +1307,8 @@ func loginsNow(agent string) []Login {
 			if using {
 				auth = liveCodex
 			} else if home := codexHeldIn(l); home != "" {
-				if in, ok := codexLoginIn(home); ok {
+				// as long as there it is this account's workspace
+				if in, ok := codexLoginIn(home); ok && !codexOtherWorkspace(l, in.Auth) {
 					auth = in.Auth
 				}
 			}

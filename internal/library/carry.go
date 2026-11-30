@@ -36,6 +36,9 @@ type Bundle struct {
 	// Commands are nil in a bundle from a magpie before slash commands,
 	// as Subagents are: Put keeps this computer's.
 	Commands *[]*Command `json:"commands,omitempty"`
+	// Rules are nil in a bundle from a magpie before rules, as Subagents
+	// are: Put keeps this computer's.
+	Rules *[]*Rule `json:"rules,omitempty"`
 	// Hooks are nil in a bundle from a magpie before they were carried,
 	// as Subagents are: Put keeps this computer's. Applied.Hooks, the
 	// entries magpie wrote into each agent here, stays out.
@@ -61,6 +64,11 @@ type Bundle struct {
 	// (plugin_carry.go). nil in a bundle from a magpie before they were
 	// carried: Put keeps this computer's then.
 	Plugins *[]*CarriedPlugin `json:"plugins,omitempty"`
+	// NoAgents says the Library was told by a magpie whose page shows no
+	// agent (a container, a NAS, gateway mode; Shared): its skills and
+	// prompts are ticked for none there, and a magpie that takes them
+	// gives one ticked for none to the agents a new one goes to (Borrow).
+	NoAgents bool `json:"noAgents,omitempty"`
 }
 
 // CarriedSkill is a skill with its folder's files.
@@ -207,6 +215,7 @@ func Collect() (*Bundle, error) {
 		c.Skills, c.MCP = slices.Sorted(slices.Values(s.Skills)), slices.Sorted(slices.Values(s.MCP))
 		c.Agents = orNone(slices.Sorted(slices.Values(s.Agents)))
 		c.From = s.From.clone()
+		c.File, c.FileHash = "", "" // this computer's
 		subs = append(subs, &c)
 	}
 	b.Subagents = &subs
@@ -218,6 +227,14 @@ func Collect() (*Bundle, error) {
 		cmds = append(cmds, &x)
 	}
 	b.Commands = &cmds
+	rules := []*Rule{}
+	for _, r := range sorted(l.Rules, func(r *Rule) string { return r.Name }) {
+		x := *r
+		x.Paths = slices.Clone(r.Paths)
+		x.Agents = orNone(slices.Sorted(slices.Values(r.Agents)))
+		rules = append(rules, &x)
+	}
+	b.Rules = &rules
 	hooks := []*Hook{}
 	for _, h := range sorted(l.Hooks, func(h *Hook) string { return h.Name }) {
 		if l.ownedPart(h.Bundle) {
@@ -251,9 +268,10 @@ func orNone(xs []string) []string {
 	return xs
 }
 
-// readSkills is each skill folder's files. Links in it, .git and what
-// isn't a plain file stay out. What goes is chosen smallest first across
-// every skill, so the text of them all comes before any big file.
+// readSkills is each skill folder's files, without installed dependencies,
+// bytecode, links, .git or non-plain files
+// Lock files stay so another computer can rebuild the dependencies
+// What goes is chosen smallest first across every skill
 func readSkills(dirs []string) []*CarriedSkill { return readSkillsMax(dirs, maxCarried, maxCarriedAll) }
 
 // readSkillsMax is readSkills with a file's and the whole's budget given.
@@ -270,6 +288,12 @@ func readSkillsMax(dirs []string, perFile, all int64) []*CarriedSkill {
 		out[i] = &CarriedSkill{Files: map[string][]byte{}}
 		filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
+				return nil
+			}
+			if p != dir && fromInstall(d.Name(), d.IsDir(), false) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if d.IsDir() {
@@ -401,6 +425,22 @@ func (b *Bundle) check() error {
 				return fmt.Errorf("the slash command %s twice", c.Name)
 			}
 			seen[c.Name] = true
+		}
+	}
+	if b.Rules != nil {
+		seen := map[string]bool{}
+		for _, r := range *b.Rules {
+			if r == nil {
+				return fmt.Errorf("an empty rule")
+			}
+			// the agents are left as they come, as a subagent's are
+			if !commandNameRe.MatchString(r.Name) {
+				return fmt.Errorf("the rule name %q", r.Name)
+			}
+			if seen[r.Name] {
+				return fmt.Errorf("the rule %s twice", r.Name)
+			}
+			seen[r.Name] = true
 		}
 	}
 	if b.Env != nil {
@@ -794,7 +834,17 @@ func Put(b *Bundle) (*Result, error) {
 				c := *s
 				c.Skills, c.MCP, c.Agents = slices.Clone(s.Skills), slices.Clone(s.MCP), slices.Clone(orNone(s.Agents))
 				c.From = s.From.clone()
+				// the file it is kept in here stays this computer's
+				c.File, c.FileHash = "", ""
+				if here := l.subagent(s.Name); here != nil {
+					c.File, c.FileHash = here.File, here.FileHash
+				}
 				subs = append(subs, &c)
+			}
+			for _, s := range l.Subagents {
+				if !slices.ContainsFunc(subs, func(c *Subagent) bool { return c.Name == s.Name }) {
+					dropSubagentFile(s)
+				}
 			}
 			l.Subagents = subs
 		}
@@ -813,6 +863,16 @@ func Put(b *Bundle) (*Result, error) {
 				cmds = append(cmds, &x)
 			}
 			l.Commands = cmds
+		}
+		// rules the same way: Applied.Rules decides
+		if b.Rules != nil {
+			rules := []*Rule{}
+			for _, r := range *b.Rules {
+				x := *r
+				x.Paths, x.Agents = slices.Clone(r.Paths), slices.Clone(orNone(r.Agents))
+				rules = append(rules, &x)
+			}
+			l.Rules = rules
 		}
 		// the same for hooks: Applied.Hooks decides, entry by entry,
 		// what magpie takes out of each agent's file here

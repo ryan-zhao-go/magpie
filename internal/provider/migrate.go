@@ -512,6 +512,16 @@ func setMigration(id string, f func(m *Migration)) error {
 	return writePrivate(migrationsPath(), append(b, '\n'))
 }
 
+// movesHost is the machine's (or pod's) name, which a moves lock names
+// beside its pid.
+var movesHost = func() string {
+	h, _ := os.Hostname()
+	if h == "" || strings.ContainsAny(h, " \t\n") {
+		return "-"
+	}
+	return h
+}()
+
 // lockMoves keeps two magpies (the app and a CLI, a dev build beside a
 // release) from moving at once.
 func lockMoves() (func(), error) {
@@ -522,14 +532,18 @@ func lockMoves() (func(), error) {
 	for range 2 {
 		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
-			fmt.Fprint(f, os.Getpid())
+			fmt.Fprint(f, os.Getpid(), " ", movesHost)
 			f.Close()
 			return func() { os.Remove(p) }, nil
 		}
 		// one left by a magpie that died moving (killed, or stopped
-		// mid-move) holds nothing
+		// mid-move) holds nothing. Its pid is asked after only where it
+		// is one: another pod's magpie on the same volume has pids of
+		// its own namespace, so its lock is judged by its age alone.
 		if b, rerr := os.ReadFile(p); rerr == nil {
-			if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid != os.Getpid() && !update.Alive(pid) {
+			f := strings.Fields(string(b))
+			here := len(f) == 1 || len(f) == 2 && f[1] == movesHost
+			if pid, perr := strconv.Atoi(strings.Join(f[:min(len(f), 1)], "")); perr == nil && here && pid != os.Getpid() && !update.Alive(pid) {
 				os.Remove(p)
 				continue
 			}
@@ -550,7 +564,13 @@ var (
 		// a git one is reinstalled from its own repository, where a bare
 		// name would replace either with <pkg>@latest
 		found, older := pkg, false
-		for _, e := range plugin.Load().Plugins {
+		// a list that can't be read is unknown: added to as empty, it
+		// was saved with this plugin alone, the user's others gone (#8183)
+		l, err := plugin.LoadNow()
+		if err != nil {
+			return err
+		}
+		for _, e := range l.Plugins {
 			if plugin.PackageName(e.Spec) != pkg {
 				continue
 			}
@@ -570,7 +590,6 @@ var (
 			found, older = e.Spec, !plugin.IsGit(e.Spec)
 			break
 		}
-		var err error
 		if older {
 			// npm's newest, which bun says why it won't install (a
 			// minimumReleaseAge), where bun's own latest is an older
@@ -657,7 +676,10 @@ func Adopt(ctx context.Context, id string) error {
 	if Moved(id) {
 		return nil
 	}
-	had := pluginListed(mv.pkg)
+	had, err := pluginListed(mv.pkg)
+	if err != nil {
+		return err
+	}
 	if err := installPlugin(ctx, mv.pkg, mv.min); err != nil {
 		return installFailed(mv.pkg, err)
 	}
@@ -697,7 +719,10 @@ func move(ctx context.Context, id string, mv *mover) (err error) {
 	if len(accts) == 0 {
 		return fmt.Errorf("no %s account to move", id)
 	}
-	had := pluginListed(mv.pkg)
+	had, err := pluginListed(mv.pkg)
+	if err != nil {
+		return err
+	}
 	// the user's own accounts: a package withdrawn for anyone new is
 	// still theirs (plugin.KeepWithdrawn)
 	if err := installPlugin(plugin.KeepWithdrawn(ctx), mv.pkg, mv.min); err != nil {
@@ -783,9 +808,15 @@ func refused(u *plugin.Usage) bool {
 	return u != nil && (u.SignIn == "expired" || u.SignIn == "" && signInGone.MatchString(u.Error))
 }
 
-// pluginListed is whether the package is in the plugin list already.
-func pluginListed(pkg string) bool {
-	return slices.ContainsFunc(plugin.Load().Plugins, func(e plugin.Entry) bool { return plugin.PackageName(e.Spec) == pkg })
+// pluginListed is whether the package is in the plugin list already, an
+// error when the list can't be read: taken as not, a failed move removed
+// the user's own plugin as one it had installed.
+func pluginListed(pkg string) (bool, error) {
+	l, err := plugin.LoadNow()
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(l.Plugins, func(e plugin.Entry) bool { return plugin.PackageName(e.Spec) == pkg }), nil
 }
 
 // keepOrder lists the accounts moved as the built-in had them: the one in

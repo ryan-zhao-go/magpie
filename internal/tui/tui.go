@@ -170,6 +170,9 @@ func Run(ready func()) error {
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	wait := serveGateway(ctx)
+	halt := func() { stop(); wait() }
+	serving.Store(&halt)
+	defer serving.Store(nil)
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	served := gw.here.Load()
 	stop()
@@ -482,6 +485,10 @@ func (m *model) openFieldPicker() {
 	items := a.Picks(f, m.values[m.row])
 	items = withCurrent(items, cur)
 	set := f.Set
+	// Codex's applies to moves a connected Codex, as on the Agents page
+	if f.Rewire != nil {
+		set = f.Rewire
+	}
 	label := a.Name + " · " + tr(f.Label)
 	m.pk = picker{
 		crumbs: []string{a.Name, tr(f.Label)},

@@ -25,6 +25,18 @@ package library
 //     user to type, which a listed skill can't be;
 //   - one the agent finds in ~/.agents/skills anyway.
 //
+// A skill the router lists is still the user's to type in Codex ($name),
+// Pi (/skill:name), Droid (/name) and DeepSeek Harness (/name) too: the
+// agent's folder is given a stub of it by that name (slashFor), whose
+// SKILL.md has its name and description and sends the agent to its own
+// SKILL.md, and is marked for the user to type alone, so the agent
+// offers it in its picker and keeps it out of the model's prompt. That
+// is only for the agents whose own loaders were read to do so
+// (slashAgent), and only where no agent that reads the folder too would
+// put a stub's description in its prompt. Claude Code's folder is read
+// by Crush, DevEco Code and Kimi Code, so its stubs are commands
+// (routerCommands) instead.
+//
 // And an agent whose folder can't take the router keeps every link
 // (routerWhy): one given copies (in WSL, or by the user's choice), Claude
 // Desktop (synced by syncDesktopSkills, never here), LiveAgent (which
@@ -44,6 +56,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/tidwall/jsonc"
 	"github.com/yetone/magpie/internal/edit"
@@ -67,9 +80,28 @@ const (
 	routerNone      = "none"      // its folder takes it, but no skill is listed there
 )
 
-// routerDescMax is the most a SKILL.md's description may be: Codex
-// refuses a skill whose description is longer.
+// routerDescMax is the most a SKILL.md's description may be: the Agent
+// Skills spec's 1024 characters, past which Codex refused the skill (its
+// loader's validate_len, counting chars().count(), until at least the
+// codex-core-skills split, #15749; its source of 2026-11-24 checks no
+// more). It is measured by descLen.
 const routerDescMax = 1024
+
+// descLen is s's length as routerDescMax is measured: in UTF-16 units,
+// which is Codex's count of characters for all but the characters past
+// U+FFFF (two each here), and the length an agent in JavaScript counts. A
+// byte count would take a CJK description as three times as long as it is
+// (niuniu_8964 on X: the router's description was cut at 1,021 characters).
+func descLen(s string) int {
+	n := 0
+	for _, r := range s {
+		n++
+		if r > 0xFFFF {
+			n++
+		}
+	}
+	return n
+}
 
 // SetSkillRouter turns the router on or off: on, each agent that can take
 // it is given magpie-skills in place of the links of the skills it lists;
@@ -162,10 +194,10 @@ func (l *Library) routedFor(t *Target, sharers []string, cp bool, inShared func(
 		// the agent's own skill by that name, or one blocked, stays as it
 		// is: the user settles it as with the router off
 		q := filepath.Join(t.Skills, s.Name)
-		if l.blockedSkills[realDir(q)] {
+		if l.blocked(q) {
 			continue
 		}
-		if _, err := os.Lstat(q); err == nil && !ours(q, s.Name) && realDir(q) != realDir(skillDir(s.Name)) {
+		if _, err := os.Lstat(q); err == nil && !ours(q, s.Name) && !routerOurs(q) && realDir(q) != realDir(skillDir(s.Name)) {
 			continue
 		}
 		out[s.Name] = true
@@ -176,7 +208,7 @@ func (l *Library) routedFor(t *Target, sharers []string, cp bool, inShared func(
 // placeRouter writes the router's folder for t's skills folder with the
 // skills routed, and its entry in the folder; with none routed, the entry
 // magpie made there goes, and its folder.
-func (l *Library) placeRouter(t *Target, routed map[string]bool, a *Applied, res *Result) {
+func (l *Library) placeRouter(t *Target, routed, slash map[string]bool, a *Applied, res *Result) {
 	id := t.Agent.ID
 	p := filepath.Join(t.Skills, RouterSkill)
 	dir := routerDir(t.Skills)
@@ -194,16 +226,18 @@ func (l *Library) placeRouter(t *Target, routed map[string]bool, a *Applied, res
 			res.changed(id)
 		}
 		os.RemoveAll(dir)
-		a.Router = false
+		a.Router, a.RouterUnnamed = false, 0
 		l.routerAllow(t, nil, a, res)
 		l.routerCommands(t, nil, a, res)
 		return
 	}
-	changed, err := writeRouter(dir, t.Skills, routed)
+	changed, at, unnamed, err := writeRouter(dir, t.Skills, routed)
 	if err != nil {
 		res.fail(id, "skill:"+RouterSkill, err)
 		return
 	}
+	a.RouterUnnamed = unnamed
+	placeStubs(t, slash, at, res)
 	if !routerOurs(p) || realDir(p) != realDir(dir) {
 		unlink(p) // magpie's, to an old folder: routerWhy left a user's alone
 		if err := os.MkdirAll(t.Skills, 0o755); err != nil {
@@ -331,8 +365,9 @@ func (l *Library) routerAllow(t *Target, want []string, a *Applied, res *Result)
 
 // writeRouter writes the router's folder dir for the skills folder at
 // skills: a link under .skills to each skill routed, and the SKILL.md
-// that lists them. It reports whether anything there changed.
-func writeRouter(dir, skills string, routed map[string]bool) (bool, error) {
+// that lists them. It reports whether anything there changed, and how many
+// of the skills the description has no room to name (routerDesc).
+func writeRouter(dir, skills string, routed map[string]bool) (bool, map[string]string, int, error) {
 	names := slices.Sorted(func(yield func(string) bool) {
 		for n := range routed {
 			if !yield(n) {
@@ -342,20 +377,24 @@ func writeRouter(dir, skills string, routed map[string]bool) (bool, error) {
 	})
 	links := filepath.Join(dir, ".skills")
 	if err := os.MkdirAll(links, 0o755); err != nil {
-		return false, err
+		return false, nil, 0, err
 	}
 	changed := false
 	es, _ := os.ReadDir(links)
 	for _, e := range es {
 		if !routed[e.Name()] {
 			if err := os.RemoveAll(filepath.Join(links, e.Name())); err != nil {
-				return false, err
+				return false, nil, 0, err
 			}
 			changed = true
 		}
 	}
-	type entry struct{ name, desc, at string }
+	type entry struct {
+		name, desc, at string
+		code           bool
+	}
 	var list []entry
+	ats := map[string]string{}
 	for _, n := range names {
 		q := filepath.Join(links, n)
 		if to, ok := linkTarget(q); !ok || filepath.Clean(to) != filepath.Clean(skillDir(n)) {
@@ -368,34 +407,41 @@ func writeRouter(dir, skills string, routed map[string]bool) (bool, error) {
 		}
 		at := filepath.Join(routedAt(dir, skills, n), "SKILL.md")
 		m, _ := readMeta(skillDir(n))
-		list = append(list, entry{n, m.Description, at})
+		list = append(list, entry{n, m.Description, at, hasCode(skillDir(n))})
+		ats[n] = at
 	}
 	var b strings.Builder
-	desc := routerDesc(names, func(i int) string { return list[i].desc })
+	desc, unnamed := routerDesc(names, func(i int) string { return list[i].desc })
 	q, _ := json.Marshal(desc)
 	fmt.Fprintf(&b, "---\nname: %s\ndescription: %s\n---\n\n", RouterSkill, q)
 	b.WriteString("# The user's skills\n\n")
 	b.WriteString("Each skill below is a folder of instructions, and often scripts or templates, for one kind of task. ")
 	b.WriteString("When a task matches a skill's description, read that skill's SKILL.md at the exact path given before you start (it is there, so don't search for it), and follow it. ")
 	b.WriteString("A file or script a skill names is in that skill's own folder, beside its SKILL.md.\n\n")
+	if slices.ContainsFunc(list, func(e entry) bool { return e.code }) {
+		fmt.Fprintf(&b, "A skill marked with code has a %s: magpie's MCP router runs it in its run_code tool as `skills.<name>(args)` (- as _), calling the router's tools, in one step. Its SKILL.md says which args it takes.\n\n", SkillCode)
+	}
 	for _, e := range list {
 		fmt.Fprintf(&b, "## %s\n\n", e.name)
 		if e.desc != "" {
 			b.WriteString(e.desc + "\n\n")
 		}
 		fmt.Fprintf(&b, "SKILL.md: `%s`\n\n", e.at)
+		if e.code {
+			fmt.Fprintf(&b, "With code: `skills.%s(args)` in run_code\n\n", strings.ReplaceAll(e.name, "-", "_"))
+		}
 	}
 	md := filepath.Join(dir, "SKILL.md")
 	if old, err := os.ReadFile(md); err == nil && string(old) == b.String() {
-		return changed, nil
+		return changed, ats, unnamed, nil
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
+		return false, nil, 0, err
 	}
 	tmp := md + ".tmp"
 	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
-		return false, err
+		return false, nil, 0, err
 	}
-	return true, os.Rename(tmp, md)
+	return true, ats, unnamed, os.Rename(tmp, md)
 }
 
 // routedAt is the folder of the routed skill n the router's SKILL.md
@@ -492,34 +538,246 @@ func routerCommand(n, at string) []byte {
 }
 
 // routerDesc is the router's description: what it is, then each skill's
-// name with the start of its own description, cut to what Codex takes.
-func routerDesc(names []string, desc func(int) string) string {
+// name with the start of its own description, at most routerDescMax long.
+// With no room for every name even alone, it names as many as fit, whole
+// and in their order, and says how many more the SKILL.md lists; the
+// second value is how many it leaves unnamed. It goes in the agent's
+// prompt, so it names neither magpie nor any vendor.
+func routerDesc(names []string, desc func(int) string) (string, int) {
 	const head = "The user's skills. Read this before any task one of them may fit, to find the skill and read its SKILL.md: "
-	short := func(d string, n int) string {
-		if i := strings.IndexAny(d, ".。;；\n"); i > 0 {
-			d = d[:i]
+	// each skill's first sentence, read once
+	first := make([][]rune, len(names))
+	for k := range names {
+		r := []rune(desc(k))
+		for i, c := range r {
+			end := strings.ContainsRune("。;；\n", c) || strings.ContainsRune(".!?", c) && (i+1 == len(r) || unicode.IsSpace(r[i+1]))
+			if i > 0 && end {
+				r = r[:i]
+				break
+			}
 		}
-		if r := []rune(d); len(r) > n {
-			d = strings.TrimSpace(string(r[:n])) + "…"
-		}
-		return d
+		first[k] = r
 	}
-	for _, n := range []int{80, 40, 20, 0} {
+	short := func(r []rune, n int) string {
+		if len(r) > n {
+			return strings.TrimSpace(string(r[:n])) + "…"
+		}
+		return string(r)
+	}
+	// the longest cut, at most 80 runes, that lets every skill keep one:
+	// a short summary stays whole, and a long one takes the room left
+	for n := 80; n >= 0; n-- {
 		parts := make([]string, len(names))
 		for i, name := range names {
 			parts[i] = name
-			if d := short(desc(i), n); n > 0 && d != "" {
+			if d := short(first[i], n); n > 0 && d != "" {
 				parts[i] += " (" + d + ")"
 			}
 		}
-		if s := head + strings.Join(parts, "; ") + "."; len(s) <= routerDescMax {
-			return s
+		if s := head + strings.Join(parts, "; ") + "."; descLen(s) <= routerDescMax {
+			return s, 0
 		}
 	}
-	s := head + strings.Join(names, ", ")
-	if len(s) > routerDescMax-1 {
-		r := []rune(s[:routerDescMax-len("…")])
-		s = strings.TrimRight(string(r[:len(r)-1]), ", ") + "…"
+	more := func(k int) string {
+		if k == 0 {
+			return fmt.Sprintf("%d skills, each listed in this skill's SKILL.md.", len(names))
+		}
+		return fmt.Sprintf(", and %d more, each listed in this skill's SKILL.md.", len(names)-k)
 	}
-	return s
+	fit, at := 0, descLen(head)
+	for k, name := range names {
+		if k > 0 {
+			at += len(", ")
+		}
+		at += descLen(name)
+		if at+descLen(more(k+1)) > routerDescMax {
+			break
+		}
+		fit = k + 1
+	}
+	return head + strings.Join(names[:fit], ", ") + more(fit), len(names) - fit
+}
+
+// slashAgent is whether the agent t's loader keeps a skill whose SKILL.md
+// sets disable-model-invocation (or, in Codex, whose agents/openai.yaml
+// turns allow_implicit_invocation off) in the picker the user types it
+// from, and out of the model's prompt, each read from its own source:
+//   - Codex (0.165): agents/openai.yaml's policy.allow_implicit_invocation
+//     false keeps a skill for $name, off the model's context;
+//   - Pi (1.4.0, dist/core/skills.js formatSkillsForPrompt): such a skill
+//     is only /skill:name;
+//   - Droid (0.231): the model's list filters disableModelInvocation, the
+//     slash list only userInvocable;
+//   - DeepSeek Harness (dsh; @deepseek-ai/dsh-skill-filesystem's
+//     parseInvocationPolicy, the same in every version on npm from
+//     0.0.1-rc.3 to 0.2.2-rc.5): dsh-tool-skill's catalog for the model
+//     is filtered by isModelInvocable, while the / picker (dsh-client-ui-
+//     skill, from the session controller's skills list, filtered by
+//     isUserInvocable only) offers it marked user-only, and a /name the
+//     user sends puts its body in the turn (invokedSkillNames).
+//
+// Claude Code (2.1.327) does too, but it has command stubs: Crush, DevEco
+// Code and Kimi Code read its skills folder and neither flag. Not the
+// others: Gemini CLI (0.35) and Alma read neither, so a stub's
+// description would be in their prompt again, as with the router off.
+func slashAgent(t *Target) bool {
+	if t == nil || t.Agent == nil || t.Agent.Plugin != "" {
+		return false
+	}
+	id, _, _ := strings.Cut(t.Agent.ID, "@")
+	id, _, _ = strings.Cut(id, "#")
+	switch id {
+	case "codex", "pi", "droid", "dsh":
+		return true
+	}
+	return false
+}
+
+// slashFor are the skills routed in t's folder that get a stub there to
+// type them by: none when t, or another agent that reads this folder (the
+// very same one, or as its SkillsAlso: Alma reads Codex's), would put a
+// stub's description in its prompt, and none for a skill only the model
+// calls (user-invocable: false).
+func slashFor(t *Target, all []*Target, sharers []string, routed map[string]bool) map[string]bool {
+	if len(routed) == 0 || !slashAgent(t) {
+		return nil
+	}
+	for _, o := range all {
+		if o == t || o.Skills == "" {
+			continue
+		}
+		reads := slices.Contains(sharers, o.Agent.ID) || slices.Contains(o.SkillsAlso, t.Agent.ID)
+		if reads && !slashAgent(o) {
+			return nil
+		}
+	}
+	out := map[string]bool{}
+	for n := range routed {
+		if m, _ := readMeta(skillDir(n)); m.Typed == nil || *m.Typed {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+// stubsDir is the folder of the stubs for the skills folder dir, beside
+// the router's own (routerDir), so an agent that looks for skills in
+// every folder under magpie-skills finds none of them there.
+func stubsDir(dir string) string { return routerDir(dir) + "-slash" }
+
+// stubOf is whether the entry at p is magpie's stub of a skill: a link
+// into the router's folders by another name than the router's.
+func stubOf(p string) bool { return filepath.Base(p) != RouterSkill && routerOurs(p) }
+
+// dropStubs takes out of t's folder each stub of magpie's that isn't to
+// stay (keep), and its folder. It runs before the folder's links are
+// written, so a skill no longer routed gets its link where its stub was.
+func dropStubs(t *Target, keep map[string]bool, res *Result) {
+	es, _ := os.ReadDir(t.Skills)
+	for _, e := range es {
+		p := filepath.Join(t.Skills, e.Name())
+		if keep[e.Name()] || !stubOf(p) {
+			continue
+		}
+		if err := unlink(p); err != nil {
+			res.fail(t.Agent.ID, "skill:"+e.Name(), err)
+			continue
+		}
+		res.changed(t.Agent.ID)
+	}
+	sd := stubsDir(t.Skills)
+	if len(keep) == 0 {
+		os.RemoveAll(sd)
+		return
+	}
+	es, _ = os.ReadDir(sd)
+	for _, e := range es {
+		if !keep[e.Name()] {
+			os.RemoveAll(filepath.Join(sd, e.Name()))
+		}
+	}
+}
+
+// stubYAML is Codex's agents/openai.yaml for a stub: for $name only.
+const stubYAML = "policy:\n  allow_implicit_invocation: false\n"
+
+// stubText is the SKILL.md of the stub of the skill n, whose own SKILL.md
+// is at: its name, description and argument hint, for the user alone to
+// type, and where its instructions are.
+func stubText(n string, m meta, at string) string {
+	desc := m.Description
+	if desc == "" {
+		desc = n
+	}
+	var b strings.Builder
+	q, _ := json.Marshal(desc)
+	fmt.Fprintf(&b, "---\nname: %s\ndescription: %s\n", n, q)
+	if m.Hint != "" {
+		h, _ := json.Marshal(m.Hint)
+		fmt.Fprintf(&b, "argument-hint: %s\n", h)
+	}
+	b.WriteString("disable-model-invocation: true\n---\n\n")
+	fmt.Fprintf(&b, "The user called up the skill %s. Its instructions are in its SKILL.md at `%s`: read that file now, before anything else (it is there, so don't search for it), and follow it for this task. ", n, at)
+	b.WriteString("A file or script it names is in that skill's own folder, beside its SKILL.md.\n")
+	return b.String()
+}
+
+// writeIfNot writes s to the file p unless it holds s already, and says
+// whether it wrote.
+func writeIfNot(p, s string) (bool, error) {
+	if old, err := os.ReadFile(p); err == nil && string(old) == s {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return false, err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, []byte(s), 0o644); err != nil {
+		return false, err
+	}
+	return true, os.Rename(tmp, p)
+}
+
+// placeStubs writes the stub of each skill in slash and links it into t's
+// folder by the skill's name; at is where each one's SKILL.md is read
+// (writeRouter). An entry there that isn't magpie's is left as it is:
+// routedFor routes no skill with one.
+func placeStubs(t *Target, slash map[string]bool, at map[string]string, res *Result) {
+	id := t.Agent.ID
+	sd := stubsDir(t.Skills)
+	for _, n := range slices.Sorted(maps.Keys(slash)) {
+		if at[n] == "" {
+			continue
+		}
+		m, _ := readMeta(skillDir(n))
+		d := filepath.Join(sd, n)
+		w1, err := writeIfNot(filepath.Join(d, "SKILL.md"), stubText(n, m, at[n]))
+		if err != nil {
+			res.fail(id, "skill:"+n, err)
+			continue
+		}
+		w2, err := writeIfNot(filepath.Join(d, "agents", "openai.yaml"), stubYAML)
+		if err != nil {
+			res.fail(id, "skill:"+n, err)
+			continue
+		}
+		p := filepath.Join(t.Skills, n)
+		if to, ok := linkTarget(p); ok && filepath.Clean(to) == filepath.Clean(d) {
+			if w1 || w2 {
+				res.changed(id)
+			}
+			continue
+		}
+		if _, err := os.Lstat(p); err == nil {
+			if !stubOf(p) {
+				continue
+			}
+			unlink(p) // magpie's, to an old folder
+		}
+		if err := dirLink(d, p); err != nil {
+			res.fail(id, "skill:"+n, err)
+			continue
+		}
+		res.changed(id)
+	}
 }
