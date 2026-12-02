@@ -760,7 +760,7 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 				fail(400, "no model to draw with: Codex's provider has no matching image model and magpie's Settings → Models → Images → Image generation has none enabled")
 				return
 			}
-			if off, isOff := provider.SwitchedOff(d.Model); isOff {
+			if off, isOff := provider.SwitchedOff(d.Model); isOff && nameTold(r, d.Model) {
 				fail(404, switchedOff(off, d.Model))
 				return
 			}
@@ -829,6 +829,7 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 		}
 		side := s.beginSide(r, start, call.Model, p.ID, grp)
 		side.masked(noteMasked(r, "image", hits, d.Prompt, side.id(), p.ID, call.Model))
+		noteRulesAlone(r, hits)
 		call.Provider, call.To = p.ID, provider.Chat
 		ctx, cancel := drawWithin(withSide(r.Context(), side), drawTimeout())
 		defer cancel()
@@ -1649,6 +1650,7 @@ func (s *Server) sendWith(ctx context.Context, p provider.Provider, method, url,
 		return nil, 502, err
 	}
 	if res.StatusCode >= 300 {
+		heardWait(ctx, res.Header)
 		hint := ""
 		if drawsCodex(p) && res.StatusCode == http.StatusForbidden {
 			hint = fmt.Sprintf(" — ChatGPT turned %s's images away: its plan or workspace may not draw, or not with this model (Codex CLI draws with %s)", p.Name, codexDrawer)
@@ -2426,7 +2428,7 @@ func (s *Server) drawCodeAssist(ctx context.Context, p provider.Provider, model 
 				out.Input += ev.Usage.Input + ev.Usage.CacheRead
 				out.Output += ev.Usage.Output
 			case KError:
-				failed = p.Name + ": " + ev.Text
+				failed = nameOnce(p, ev.Text)
 			}
 		}
 		out.Text = strings.TrimSpace(out.Text)

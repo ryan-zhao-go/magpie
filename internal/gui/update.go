@@ -144,7 +144,12 @@ type updateJSON struct {
 	// available, stuck "container": the image of the version out, its
 	// own tag (update.Image)
 	Image string `json:"image,omitempty"`
-	Retry bool   `json:"retry,omitempty"` // error: a click downloads it again
+	// available in a container with an update webhook set (Settings'
+	// UpdateHook): Update asks it to update the container, so Stuck and
+	// URL are left out (the header's Update asks it, not the release
+	// page), and Hook says where it goes and how the last ask went
+	Hook  *hookJSON `json:"hook,omitempty"`
+	Retry bool      `json:"retry,omitempty"` // error: a click downloads it again
 	// error: the download failed through this mirror (Settings' UpdateMirror),
 	// and GitHub itself may do (#893)
 	Mirror string `json:"mirror,omitempty"`
@@ -820,6 +825,7 @@ func (u *updater) json() updateJSON { return u.jsonIn("") }
 // once a minute; the page's next look has them.
 func (u *updater) jsonIn(lang string) updateJSON {
 	busy, handover := restartBusy(), handsOver()
+	hook := update.UpdateHook() // settings.json is read outside u.mu
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if lang != "" {
@@ -879,7 +885,7 @@ func (u *updater) jsonIn(lang string) updateJSON {
 	}
 	if j.State == "ready" || u.waiting {
 		j.Waiting, j.GaveUp = u.waiting, u.gaveUp && !u.waiting
-		j.Using = u.waiting && !u.waitAsked && inUseAt(time.Now())
+		j.Using = u.waiting && !u.waitAsked && (inUseAt(time.Now()) || fullHeld.Load())
 		j.Handover = handover
 		if busy.Any() {
 			j.Busy = &busy
@@ -888,6 +894,33 @@ func (u *updater) jsonIn(lang string) updateJSON {
 	if u.latest != nil {
 		// the notes without their download links: magpie downloads it itself
 		j.Latest, j.Notes, j.URL = u.latest.Version, update.StripInstall(u.latest.Notes), u.latest.URL
+	}
+	if u.state == "available" && u.stuck == "container" && hook.On() {
+		j.Hook, j.Stuck, j.URL = hookIn(hook, j.Latest), "", ""
+	}
+	return j
+}
+
+// hookJSON is the update webhook as the pages see it: its host, never its
+// path, query or token, and its last ask for the version out (update.HookNow).
+type hookJSON struct {
+	Host string `json:"host"`
+	// State: "sending", "sent" or "error", "" before an ask for latest
+	State string `json:"state,omitempty"`
+	// error: the HTTP status it answered (Code), or no answer in time
+	// (Timeout), or why it couldn't be reached (Detail)
+	Code    int    `json:"code,omitempty"`
+	Timeout bool   `json:"timeout,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+func hookIn(h update.Hook, latest string) *hookJSON {
+	j := &hookJSON{Host: h.Host()}
+	if st := update.HookNow(); st.Version == latest {
+		j.State = st.State
+		if e := st.Err; e != nil {
+			j.Code, j.Timeout, j.Detail = e.Code, e.Timeout, e.Detail
+		}
 	}
 	return j
 }
@@ -1092,6 +1125,17 @@ func updateRoutes(mux *http.ServeMux, w Windows) {
 			// a click: the download is asked for, whatever Settings'
 			// NoAutoDownload says (#2296)
 			updates.download()
+		case j.State == "available" && j.Hook != nil:
+			// in a container, the update webhook pulls the newest's image
+			// (Sunwuyuan on Discord); a check over a minute old is made
+			// again first, as for the release page below
+			if updates.askedOver(time.Minute) {
+				updates.recheck(true)
+				if j = updates.json(); j.Hook == nil {
+					break
+				}
+			}
+			update.FireHook(update.UpdateHook(), j.Latest, Version, true)
 		case j.State == "available" && j.Stuck == "package":
 			// the package manager updates it: the release page's download
 			// isn't for this install
@@ -1134,18 +1178,49 @@ func restartToUpdate(web, window bool, view string) bool {
 
 // restartBySelf is the restart nobody clicked (Settings' AutoRestart,
 // `magpie update` in a terminal, a Remote magpie's ask, another copy
-// replacing this one's binary): the new version comes back in the tray
-// alone, the window left closed even when it was up (eating_dream on X:
-// every half hour's update put the window back over what they were
-// doing). It came back as it was before (#2096), minimised if it was
-// (#3495); the user opens it from the tray when they want it.
-func restartBySelf() bool { return restartInto(false, false, "", true) }
+// replacing this one's binary). The new version comes back as the user
+// left this one: its main window open again if it was (StringKe on X: after
+// an update only the menu bar icon was left), where and at the size it
+// was, maximised if it was (placeMain), and behind the app the user is in,
+// taking no focus (showQuietly), so it isn't put back over what they were
+// doing (eating_dream on X); closed, the tray alone. open and minimised
+// are the main window as it is now (mainAsLeft); bySelfWindow says what
+// each system brings back.
+func restartBySelf(open, minimised bool) bool {
+	window, asMinimised := bySelfWindow(runtime.GOOS, open, minimised)
+	return restartAs(false, window, "", true, asMinimised)
+}
+
+// bySelfWindow is what a restart by itself on goos asks the new version
+// for: the window (window) and whether it goes back minimised. An open
+// window is opened again. A minimised one goes back onto the taskbar on
+// Windows, which can put it there without showing it (#3495); the Mac and
+// Linux would have to show it to minimise it, so it stays closed there
+// (#5926). On Linux nothing comes back: its quiet show still asks for
+// focus (#6634), which is what eating_dream's restart did.
+func bySelfWindow(goos string, open, minimised bool) (window, asMinimised bool) {
+	switch {
+	case goos == "linux":
+		return false, false
+	case open:
+		return true, false
+	case minimised && goos == "windows":
+		return true, true
+	}
+	return false, false
+}
 
 // restartInto is restartToUpdate; bySelf, a restart nobody clicked, and
 // the Mac's new one too opens only its menu bar icon when no window is
 // asked for. The new one, by itself, also takes no focus
 // (quiet_restart.go).
 func restartInto(web, window bool, view string, bySelf bool) bool {
+	return restartAs(web, window, view, bySelf, false)
+}
+
+// restartAs is restartInto with the window, by itself, asked for
+// minimised (bySelfWindow).
+func restartAs(web, window bool, view string, bySelf, minimised bool) bool {
 	if pending.Load() != nil {
 		return false // a handover under way restarts already
 	}
@@ -1161,7 +1236,7 @@ func restartInto(web, window bool, view string, bySelf bool) bool {
 	}
 	updatedInApp(version) // its first start leaves the notes to Settings (#525)
 	if bySelf && !web {
-		markQuietRestart() // it comes back without taking focus
+		markQuietRestart(window && minimised) // it comes back without taking focus
 	} else {
 		unmarkQuietRestart() // one asked for comes to the front
 	}

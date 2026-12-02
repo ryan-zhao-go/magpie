@@ -135,6 +135,11 @@ const providerUsage = `usage:
                                           bills its key groups apart (e.g. 0.5): the Usage page counts that key's calls
                                           at it; default has it bill at the provider's rate. factor multiplies a rate
                                           read from the relay (top-up rate) for that key, e.g. 1.5; default for none
+  magpie provider endpoint-rate <id> [chat|responses|anthropic|gemini [rate|default]]
+                                          the price rate one API of a provider bills at against the official price,
+                                          as a router bills each maker's models apart (e.g. gemini 0.5): the Usage
+                                          page counts calls on that API at it; default has it bill at the provider's
+                                          rate. A key's own rate (key-rate) stands over it
   magpie provider key-balance <id> [key [usd|¥cny|off] [--refill monthly[:day]|weekly[:mon…sun]|daily|off] [--expiring amount@yyyy-mm-dd|off]… [--expiring-remove [amount@]yyyy-mm-dd]…]
                                           the balance on an API key whose vendor tells none, typed from its own page
                                           in USD or in yuan (¥100): the Usage page shows it less what magpie prices the
@@ -153,6 +158,8 @@ const providerUsage = `usage:
                                           past either a request is turned away with a 429 (0: no bound)
   magpie provider rpm <id> [n|off]        how many requests each account or key sends the vendor in any minute;
                                           one more waits for room, up to 2 minutes, then is turned away with a 429
+  magpie provider sessions <id> [n|off]   how many conversations each account or key serves at once; a new one
+                                          past them goes to the next account, idle 30 minutes frees one
   magpie provider first-token <id> [seconds|off]
                                           how long a streamed reply may take to begin before the next account or key
                                           is asked; the last is waited for (off: the group's, or none)
@@ -741,6 +748,8 @@ func providerCmd(args []string) error {
 		return spendCapCmd(rest)
 	case "key-rate", "key-rates":
 		return keyRateCmd(rest)
+	case "endpoint-rate", "endpoint-rates":
+		return endpointRateCmd(rest)
 	case "keys":
 		return keysCmd(rest, os.Stdin, os.Stdout)
 	case "account-weight", "account-weights":
@@ -749,6 +758,8 @@ func providerCmd(args []string) error {
 		return queueCmd(rest)
 	case "rpm":
 		return rpmCmd(rest)
+	case "sessions":
+		return sessionLimitCmd(rest)
 	case "first-token":
 		return firstTokenCmd(rest)
 	case "at-once", "accounts-at-once":
@@ -2053,14 +2064,7 @@ func accountModelsCmd(rest []string) error {
 		fmt.Println(muted.Render(p.Name + " has no account or key"))
 		return nil
 	}
-	label := map[string]string{}
-	for _, k := range p.KeyList() {
-		if k.Name != "" {
-			label[k.ID] = k.Name + " " + muted.Render(k.Masked+" · "+k.ID)
-		} else {
-			label[k.ID] = k.Masked + " " + muted.Render(k.ID)
-		}
-	}
+	label := accountLabels(*p)
 	for _, r := range refs {
 		name := r
 		if l, ok := label[r]; ok {
@@ -2074,6 +2078,27 @@ func accountModelsCmd(rest []string) error {
 		}
 	}
 	return nil
+}
+
+// accountLabels is how the account commands list p's accounts and keys
+// that a bare name doesn't tell apart: a key by its name or mask and its
+// KeyID, a plugin's account by its name and stable id, which they take
+// too (#8143). A plugin names an API key "API key …57c6", hard to type.
+func accountLabels(p provider.Provider) map[string]string {
+	label := map[string]string{}
+	for _, k := range p.KeyList() {
+		if k.Name != "" {
+			label[k.ID] = k.Name + " " + muted.Render(k.Masked+" · "+k.ID)
+		} else {
+			label[k.ID] = k.Masked + " " + muted.Render(k.ID)
+		}
+	}
+	if p.Account != nil && p.IsPlugin() {
+		for _, a := range p.AccountIDs() {
+			label[a.User] = a.User + " " + muted.Render(a.ID)
+		}
+	}
+	return label
 }
 
 // accountCapCmd shows, or sets with a share or off, the usage cap of a
@@ -2167,14 +2192,16 @@ func accountCapCmd(rest []string) error {
 		fmt.Println(muted.Render(p.Name + " has no account"))
 		return nil
 	}
+	label := accountLabels(*p)
 	for _, r := range refs {
+		name := cmp.Or(label[r], r)
 		caps := p.CapsOf(r)
 		if caps.All > 0 {
-			fmt.Printf("%s · capped at %d%% of each usage window\n", r, caps.All)
+			fmt.Printf("%s · capped at %d%% of each usage window\n", name, caps.All)
 		} else if len(caps.Windows) > 0 || len(caps.Amounts) > 0 {
-			fmt.Println(r, muted.Render("· no cap on its other windows: used to 100%"))
+			fmt.Println(name, muted.Render("· no cap on its other windows: used to 100%"))
 		} else {
-			fmt.Println(r, muted.Render("· no cap: used to 100%"))
+			fmt.Println(name, muted.Render("· no cap: used to 100%"))
 		}
 		for _, w := range slices.Sorted(maps.Keys(caps.Windows)) {
 			if c := caps.Windows[w]; c >= 100 {
@@ -2257,14 +2284,7 @@ func accountConcurrencyCmd(rest []string) error {
 		fmt.Println(muted.Render(p.Name + " has no account or key"))
 		return nil
 	}
-	label := map[string]string{}
-	for _, k := range p.KeyList() {
-		if k.Name != "" {
-			label[k.ID] = k.Name + " " + muted.Render(k.Masked+" · "+k.ID)
-		} else {
-			label[k.ID] = k.Masked + " " + muted.Render(k.ID)
-		}
-	}
+	label := accountLabels(*p)
 	base := p.Concurrency()
 	for _, r := range refs {
 		name := r
@@ -2324,11 +2344,13 @@ func accountWeightCmd(rest []string) error {
 		fmt.Println(muted.Render(p.Name + " has no account"))
 		return nil
 	}
+	label := accountLabels(*p)
 	for _, r := range refs {
+		name := cmp.Or(label[r], r)
 		if w := p.AccountWeight(r); w > 1 {
-			fmt.Printf("%s · weight %d\n", r, w)
+			fmt.Printf("%s · weight %d\n", name, w)
 		} else {
-			fmt.Println(r, muted.Render("· weight 1"))
+			fmt.Println(name, muted.Render("· weight 1"))
 		}
 	}
 	if p.Routing != provider.Weighted {
@@ -2418,6 +2440,41 @@ func rpmCmd(rest []string) error {
 		fmt.Printf("%s · each account or key: at most %d requests a minute\n", p.Name, n)
 	} else {
 		fmt.Printf("%s · each account or key: no limit on requests a minute\n", p.Name)
+	}
+	return nil
+}
+
+// sessionLimitCmd shows, or sets, how many conversations each of a provider's
+// accounts or keys serves at once (gakiclin1 on X); a new one past them
+// is sent to its next account.
+func sessionLimitCmd(rest []string) error {
+	if len(rest) < 1 || len(rest) > 2 {
+		return fmt.Errorf("magpie provider sessions <id> [n|off]")
+	}
+	p, err := provider.Find(rest[0])
+	if err != nil {
+		return err
+	}
+	if len(rest) > 1 {
+		n := 0
+		switch s := strings.ToLower(strings.TrimSpace(rest[1])); s {
+		case "off", "none", "no", "-":
+		default:
+			if n, err = strconv.Atoi(s); err != nil {
+				return fmt.Errorf("conversations at once is a whole number, or off, not %q", rest[1])
+			}
+		}
+		if err := provider.SetSessions(p.ID, n); err != nil {
+			return err
+		}
+		if p, err = provider.Find(p.ID); err != nil {
+			return err
+		}
+	}
+	if n := p.SessionLimit(); n > 0 {
+		fmt.Printf("%s · each account or key: at most %d conversations at once\n", p.Name, n)
+	} else {
+		fmt.Printf("%s · each account or key: no limit on conversations at once\n", p.Name)
 	}
 	return nil
 }

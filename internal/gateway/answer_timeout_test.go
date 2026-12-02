@@ -331,3 +331,41 @@ func TestGroupAnswerTimeoutClientCancellationWins(t *testing.T) {
 		t.Fatalf("b tried %d, tries %+v", b.n, r.Tries)
 	}
 }
+
+func TestGroupAnswerTimeoutReviewToolCallFlowsAndAnswers(t *testing.T) {
+	t.Run("review tool call marks answered and flows", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		h := newHoldWriter(rec, true)
+		h.review = true
+		h.wantWhole = true
+		h.answerWait = time.Second
+		h.Header().Set("Content-Type", "text/event-stream")
+		h.WriteHeader(http.StatusOK)
+		ev := "event: response.output_item.added\n" +
+			`data: {"type":"response.output_item.added","item":{"type":"local_shell_call","id":"lsc_1"}}` + "\n\n"
+		if _, err := h.Write([]byte(ev)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if !h.answered || h.review || h.wantWhole || !h.passing {
+			t.Fatalf("state after tool call: answered=%v review=%v wantWhole=%v passing=%v", h.answered, h.review, h.wantWhole, h.passing)
+		}
+	})
+
+	t.Run("review text answer marks answered while staying whole", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		h := newHoldWriter(rec, true)
+		h.review = true
+		h.wantWhole = true
+		h.answerWait = time.Second
+		h.Header().Set("Content-Type", "text/event-stream")
+		h.WriteHeader(http.StatusOK)
+		ev := "event: response.output_text.delta\n" +
+			`data: {"type":"response.output_text.delta","delta":"hello"}` + "\n\n"
+		if _, err := h.Write([]byte(ev)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if !h.answered || !h.review || !h.wantWhole || h.passing {
+			t.Fatalf("state after text answer: answered=%v review=%v wantWhole=%v passing=%v", h.answered, h.review, h.wantWhole, h.passing)
+		}
+	})
+}

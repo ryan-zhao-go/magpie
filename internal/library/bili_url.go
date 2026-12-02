@@ -83,6 +83,24 @@ var biliURLLanes = map[string]biliURLLane{
 		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.PIDesktopURL(a), biliPrefix) },
 		set: agent.PIDesktopThrough,
 	},
+	// Qoder and Qoder CN: only magpie's provider, a BYOK one, takes the
+	// prefix; Qoder's own subscription traffic is encrypted, which bili
+	// can't fold (bili's README, #7884).
+	"qoder": {
+		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.QoderURL(a), biliPrefix) },
+		set: agent.QoderThrough,
+	},
+	"qoder-cn": {
+		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.QoderURL(a), biliPrefix) },
+		set: agent.QoderThrough,
+	},
+	// Grok Build writes one magpie model table per catalog model, each with
+	// its own base_url. A local proxy's prefix in those addresses keeps
+	// billion-context folding the session across model picks and syncs (#8369).
+	"grok": {
+		on:  func(a *agent.Agent) bool { return strings.HasPrefix(agent.GrokURL(a), biliPrefix) },
+		set: agent.GrokThrough,
+	},
 }
 
 // biliServing says bili start answers at biliOrigin: its health is

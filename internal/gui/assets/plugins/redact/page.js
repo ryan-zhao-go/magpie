@@ -228,6 +228,12 @@ function maskChecked(sum) {
     const says = [];
     if (c.looked) says.push(t("{n} checked", { n: fmtN(c.looked) }), c.masked ? t("{n} masked", { n: fmtN(c.masked) }) : t("none to mask"));
     if (c.whole) says.push(t("{n} sent as written", { n: fmtN(c.whole) }));
+    // turns the local model hadn't read in time: the rules masked them
+    // alone, which only the log said (plugins#1749)
+    if (c.rules) {
+      says.push(t("{n} by the rules alone", { n: fmtN(c.rules) }));
+      b.title = t("The local model hadn't read these when their wait ran out, so the rules masked them alone");
+    }
     const tx = el("span", "tx");
     tx.append(el("span", "nm", who.name), el("span", "ct", says.join(" · ")));
     b.append(icon(who.icon || "generic"), tx);
@@ -806,6 +812,9 @@ function drawMaskOne() {
   back.type = "button";
   back.append(svg("m9.5 3.5-4.5 4.5 4.5 4.5", 12, 1.7), el("span", "", t("Masking")));
   back.onclick = maskOneClose;
+  // the mouse's Back takes it, and Forward opens it again (backforward.js)
+  back.dataset.back = "";
+  back.forward = () => () => maskOneOpen(o.key, o.r);
   bar.append(back);
   if (r) bar.append(el("span", "msk-crumb", "/"), el("span", "msk-when", maskDayName(r.t) + " " + new Date(r.t).toLocaleTimeString(intlLang(), { hour: "2-digit", minute: "2-digit", second: "2-digit" })));
   bar.append(el("span", "grow"));

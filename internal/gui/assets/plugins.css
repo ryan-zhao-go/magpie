@@ -7,6 +7,10 @@
 .pm-mirror .lib-switch { width: 28px; height: 16px; }
 .pm-mirror .lib-switch i { width: 12px; height: 12px; }
 .pm-mirror .lib-switch.on i { transform: translateX(12px); }
+.pm-fact .lib-switch.pm-auto { width: 28px; height: 16px; padding: 0; border: 0; margin-top: 1px; cursor: pointer; }
+.pm-fact .lib-switch.pm-auto i { width: 12px; height: 12px; }
+.pm-fact .lib-switch.pm-auto.on i { transform: translateX(12px); }
+.pm-fact .lib-switch.pm-auto:disabled { opacity: .6; cursor: default; }
 .pm-find {
   display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; width: min(280px, 46%);
   border-radius: 8px; background: var(--pill); color: var(--muted);
@@ -188,8 +192,12 @@ button.pm-chip:disabled { cursor: default; opacity: .6; }
 .pm-act .dl { flex: none; margin-left: -1px; }
 /* an update out: Install's ring, its word green (#1587) */
 .pm-act.pm-up, .pm-act.pm-up:hover:not(:disabled) { color: var(--green); }
-.pm-dact .pm-act.go { background: var(--accent); color: var(--accent-fg); box-shadow: none; }
-.pm-dact .pm-act.go:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+/* the page's one filled button, its shape the same as every other here:
+   a plugin page's Sign in, and an Installed row's (or the install box's)
+   primary, which as a square .text.primary stood out beside Update and,
+   44px tall on a phone, read as a heavy block (gandli on X, 12-01) */
+.pm-act.primary, .pm-dact .pm-act.go { background: var(--accent); color: var(--accent-fg); box-shadow: none; }
+.pm-act.primary:hover:not(:disabled), .pm-dact .pm-act.go:hover:not(:disabled) { background: var(--accent); color: var(--accent-fg); filter: brightness(1.08); }
 .pm-act.done { background: none; color: var(--green); padding: 0 8px; min-width: 0; }
 .pm-act.done:hover:not(:disabled) { background: var(--green-soft); color: var(--green); }
 .pm-act.busy { color: var(--muted); font-weight: 500; }
@@ -256,6 +264,9 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-reg-url { min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
 .pm-reg-from { color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
 .pm-reg-err { flex-basis: 100%; color: var(--red); }
+/* its field gives way before Save does: Save is a pill, wider than a text
+   button, and at 390px the 180px a field keeps pushed it to a line of its own */
+.pm-registry .pm-reg-input { min-width: 120px; }
 /* the field, the folder button and Install: one unit that wraps under the
    label whole, its field taking what room is left */
 .pm-mrow { flex: 1 1 240px; min-width: 0; display: flex; align-items: center; gap: 8px; }
@@ -282,8 +293,9 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-list .row + .row { border-top: 1px solid var(--line-2); }
 .pm-row .pm-logo { width: 32px; height: 32px; border-radius: 9px; }
 .pm-row .pm-logo .ic { width: 18px; height: 18px; }
-.pm-row .who { flex: 1; min-width: 0; }
-.pm-row .name { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; }
+.pm-row .who { flex: 1 1 150px; min-width: 0; }
+.pm-row .name { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 7px; font-size: 13px; font-weight: 500; }
+.pm-row .name > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .pm-row .sub { display: flex; align-items: center; flex-wrap: wrap; gap: 0 2px; margin-top: 2px; font-size: 11.5px; color: var(--muted); }
 .pm-row .sub.bad { color: var(--red); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pm-row .sub .sep { color: var(--faint); }
@@ -300,7 +312,14 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-opts-err:empty { display: none; }
 .pm-opts-bar { display: flex; align-items: center; gap: 2px; }
 .pm-opts-bar > span { flex: 1; min-width: 0; font-size: 11.5px; color: var(--muted); }
-.pm-row .val { display: flex; align-items: center; gap: 2px; flex: none; }
+/* a row whose words and buttons don't fit side by side puts the buttons
+   on a line of their own, under the words: the words keep 150px (.who's
+   basis), never a column a character wide that runs down the screen
+   (gandli on X, 12-01: two Use for buttons and Switch off at 390px) */
+.pm-list .row.pm-row { flex-wrap: wrap; row-gap: 4px; }
+.pm-row .val { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 2px; flex: 0 1 auto; max-width: 100%; margin-left: auto; }
+/* two pills side by side (Update, Sign in) keep apart: a text button's own padding is its room */
+.pm-row .val > .pm-act + .pm-act { margin-left: 4px; }
 .pm-row.off .who, .pm-row.off .pm-logo { opacity: .5; }
 .pm-foot { display: flex; align-items: center; gap: 8px; padding: 0 4px; font-size: 11px; color: var(--faint); }
 .pm-none { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 44px 16px; text-align: center; }
@@ -359,6 +378,12 @@ body.window .pm-manual { --bleed-l: 16px; }
 .tile.more-plugins > svg { flex: none; opacity: .7; }
 .tile.more-plugins:hover { background: var(--accent-soft); }
 
+/* a phone: the pill keeps its drawn height, and a finger's 44px is its
+   ::before, reaching above and below it (as the segments' options do) */
+@media (max-width: 760px), (pointer: coarse) and (max-width: 1024px) {
+  body.web .pm-act { position: relative; }
+  body.web .pm-act::before { content: ""; position: absolute; left: 0; right: 0; top: -9px; bottom: -9px; }
+}
 @media (max-width: 560px) {
   .pm-head { flex-wrap: wrap; }
   .pm-find { width: 100%; order: 3; }
@@ -392,3 +417,19 @@ body.window .pm-manual { --bleed-l: 16px; }
 @media (hover: hover) and (pointer: fine) {
   .pm-psite:hover { color: var(--fg); background: var(--pill); }
 }
+
+/* what each version changed (pluginchanges.js, plugins#1736): an update's
+   What's new in its row, a plugin's Changelog on its page; folded */
+.pm-row .pm-chgs { margin: 3px 0 0; }
+.pm-dbody .pm-chgs { margin: 0; }
+.pm-hist:empty { display: none; }
+.pm-chgl { display: grid; gap: 10px; padding: 6px 0 2px; max-height: 300px; overflow: auto; overscroll-behavior: contain; }
+.pm-chgs[open] > .pm-chgl { animation: pm-chg-in .18s cubic-bezier(.23, 1, .32, 1); }
+@keyframes pm-chg-in { from { opacity: 0; transform: translateY(-3px); } }
+@keyframes pm-chg-fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .pm-chgs[open] > .pm-chgl { animation-name: pm-chg-fade; } }
+.pm-chg-h { display: flex; align-items: baseline; gap: 8px; }
+.pm-chg-day { font-size: 11px; color: var(--muted); }
+.pm-chg .pm-md { font-size: 12px; line-height: 1.5; margin-top: 2px; }
+.pm-chg .pm-md :is(h3, h4, h5, h6) { font-size: 12px; font-weight: 600; margin: 6px 0 2px; }
+.pm-chg .pm-md > :last-child { margin-bottom: 0; }

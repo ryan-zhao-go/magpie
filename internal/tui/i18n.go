@@ -42,8 +42,15 @@ func trf(format string, args ...any) string {
 var words = map[string]map[string]string{"zh": zh}
 
 var zh = map[string]string{
-	"gateway %s · served while magpie tui is open": "网关 %s · magpie tui 开着时由它提供",
-	"gateway not running: %s":                      "网关未运行：%s",
+	"card actions":                    "卡片操作",
+	"an action a plugin's card names": "插件卡片上的操作",
+	"y and ↵ to go on":                "输入 y 并按 ↵ 继续",
+	"nothing done":                    "什么也没做",
+	"done":                            "完成",
+	"open %s":                         "打开 %s",
+	"no card names an action · a plugin's card can": "没有卡片提供操作 · 插件的卡片可以提供",
+	"gateway %s · served while magpie tui is open":  "网关 %s · magpie tui 开着时由它提供",
+	"gateway not running: %s":                       "网关未运行：%s",
 	"magpie: the gateway stopped with magpie tui; agents connected to magpie reach it while magpie tui, magpie web or magpie serve runs":                                                                  "magpie：网关随 magpie tui 一起停了；接入 magpie 的 Agent 在 magpie tui、magpie web 或 magpie serve 运行时才能连上",
 	"magpie: the gateway goes on in magpie's service (magpie daemon status)":                                                                                                                              "magpie：网关在 magpie 的服务里继续运行（magpie daemon status）",
 	"magpie: the gateway goes on in magpie's service, which now starts with this system or your login, so agents connected to magpie reach it with magpie tui closed; magpie daemon uninstall removes it": "magpie：网关在 magpie 的服务里继续运行，它现在随系统或登录启动，所以关掉 magpie tui 后接入 magpie 的 Agent 仍能连上；magpie daemon uninstall 可移除",
@@ -123,6 +130,11 @@ var zh = map[string]string{
 	"mcp servers in your agents, not in the library":                                "Agent 里有、资源库里没有的 MCP 服务器",
 	"skills in your agents, not in the library":                                     "Agent 里有、资源库里没有的技能",
 	"rtk · its hook in each agent, by RTK's own installer":                          "rtk · 由 RTK 自己的安装程序装进各 Agent 的钩子",
+
+	// an agent's own skill by a library skill's name (629911dw on X)
+	"your agents' own skills by a library skill's name · u uses the library's":                                      "Agent 自己的、与资源库技能同名的技能 · u 换成资源库的",
+	"the library has another %s · u gives these agents the library's in its place, their own kept with the backups": "资源库里有另一个 %s · u 让这些 Agent 换成资源库的，它们自己的放进备份",
+	"%s has the library's %s now; its own is kept with the backups":                                                 "%s 已换成资源库的 %s，它自己的已放进备份",
 	"%s's own":                         "%s 自带",
 	"no agent":                         "无 Agent",
 	"kept in %s":                       "保存在 %s",

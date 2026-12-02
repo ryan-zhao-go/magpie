@@ -14,8 +14,8 @@ const models = [
   { id: "an/claude-opus-5-5", name: "claude-opus-5-5", providerName: "Anthropic", icon: "generic" },
 ];
 const members = models.map((m) => m.id);
-const saved = { firstToken: 0, answerTimeout: 0 };
-const groups = () => ({ models, pools: [], groups: [{ id: "sol", name: "Sol", members, routing: "order", ready: true,
+const saved = { firstToken: 0, answerTimeout: 0, review: "", routing: "order" };
+const groups = () => ({ models, pools: [], groups: [{ id: "sol", name: "Sol", members, routing: saved.routing, review: saved.review, ready: true,
   firstToken: saved.firstToken, answerTimeout: saved.answerTimeout, memberInfo: members.map((id) => ({ id, ready: true })) }] });
 
 const words = {
@@ -44,6 +44,8 @@ function serve(lang, posts) {
       posts.push({ path: url.pathname, body });
       saved.firstToken = body.firstToken || 0;
       saved.answerTimeout = body.answerTimeout || 0;
+      saved.review = body.review || "";
+      saved.routing = body.routing ?? saved.routing;
       return json(groups());
     }
     if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], gateway: { running: true, window: true, url: "http://127.0.0.1:3999" } });
@@ -58,6 +60,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const w = words[lang];
     test(`${engine} ${lang} ${width}: a group moves on when no answer comes`, async (t) => {
       saved.firstToken = saved.answerTimeout = 0;
+      saved.review = members[1];
+      saved.routing = "order";
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
       const page = await (await browser.newContext({ viewport: { width, height: 2000 }, reducedMotion: "reduce" })).newPage();
       t.after(() => browser.close());
@@ -86,12 +90,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         return posts.filter((p) => p.path === "/api/groups/save").at(-1).body;
       };
       await open();
-      const row = page.locator(".rt-gedit label", { hasText: w.label }).locator("xpath=following-sibling::div[1]");
+      const row = page.locator(".rt-gedit .rt-gadv label", { hasText: w.label }).locator("xpath=following-sibling::div[1]");
       await reach(row);
       assert.equal(await row.locator(".opt.on").textContent(), w.wait);
       assert((await row.locator(".hint").textContent()).startsWith(w.waits));
       await row.locator(".opt", { hasText: w.min }).click();
-      assert.equal((await save()).answerTimeout, 60);
+      const firstSave = await save();
+      assert.equal(firstSave.answerTimeout, 60);
+      assert.equal(firstSave.review, members[1]);
       await card.locator(".tag", { hasText: w.tag }).waitFor();
 
       await open();
@@ -101,7 +107,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const minutes = row.locator("input.answer-in");
       await minutes.fill("2.5");
       assert.equal(await minutes.getAttribute("aria-invalid"), "false");
-      assert.equal((await save()).answerTimeout, 150);
+      const customSave = await save();
+      assert.equal(customSave.answerTimeout, 150);
+      assert.equal(customSave.review, members[1]);
 
       await open();
       await reach(row);
@@ -111,12 +119,37 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(errors, []);
     });
   }
+  test(`${engine}: answerTimeout alone opens Advanced in the group editor`, async (t) => {
+    saved.firstToken = 0;
+    saved.answerTimeout = 60;
+    saved.review = "";
+    saved.routing = "";
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    const page = await (await browser.newContext({ viewport: { width: 1100, height: 2000 }, reducedMotion: "reduce" })).newPage();
+    t.after(() => browser.close());
+    page.setDefaultTimeout(6000);
+    const errors = [], posts = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.route("**/*", serve("en", posts));
+    await page.goto("http://magpie.test/?view=groups");
+    const card = page.locator(".rt-group", { hasText: "Sol" });
+    await card.waitFor();
+    await card.locator("button", { hasText: "Edit" }).click();
+    const adv = page.locator(".rt-gedit .rt-gadv");
+    await adv.waitFor();
+    assert.equal(await adv.evaluate((d) => d.open), true, "Advanced opens when only answerTimeout is set");
+    await adv.locator("label", { hasText: "No answer" }).waitFor();
+    assert.deepEqual(errors, []);
+  });
 }
 
 test("every group save preserves answerTimeout and every locale has its copy", async () => {
   const client = await fs.readFile(path.join(assets, "plugins/routing/client.js"), "utf8");
   for (const literal of client.match(/groupAction\("save", \{[^\n]+/g) || []) {
-    if (literal.includes("firstToken:")) assert(literal.includes("answerTimeout:"), literal);
+    if (literal.includes("firstToken:")) {
+      assert(literal.includes("answerTimeout:"), literal);
+      assert(literal.includes("review:"), literal);
+    }
   }
   const source = await fs.readFile(path.join(assets, "plugins/routing/i18n.js"), "utf8");
   const dictionaries = Function(`let out; const magpie = { strings: (x) => { out = x; } };\n${source}\nreturn out`)();

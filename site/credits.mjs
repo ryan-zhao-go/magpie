@@ -24,10 +24,14 @@
 // An X credit is the GitHub person's when that GitHub user's public profile
 // names the X account (its twitter_username or an X link among its social
 // accounts, which the user sets themselves; looked up by credits-cli.mjs). It goes under the GitHub
-// login, via X and GitHub. The other join is contributors-same.txt's: the
-// names one Discord account is credited under (its display name and its
-// username), each line checked against that account. Nothing else joins
-// two names: never a similar spelling, never an email.
+// login, via X and GitHub. A Discord credit is the GitHub person's the same
+// way: a discord: line of contributors-aliases.txt names the account's id
+// and the names it is credited under, and it counts while that login's
+// profile lists the account's discord.com/users/<id> link. The other join
+// is contributors-same.txt's: the names one Discord account is credited
+// under (its display name and its username), each line checked against
+// that account. Nothing else joins two names: never a similar spelling,
+// never an email.
 //
 // A lone word in brackets is often code ("(nogui)", "(P3)", "(Codex)"), so it
 // counts only when it is shaped like a handle with digits ("mrwl666") or the
@@ -385,10 +389,17 @@ const coName = (c) => (typeof c === "string" ? { name: c, email: "" } : c);
 // names, or a list of them ("" for none).
 // same: Map or object of lowercased name → the name it is listed under
 // (contributors-same.txt), for a name credited without a GitHub login.
+// discord: Map or object of lowercased name → the GitHub login whose
+// profile lists the Discord account a discord: alias line credits under
+// that name (credits-cli.mjs discordJoins). It takes a credit on Discord
+// or on no platform, under that name or the one contributors-same.txt
+// lists it under.
 // Returns an array beside commits, each [{ key, name, via, github }].
-export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {}, same = {} } = {}) {
+export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {}, same = {}, discord = {} } = {}) {
   const authorOf = issueAuthors instanceof Map ? (k) => issueAuthors.get(k) : (k) => issueAuthors[k];
   const sameOf = same instanceof Map ? (k) => same.get(k) : (k) => (Object.hasOwn(same, k) ? same[k] : undefined);
+  const dOf = discord instanceof Map ? (k) => discord.get(k) : (k) => (Object.hasOwn(discord, k) ? discord[k] : undefined);
+  const onDiscord = (name) => dOf(lower(name)) || dOf(lower(sameOf(lower(name)) || "")) || "";
   const ex = new Set([...exclude].map((s) => lower(String(s).trim())).filter(Boolean));
   const onX = xLogins(xAccounts);
   const parsed = commits.map((c) => {
@@ -407,6 +418,15 @@ export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {
     if (gh) known.add(lower(gh));
     for (const co of (c.coauthors || []).map(coName)) if (human(co.name, co.email)) known.add(lower(co.name));
   });
+  // a body that opens with the subject's lone bracketed name is about that
+  // person: "(wowbbs)" over "wowbbs (and shamen_xiaohong) keep check-in
+  // free accounts in one group" (00d8aac59), as written, case and all; not
+  // a commit's hash ("7d369c217 put each partner's tagline", 1ca965e7d) nor
+  // a sponsor ("Kimi (a sponsor) asked", d1436466a)
+  const opens = (c, n) => {
+    const b = String(c.body || "").trimStart();
+    return b.split(/[\s(,:;]/, 1)[0] === n && !/^[0-9a-f]{7,}$/.test(n) && !/^\S+\s+\(a sponsor\)/.test(b);
+  };
   return commits.map((c, i) => {
     const people = new Map();
     const add = (name, via, github) => {
@@ -420,10 +440,10 @@ export function credit(commits, { issueAuthors = {}, exclude = [], xAccounts = {
       people.set(key, { key, name, via: via ? [via] : [], github: github || "" });
     };
     for (const n of parsed[i].names) {
-      if (!(n.sure || known.has(lower(n.name)) || (DIGITED.test(n.name) && !/^[0-9a-f]+$/i.test(n.name)) || NUMBERED.test(n.name))) continue;
+      if (!(n.sure || known.has(lower(n.name)) || opens(c, n.name) || (DIGITED.test(n.name) && !/^[0-9a-f]+$/i.test(n.name)) || NUMBERED.test(n.name))) continue;
       // an X handle a GitHub profile names is that GitHub person
-      const gh = n.via === "X" ? onX.get(lower(n.name)) : "";
-      if (gh) { if (!left(n.name, ex)) add(gh, "X", gh); continue; }
+      const gh = n.via === "X" ? onX.get(lower(n.name)) : (n.via === "Discord" || !n.via) && !n.github ? onDiscord(n.name) : "";
+      if (gh) { if (!left(n.name, ex) && !left(sameOf(lower(n.name)) || n.name, ex)) add(gh, n.via, gh); continue; }
       add(n.name, n.via, n.github || "");
     }
     for (const r of parsed[i].refs) {
@@ -572,7 +592,7 @@ const initial = (name) => (String(name).match(/[\p{L}\p{N}]/u) || ["?"])[0].toUp
 // that come out the same, or one that is the page's own id ("list"), are
 // told apart ("-2"): a key that is its own slug first, then in key order,
 // so a row keeps its id while the list grows and reorders. A key with nothing left is "p-" and its hash.
-export const PAGE_IDS = ["overview", "list", "how", "leave", "wall", "langs", "toc", "sx-list", "cw-q", "replay"];
+export const PAGE_IDS = ["overview", "list", "how", "claim", "leave", "wall", "langs", "toc", "sx-list", "cw-q", "replay"];
 export function slug(key) {
   const s = String(key || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}_.-]+/gu, "-").replace(/^-+|-+$/g, "");
   if (s) return s;
@@ -598,12 +618,14 @@ export function anchors(people) {
 // The table the page shows from contributors.json's data, with the finder
 // above it (public/wall.js shows it; without script the list is whole and
 // the field stays hidden). A row's data-k holds what else finds it besides
-// its name: the GitHub login and the X account that login's profile names.
+// its name: the GitHub login, the X account that login's profile names and
+// the Discord names joined to it (discordNames).
 export function renderWall(data, lang) {
   const w = WORDS[lang] || WORDS.en;
   const people = data && Array.isArray(data.people) ? data.people : [];
   if (!people.length) return `<p>${esc(w.none)}</p>`;
   const xOf = new Map(Object.entries((data && data.xAccounts) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
+  const dOf = new Map(Object.entries((data && data.discordNames) || {}).map(([l, h]) => [lower(l), handlesOf(h)]));
   const ids = anchors(people);
   const plugins = (data && data.plugins) || {};
   const line = (r) => { const k = mark(r.v, plugins); return r.what.map((t) => `<li><a href="${esc(k.href)}"><code>${esc(k.text)}</code></a> ${esc(t)}</li>`).join(""); };
@@ -612,7 +634,7 @@ export function renderWall(data, lang) {
     const name = href ? `<a href="${href}">${esc(p.name)}</a>` : esc(p.name);
     const via = (p.via || []).length ? `<br><span class="cw-via">${p.via.map(esc).join(" · ")}</span>` : "";
     const also = [];
-    for (const k of [p.github, ...((p.github && xOf.get(lower(p.github))) || [])]) if (k && lower(k) !== lower(p.name) && !also.includes(lower(k))) also.push(lower(k));
+    for (const k of [p.github, ...((p.github && xOf.get(lower(p.github))) || []), ...((p.github && dOf.get(lower(p.github))) || [])]) if (k && lower(k) !== lower(p.name) && !also.includes(lower(k))) also.push(lower(k));
     // not the replay's size (replay() below): a lazy <img> whose URL the
     // replay fetches takes the picture in at once, and each one lays the
     // whole table out again while the replay plays
@@ -717,8 +739,10 @@ export function wall(commits, opts = {}) {
 // What a person's card calls them (cards.js names it, playfully, in each
 // language): the part of magpie most of their lines are about, and for
 // agents and providers the one product most of those were for, when one is. A line's own prefix
-// ("gateway: …") decides it; a line without one is read for its words, a
-// tie shared. Someone whose work spreads over four parts or more, none of
+// ("gateway: …") decides it, unless its words are more about how a page is
+// laid out (LAYOUT) than about that part: "plugins: a narrow row puts its
+// buttons under its words" is interface work. A line without a prefix is
+// read for its words, a tie shared. Someone whose work spreads over four parts or more, none of
 // them close to half, at five lines or more, is a polymath; nothing read
 // at all, a builder.
 export const ROLES = [
@@ -736,6 +760,10 @@ export const ROLES = [
   ["quality", /^(tests?|testenv|provider tests|lessons|perf|ci)\b/, /\b(tests?|flaky|race|faster|slow|leak|crash|panic)\b/g],
   ["docs", /^(docs|contributors|site|readme|github)\b/, /\b(docs|readme|documentation|translation|templates?)\b/g],
 ];
+// words that only say how a page is laid out or drawn: not "row", "draws",
+// "window" or "page", which a request log, an image model, a quota or a
+// docs page use as often
+const LAYOUT = /\b(buttons?|columns?|narrow (?:\w+ )?(?:windows?|rows?|lists?|screens?|widths?|views?)|on (?:a |the |your )?phones?|sidebar|tooltips?|scroll\w*|drag\w*|pills?|fonts?|margins?|padding|align\w*|animat\w*)\b/g;
 const PRODUCTS = { codex: "Codex", codexcat: "Codex", claude: "Claude", claudetui: "Claude", "claude-desktop": "Claude", "claude bridge": "Claude", hermes: "Hermes", goose: "Goose", crush: "Crush", gemini: "Gemini", opencode: "OpenCode", copilot: "Copilot", antigravity: "Antigravity", kimi: "Kimi", zhipu: "Zhipu", minimax: "MiniMax" };
 export function role(lines) {
   const score = new Map(), add = (k, n) => score.set(k, (score.get(k) || 0) + n);
@@ -745,6 +773,8 @@ export function role(lines) {
     const m = /^([a-z][\w .+/-]{0,24}):\s/.exec(t);
     const own = m && ROLES.find(([, p]) => p.test(m[1]));
     if (own) {
+      const body = t.slice(m[0].length), n = (w) => (body.match(w) || []).length;
+      if (own[0] !== "interface" && n(LAYOUT) > n(own[2])) { add("interface", 1); continue; }
       add(own[0], 1);
       const p = PRODUCTS[m[1].trim()];
       if (p && (own[0] === "agents" || own[0] === "providers")) made.set(`${own[0]}/${p}`, (made.get(`${own[0]}/${p}`) || 0) + 1);
@@ -802,6 +832,25 @@ export function cards(people, times, plugins = {}) {
     out.lines = (p.releases || []).flatMap((r) => { const k = mark(r.v, plugins); return r.what.map((t) => ({ v: k.text, href: k.href, t })); });
     Object.assign(out, role(out.lines));
     return out;
+  });
+}
+
+// The deck (/cards, public/deck.js): every card, numbered order, with no
+// more than its two sides draw: the first four lines of its back and how
+// many it has in all (count), its title in each language the site has
+// (t: en, zh, ja), and its picture at the size a card in the hand shows.
+export const DECK_LANGS = ["en", "zh", "ja"];
+export function deck(list) {
+  return list.slice().sort((a, b) => a.no - b.no).map((c) => {
+    const o = { id: c.id, name: c.name, no: c.no, n: c.n };
+    if (c.github) o.github = c.github;
+    else if (c.x) o.x = c.x;
+    if (c.pic) o.pic = c.pic.replace(/\?s=\d+$/, "?s=160").replace(/_400x400(?=\.\w+$|$)/, "_bigger");
+    if (c.since) o.since = c.since;
+    o.lines = c.lines.slice(0, 4).map((l) => ({ v: l.v, t: l.t }));
+    if (c.lines.length > 4) o.count = c.lines.length;
+    o.t = DECK_LANGS.map((l) => titleOf(c, l));
+    return o;
   });
 }
 
