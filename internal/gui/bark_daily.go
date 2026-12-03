@@ -31,7 +31,9 @@ func barkTarget(s settings.Settings) bark.Target {
 }
 
 // channel is one place alerts go beside the system's notifications: Bark,
-// a Telegram bot or a Discord webhook (gandli on X).
+// a Telegram bot, a Discord webhook (gandli on X), a Pushover app
+// (VersunPan on X), a DingTalk robot or a ServerChan SendKey (yingxianyu on
+// X).
 type channel struct {
 	name string
 	send func(ctx context.Context, title, body string) error
@@ -43,11 +45,22 @@ func channels(s settings.Settings) []channel {
 	if t := barkTarget(s); t.On() {
 		out = append(out, channel{"bark", func(ctx context.Context, title, body string) error { return bark.Push(ctx, t, title, body) }})
 	}
-	if t := (chatpush.Telegram{Token: s.TelegramToken, Chat: s.TelegramChat}); t.On() {
+	if t := (chatpush.Telegram{Token: s.TelegramToken, Chat: s.TelegramChat, API: s.TelegramAPI}); t.On() {
 		out = append(out, channel{"telegram", func(ctx context.Context, title, body string) error { return chatpush.PushTelegram(ctx, t, title, body) }})
 	}
 	if d := (chatpush.Discord{Webhook: s.DiscordWebhook}); d.On() {
 		out = append(out, channel{"discord", func(ctx context.Context, title, body string) error { return chatpush.PushDiscord(ctx, d, title, body) }})
+	}
+	if p := (chatpush.Pushover{Token: s.PushoverToken, User: s.PushoverUser}); p.On() {
+		out = append(out, channel{"pushover", func(ctx context.Context, title, body string) error { return chatpush.PushPushover(ctx, p, title, body) }})
+	}
+	if d := (chatpush.DingTalk{Webhook: s.DingTalkWebhook, Secret: s.DingTalkSecret}); d.On() {
+		out = append(out, channel{"dingtalk", func(ctx context.Context, title, body string) error { return chatpush.PushDingTalk(ctx, d, title, body) }})
+	}
+	if c := (chatpush.ServerChan{Key: s.ServerChanKey}); c.On() {
+		out = append(out, channel{"serverchan", func(ctx context.Context, title, body string) error {
+			return chatpush.PushServerChan(ctx, c, title, body)
+		}})
 	}
 	return out
 }

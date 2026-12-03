@@ -69,7 +69,7 @@
   </div>
   <h1 class="sr-only" id="pageTitle" data-t>Agents</h1>
   <!-- back to the page a link into a setting came from (app.js jumpFrom) -->
-  <button type="button" class="icon nav-back" id="navBack" hidden data-tt style="--wails-draggable:no-drag"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M10 3.25 5.25 8 10 12.75" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <button type="button" class="icon nav-back" id="navBack" hidden data-tt data-back style="--wails-draggable:no-drag"><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M10 3.25 5.25 8 10 12.75" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
   <div class="crumb" id="crumb" aria-hidden="true" hidden></div>
   <nav class="seg" id="nav" aria-label="Main navigation" data-ta style="--wails-draggable:no-drag">
     <span class="nav-gl" data-t>Work</span>
@@ -146,6 +146,10 @@
   <section class="panel-quota" id="panelQuota" hidden></section>
   <section class="panel-routing" id="panelRouting" data-feature="routing" hidden></section>
   <section class="panel-usage" id="panelUsage" hidden></section>
+  <section class="panel-art" id="panelArt" data-feature="library" hidden>
+    <div class="row-head"><span class="label" data-t>Artifacts</span><button type="button" class="text pa-all" data-t>Open Artifacts</button></div>
+    <div class="list"></div>
+  </section>
   <div class="plugin-slot" data-slot="agents" hidden></div>
 </main>
 
@@ -316,6 +320,10 @@
           <div class="who"><div class="name" data-t>GPU rendering</div><div class="sub" id="gpuSub"></div></div>
           <div id="gpuSegs"></div>
         </div>
+        <div class="row pref" id="idNamesRow">
+          <div class="who"><div class="name" data-t>Model IDs as names</div></div>
+          <div id="idNamesSegs"></div>
+        </div>
       </div>
     </details>
   </section>
@@ -430,11 +438,32 @@
         <div class="who"><div class="name" data-t>Discord</div></div>
         <div id="discordBox" class="bark-box"></div>
       </div>
+      <div class="row pref" id="pushoverRow">
+        <div class="who"><div class="name" data-t>Pushover</div></div>
+        <div id="pushoverBox" class="bark-box"></div>
+      </div>
+      <div class="row pref" id="dingtalkRow">
+        <div class="who"><div class="name" data-t>DingTalk</div></div>
+        <div id="dingtalkBox" class="bark-box"></div>
+      </div>
+      <div class="row pref" id="serverchanRow">
+        <div class="who"><div class="name" data-t>ServerChan</div></div>
+        <div id="serverchanBox" class="bark-box"></div>
+      </div>
       <div class="row pref" id="barkDailyRow" hidden>
         <div class="who"><div class="name" data-t>Daily summary</div></div>
         <div id="barkDailySegs" class="warm-at"></div>
       </div>
     </div>
+    <details class="adv-fold prefs-more" id="alertMore">
+      <summary data-t>Advanced</summary>
+      <div class="list prefs">
+        <div class="row pref" id="telegramApiRow">
+          <div class="who"><div class="name" data-t>Telegram API server</div></div>
+          <div id="telegramApiBox" class="bark-box"></div>
+        </div>
+      </div>
+    </details>
   </section>
   <section class="set-page" id="setPage-network" role="tabpanel" aria-labelledby="setTab-network">
     <div class="list prefs">
@@ -525,6 +554,10 @@
     <div class="list prefs" id="signInOpenList"></div>
     <div class="row-head"><span class="label" data-t>Agents' session history</span></div>
     <div class="list prefs" id="sessionReadsList"></div>
+    <details class="adv-fold prefs-more" id="privacyMore" data-feature="sessions">
+      <summary data-t>Advanced</summary>
+      <div class="list prefs" id="gatewayKeepList"></div>
+    </details>
   </section>
   <section class="set-page" id="setPage-otel" role="tabpanel" aria-labelledby="setTab-otel" data-feature="otel">
     <div id="otelList"></div>
@@ -727,6 +760,7 @@
 <script src="plugins/otel/page.js"></script>
 <script src="plugins/gateway/settings.js"></script>
 <script src="plugins/search/settings.js"></script>
+<script src="plugins/library/panelart.js"></script>
 <script src="plugins/routing/settings.js"></script>
 <script src="plugins/sessions/settings.js"></script>
 <script src="plugins/redact/settings.js"></script>

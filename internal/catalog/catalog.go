@@ -454,6 +454,10 @@ type mdModel struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	ReleaseDate string `json:"release_date"`
+	// Status is models.dev's word on the model at this provider: "alpha",
+	// "beta", or "deprecated" for one the vendor has stopped serving
+	// (Deprecated)
+	Status string `json:"status"`
 	// Family is the line models.dev puts the model in (gpt-sol, mimo):
 	// the levels a new one it lists without any most likely takes
 	Family      string `json:"family"`
@@ -1017,6 +1021,16 @@ func Stale() bool {
 	}
 	st, err := os.Stat(src)
 	return err != nil || time.Since(st.ModTime()) > staleAfter
+}
+
+// Deprecated says models.dev marks the model deprecated at the provider:
+// OpenCode Go's hungerg-free, which Go answers 410 "Model hungerg-free has
+// been deprecated. Use step-5 instead." (plugins#1818). OpenCode's own
+// client leaves such a model out of its lists (models-dev.ts, status !==
+// "deprecated").
+func Deprecated(providerID, modelID string) bool {
+	m, ok := load()[providerID].Models[modelID]
+	return ok && m.Status == "deprecated"
 }
 
 // PriceOf is the list price of a models.dev provider's model, if known.
@@ -2571,10 +2585,14 @@ func DrawsID(id string) bool {
 // in chat with pictures: gpt-image, dall-e, imagen, flux, seedream… — not
 // gemini-*-image or gpt-5-image, which chat. iFlytek Loomy's Hy-Image
 // generators (Hy-Image-3.5-preview) draw on its images API too (#4913).
+// Z-Image draws on DashScope's native image API, not chat (#7834).
 func ImagesAPI(id string) bool {
 	id = strings.ToLower(id)
 	if FilmsID(id) || namesVideo(id) {
 		return false
+	}
+	if m := bareID(id); m == "z-image" || strings.HasPrefix(m, "z-image-") {
+		return true
 	}
 	for _, w := range []string{"gpt-image", "chatgpt-image", "dall-e", "imagen", "imagine", "qwen-image", "wanx", "wan2", "seedream", "cogview", "flux", "stable-diffusion", "sdxl", "kolors", "hidream", "sensenova-u1", "hy-image", "h3-image"} {
 		if strings.Contains(id, w) {

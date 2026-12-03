@@ -572,6 +572,17 @@ var wslKinds = []wslKind{
 			}
 			return nil
 		}},
+	// Feynman, Pi's files in ~/.feynman/agent: the distro's FEYNMAN_HOME
+	// that moves it isn't read
+	{id: "feynman", name: "Feynman", dir: ".feynman/agent", bin: "feynman", in: feynmanIn,
+		asleep: func(key string) func(map[string]string) []Option {
+			if key == "model" {
+				return func(cur map[string]string) []Option {
+					return withVia(ownOptions("", cur["model"]), "feynman", magpieID+"/")
+				}
+			}
+			return nil
+		}},
 	{id: "stepcode", name: "StepCode", dir: ".stepcode", in: stepcodeIn,
 		asleep: wslOwnAsleep("stepcode", "model")},
 	// only its settings.json: its sign-in, sessions and prompt history,
@@ -1180,6 +1191,17 @@ func WSLOpen(a *Agent, path string) (string, error) {
 	return c.open(path)
 }
 
+// WSLLocal is linux, an absolute path as the distro of a spells it
+// (one an agent's own config names), where magpie opens it: through the
+// distro's root, below a link where the link leads (WSLOpen).
+func WSLLocal(a *Agent, linux string) (string, error) {
+	d, err := agentDistro(a)
+	if err != nil {
+		return "", err
+	}
+	return d.open(d.local(linux))
+}
+
 // asleep is a stopped distro's agent: its fields read what magpie last
 // saw, their options come from magpie alone, and it has no files to check,
 // sync or migrate (Path and Dir are empty); setting a field goes to the
@@ -1195,7 +1217,7 @@ func asleep(live *Agent, k wslKind, d distro) *Agent {
 		}}
 	for _, lf := range live.Fields {
 		key := lf.Key
-		f := Field{Key: key, Label: lf.Label, Quiet: lf.Quiet, Live: lf.Live, Follows: lf.Follows, Own: lf.Own, Options: lf.Options,
+		f := Field{Key: key, Label: lf.Label, Quiet: lf.Quiet, Live: lf.Live, Follows: lf.Follows, Own: lf.Own, Setting: lf.Setting, Options: lf.Options,
 			Get: func() string { return wslLastSeen(d.Name, k.memo(key)) },
 			Set: func(v string) error {
 				// opening a stopped distro's files is aborted rather than

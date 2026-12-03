@@ -364,8 +364,12 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		// and which an account can't spend for another window used up,
 		// for the accounts' sum (#4791)
 		qs = provider.WithHeldWindows(qs, usage.Clock())
-		// and which the menu bar can show, by kind, for Settings to pick
-		// among (settings.TrayWindows)
+		// and which count only models the account was set not to serve,
+		// for the Overview and the tray panel to leave out (Axel Burks on
+		// Discord)
+		qs = provider.WithModelsOff(qs)
+		// and which of the rest the menu bar can show, by kind, for
+		// Settings to pick among (settings.TrayWindows)
 		qs = withTrayKinds(qs)
 		// an account's card may be the stale copy a read under way will
 		// replace: the page asks again until it has landed (#959)
@@ -386,7 +390,7 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		provider.RefreshUsage(ctx, id, r.URL.Query().Get("user"))
-		writeJSON(rw, withTrayKinds(provider.WithHeldWindows(provider.WithWindowPeriods(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock())), usage.Clock())))
+		writeJSON(rw, withTrayKinds(provider.WithModelsOff(provider.WithHeldWindows(provider.WithWindowPeriods(provider.WithWindowStarts(usage.WithWindowHolds(provider.InProviderOrder(provider.WithCheckins(provider.Quotas(ctx))), usage.Clock()), usage.Clock())), usage.Clock()))))
 	})
 	// WorkBuddy's daily check-in pressed now, from the Usage card, for
 	// each account not in yet today, as `magpie accounts checkin` does; the
@@ -444,6 +448,21 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 			rs = []provider.WorkBuddyCheckin{}
 		}
 		writeJSON(rw, rs)
+	})
+	// a button a plugin's card names, pressed (auth.action): the plugin
+	// runs it for that card's account, and the card is read again
+	mux.HandleFunc("POST /api/usage/plugin-action", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Provider, User, ID string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Provider == "" || in.ID == "" {
+			fail(rw, errors.New("no provider or action"))
+			return
+		}
+		out, err := runPluginAction(r.Context(), in.Provider, in.User, in.ID)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, out)
 	})
 	// and one account's, from Settings' Check in now (xiaowu_95660), by
 	// its vendor and key as /api/settings lists them: asked once now,
@@ -546,3 +565,7 @@ func trafficNow() trafficJSON {
 	t, n := gw.Traffic(), gw.Busy().Requests
 	return trafficJSON{Traffic: &t, Requests: &n}
 }
+
+// runPluginAction is a plugin card's action pressed (a test's stand-in
+// says what was asked)
+var runPluginAction = provider.RunPluginAction

@@ -19,11 +19,13 @@ import (
 
 // keyRow is a gateway key as the Gateway page lists it, with what it has
 // used of its limit (#585): Used of its first, UsedAll of each (#2227),
-// in the order of its limits.
+// in the order of its limits; and Spend, what it has used today, this
+// month and in all, limited or not (CorrectRoad on X).
 type keyRow struct {
 	access.Key
-	Used    *budget.Status  `json:"used,omitempty"`
-	UsedAll []budget.Status `json:"usedAll,omitempty"`
+	Used    *budget.Status   `json:"used,omitempty"`
+	UsedAll []budget.Status  `json:"usedAll,omitempty"`
+	Spend   *budget.Spending `json:"spend,omitempty"`
 }
 
 // keyModelJSON is a model a gateway key may be held to, as its picker
@@ -59,9 +61,9 @@ type keyMCPJSON struct {
 func withLimits(keys []access.Key) []keyRow {
 	now := time.Now()
 	out := make([]keyRow, 0, len(keys))
-	all := budget.AllOf(keys, now)
+	all, spend := budget.AllWithSpend(keys, now)
 	for i, k := range keys {
-		row := keyRow{Key: k, UsedAll: all[i]}
+		row := keyRow{Key: k, UsedAll: all[i], Spend: &spend[i]}
 		if len(row.UsedAll) > 0 {
 			row.Used = &row.UsedAll[0]
 		}
@@ -190,6 +192,20 @@ func callerKeyRoutes(mux *http.ServeMux) {
 			var media []catalog.Model
 			media = append(media, gateway.Drawers(p)...)
 			media = append(media, gateway.Videomakers(p)...)
+			// and the audio, embedding and rerank models, which a held key
+			// is held to as well (#8073; modelAllowed): a model that is off
+			// is left out
+			if !p.DecideOnly() && !p.ServesNone() {
+				disabled := provider.DisabledPattern()
+				ms := p.AudioModels()
+				ms = append(ms, gateway.RetrievalModels(p, catalog.ServesEmbedding)...)
+				ms = append(ms, gateway.RetrievalModels(p, catalog.ServesRerank)...)
+				for _, m := range ms {
+					if disabled(p.ID, m.ID) == "" {
+						media = append(media, m)
+					}
+				}
+			}
 			for _, e := range media {
 				id := p.ID + "/" + e.ID
 				if slices.ContainsFunc(out, func(m keyModelJSON) bool { return strings.EqualFold(m.ID, id) }) {

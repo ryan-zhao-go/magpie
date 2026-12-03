@@ -183,8 +183,9 @@ func (p Provider) test(ctx context.Context) []Result {
 		if model == "" && q.zenPublic() {
 			return []Result{{Protocol: proto, Error: zenPublicNone}}
 		}
-		url, body := tiny(q, proto, UpstreamName(p, model))
-		ctx, b := q.tested(p.loggedAs(ctx, q), url, asClient(client, proto, body))
+		sent := UpstreamName(p, model)
+		url, body := tiny(ctx, q, proto, sent)
+		ctx, b := q.tested(p.loggedAs(ctx, q), sent, url, asClient(client, proto, body))
 		return []Result{probe(ctx, q, proto, url, b, model, testWait)}
 	}
 	if p.isClaudeAccount() {
@@ -215,8 +216,9 @@ func (p Provider) test(ctx context.Context) []Result {
 			// of its models, which is no fault of the key's
 			continue
 		}
-		url, body := tiny(q, proto, UpstreamName(p, model))
-		ctx, b := q.tested(p.loggedAs(ctx, q), url, body)
+		sent := UpstreamName(p, model)
+		url, body := tiny(ctx, q, proto, sent)
+		ctx, b := q.tested(p.loggedAs(ctx, q), sent, url, body)
 		r := probe(ctx, q, proto, url, b, model, testWait)
 		// a model the vendor lists and serves this key on no account
 		// (sub2api's 404 "… is not supported by any configured account in
@@ -231,8 +233,9 @@ func (p Provider) test(ctx context.Context) []Result {
 			if len(p.KeysOn()) == 0 {
 				q = p.routedTo(next)
 			}
-			url, body := tiny(q, proto, UpstreamName(p, next))
-			ctx, b := q.tested(p.loggedAs(ctx, q), url, body)
+			sent := UpstreamName(p, next)
+			url, body := tiny(ctx, q, proto, sent)
+			ctx, b := q.tested(p.loggedAs(ctx, q), sent, url, body)
 			r = probe(ctx, q, proto, url, b, next, testWait)
 		}
 		if le := (*catalog.ListError)(nil); model == "" && errors.As(listErr, &le) && le.Status == http.StatusUnauthorized {
@@ -257,8 +260,10 @@ func (p Provider) test(ctx context.Context) []Result {
 }
 
 // tiny is the smallest request for model on proto's endpoint, streamed
-// to a backend that only streams.
-func tiny(q Provider, proto Protocol, model string) (url, body string) {
+// to a backend that only streams. A Gemini API whose headers for the
+// model ctx names (WithModel) carry the provider part of model's name is
+// asked for the rest of it, as the gateway asks it (GeminiURLModel).
+func tiny(ctx context.Context, q Provider, proto Protocol, model string) (url, body string) {
 	if kind := retrievalOf(model); kind != "" && proto == Chat && q.Account == nil {
 		// an embedding or rerank model chats nowhere: it is asked where
 		// the gateway sends it (retrieve), the OpenAI-style base's
@@ -266,11 +271,24 @@ func tiny(q Provider, proto Protocol, model string) (url, body string) {
 		// only those detected nothing, asked on /chat/completions)
 		return tinyRetrieval(q.OpenAIBase(), kind, model)
 	}
+	if proto == Gemini && !q.IsVertex() && !q.FactoryGemini() {
+		model = q.GeminiURLModel(q.modelOf(ctx), model) // its URL names it, nothing else
+	}
 	url, body = tinyBody(q, proto, model)
 	if q.Account != nil && q.Account.Stream && body != "" {
 		body = strings.TrimSuffix(body, "}") + `,"stream":true}`
 	}
 	if q.OpenCodeFree(model) && body != "" {
+		if q.ZenFreeOnGo(model) && proto != Gemini {
+			// one of Zen's free models an OpenCode Go key lists, asked at
+			// Zen's free tier as the gateway asks it (forwardOnce), and
+			// signed there with the public key (probeOnce); asked at Go
+			// it was refused "isn't included in OpenCode Go" (CorrectRoad
+			// on X, 测试模型)
+			if u := ZenFreeOnGoURL(url, proto); u != "" {
+				url = u
+			}
+		}
 		url, body = OpenCodeFreeURL(url, proto), zenFreeProbe(proto, body)
 	}
 	if q.IsCline() && body != "" {
@@ -379,11 +397,11 @@ func tinyBody(q Provider, proto Protocol, model string) (url, body string) {
 			// OpenAI's own API, Azure's and Bedrock's turn max_tokens away
 			// on their reasoning models (GoxxKintBlade on X: every model
 			// of an OpenAI key red, "Use 'max_completion_tokens' instead")
-			return q.mantleBase(q.Chat, model) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":16}`, model)
+			return q.mantleBase(q.Base(Chat), model) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":16}`, model)
 		}
 		return q.Base(Chat) + "/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_tokens":16}`, model)
 	case Responses:
-		return q.mantleBase(q.Responses, model) + "/responses", fmt.Sprintf(`{"model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"max_output_tokens":16}`, model)
+		return q.mantleBase(q.Base(Responses), model) + "/responses", fmt.Sprintf(`{"model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"max_output_tokens":16}`, model)
 	case Anthropic:
 		if q.IsVertex() {
 			// Claude at the project, as Anthropic's Vertex SDK asks it
@@ -391,7 +409,7 @@ func tinyBody(q Provider, proto Protocol, model string) (url, body string) {
 			at, b, _ := VertexClaudeRequest("/v1/messages", fmt.Appendf(nil, `{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, model))
 			return q.Base(Anthropic) + at, string(b)
 		}
-		return q.Anthropic + "/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, model)
+		return q.Base(Anthropic) + "/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, model)
 	case Gemini:
 		if q.IsVertex() {
 			return vertexTest(q, model)
@@ -512,7 +530,7 @@ func tinyDrawing(q Provider, model string) (url, body string) {
 	if HostOf(q.Chat) == "openrouter.ai" {
 		path = "/images"
 	}
-	return strings.TrimRight(q.Chat, "/") + path, string(b)
+	return strings.TrimRight(q.Base(Chat), "/") + path, string(b)
 }
 
 // TestModels sends each of models the smallest request, a few at a time,
@@ -586,7 +604,7 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 	} else {
 		var ok bool
 		if acct, ok = p.accountFor(model); !ok {
-			return Result{Model: model, Error: "every account that's on is set not to serve this model"}
+			return Result{Model: model, Error: AccountsBarred}
 		}
 	}
 	ctx, p = p.loggedAs(ctx, acct), acct
@@ -638,7 +656,11 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 	// a key made for that endpoint, else one made for any, that sees it
 	q, ok := p.keySeeing(proto, model)
 	if !ok {
-		return Result{Protocol: proto, Model: model, Error: "no key that's on sees this model"}
+		why := "no key that's on sees this model"
+		if p.keysBarred(model) {
+			why = KeysBarred
+		}
+		return Result{Protocol: proto, Model: model, Error: why}
 	}
 	if draws {
 		// as the gateway does, one the images API doesn't serve is tried
@@ -651,8 +673,8 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 		url, body := tinyDrawing(q, model)
 		r := probe(ctx, q, proto, url, []byte(body), model, drawWait)
 		if !r.OK && q.Account == nil && ((r.Status == 404 || r.Status == 405) && HostOf(q.Chat) != "openrouter.ai" || r.Status == 400 && catalog.PointsToChat(r.Error)) {
-			url, body := tiny(q, proto, model)
-			ctx, b := q.tested(ctx, url, body)
+			url, body := tiny(ctx, q, proto, model)
+			ctx, b := q.tested(ctx, model, url, body)
 			if c := probe(ctx, q, proto, url, b, model, testWait); c.OK {
 				return c
 			}
@@ -694,6 +716,31 @@ func (p Provider) testOne(ctx context.Context, model string) Result {
 		}
 	}
 	return r
+}
+
+// AccountsBarred and KeysBarred are why a test of a model went to no
+// account, or key, when every one that's on has a list of models of its
+// own that leaves it out (AccountServes): with where to change that, by
+// the labels the account's row shows. The GUI translates them whole.
+const (
+	AccountsBarred = "every account that's on is set not to serve this model: in Providers, click the model count on an account's row (such as “2 models”), tick this model and Save, or choose All models"
+	KeysBarred     = "every key that's on is set not to serve this model: in Providers, click the model count on a key's row (such as “2 models”), tick this model and Save, or choose All models"
+)
+
+// keysBarred says whether a key that's on sees model, by its plan and its
+// vendor's list, and every such key's own list of models leaves it out.
+func (p Provider) keysBarred(model string) bool {
+	sees := false
+	for _, k := range p.KeysOn() {
+		if !p.Serves(k, model) {
+			continue
+		}
+		if p.AccountServes(keyID(k.Key), model) {
+			return false
+		}
+		sees = true
+	}
+	return sees
 }
 
 // keySeeing is p with the key a test of model on proto goes with: of
@@ -790,11 +837,11 @@ func (p Provider) loggedAs(ctx context.Context, q Provider) context.Context {
 // testOn is model's test on proto's endpoint with p's key, asked for by
 // its upstream name, as client would ask it when one is named (TestAs).
 func (p Provider) testOn(ctx context.Context, client string, proto Protocol, model, upstream string) Result {
-	url, body := tiny(p, proto, upstream)
+	url, body := tiny(ctx, p, proto, upstream)
 	if client != "" {
 		body = asClient(client, proto, body)
 	}
-	ctx, b := p.tested(ctx, url, body)
+	ctx, b := p.tested(ctx, upstream, url, body)
 	return probe(ctx, p, proto, url, b, model, testWait)
 }
 
@@ -868,7 +915,10 @@ func (p Provider) testModel(q Provider, proto Protocol, skip ...string) string {
 	} {
 		for _, pool := range pools {
 			for _, m := range pool {
-				if public && !p.OpenCodeFree(m.ID) {
+				if public && !p.OpenCodeFree(m.ID) || !public && p.ZenFreeOnGo(m.ID) {
+					// a Go key is tested on a model Go serves it, never
+					// on one of Zen's free models it lists, which the
+					// public key answers whatever the key (opencode_go_zen.go)
 					continue
 				}
 				if !p.DecidesModel(m.ID) && !off(p.ID, m.ID) && !slices.Contains(skip, m.ID) && want(m.ID) && sees(m.ID) {
@@ -1106,6 +1156,9 @@ func (p Provider) v1Missable(proto Protocol) string {
 
 func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body []byte, model string, wait time.Duration) (r Result) {
 	ctx = WithModel(ctx, p.ID, model) // the model's own headers, as its requests carry
+	if ModelProxy(p.ID, model) != "" {
+		ctx = p.Via(ctx) // and its own proxy (modelproxy.go)
+	}
 	r = Result{Protocol: proto, Model: model}
 	if model == "" {
 		r.Error = "no model to try: expose one, or refresh the model list"
@@ -1177,7 +1230,7 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		// the test is told the error (WaitHeader, plugins#827)
 		req.Header.Set(WaitHeader, strconv.Itoa(int(wait/time.Second)))
 	}
-	if err := p.Sign(ctx, req, proto, body); err != nil {
+	if err := p.zenFreeSigner(req).Sign(ctx, req, proto, body); err != nil {
 		r.Error = err.Error()
 		return r
 	}
@@ -1232,6 +1285,12 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		// a GLM Coding Plan's key at Zhipu's pay-as-you-go endpoint
 		res, err = RetryZhipuCoding(p, req, res, send)
 	}
+	if err == nil && OpenCodeURL(req.URL.String()) {
+		// a free model OpenCode Go turns away ("Model is unavailable",
+		// "isn't included in OpenCode Go") asked at Zen's free tier with
+		// the public key, as the gateway asks it
+		res, err = RetryOpenCodeFreeOnZen(p, proto, req, res, send)
+	}
 	if err == nil {
 		// Zhipu's Responses API refuses a key 200, in an envelope: the
 		// refusal it is, not a green check (@xanahopper on X)
@@ -1274,7 +1333,7 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 	}
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 	r.Error = APIError(b, res.Status)
-	if hint := p.NoCreditHint(res.StatusCode, b); hint != "" {
+	if hint := p.RefusalHint(res.StatusCode, b); hint != "" {
 		r.Error += " — " + hint
 	}
 	if p.IsPlugin() && res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") != "" && strings.Contains(strings.ToLower(r.Error), "queued") {
