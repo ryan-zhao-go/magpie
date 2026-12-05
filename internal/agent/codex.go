@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,8 +18,6 @@ import (
 	"sync"
 	satomic "sync/atomic"
 	"time"
-
-	"github.com/pelletier/go-toml/v2"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexcat"
@@ -184,7 +183,7 @@ type codexTop struct {
 func codexTopOf(path string) (*codexTop, error) {
 	doc, err := filememo.ReadNow("codex top", path, func(b []byte) (*codexTop, error) {
 		var doc codexTop
-		if err := toml.Unmarshal(edit.TOMLWithout(edit.TrimBOM(b), "projects"), &doc); err != nil {
+		if err := edit.UnmarshalTOML(edit.TOMLWithout(b, "projects"), &doc); err != nil {
 			return nil, err
 		}
 		return &doc, nil
@@ -325,7 +324,10 @@ func codexIn(at place) *Agent {
 	// Codex takes on a switch to it. The models Codex used are among the
 	// first 100, which is all the Codex app reads (codexcat.Fit).
 	list := func() []byte {
-		return codexcat.CatalogUsed(magpieModels(at.list("codex")), get("model_reasoning_effort"), usage.CodexUsed())
+		// with the bare slugs of a ChatGPT account's own models, which the
+		// reset after a takeover sets the model back to
+		// (codexcat.WithBareSlugs)
+		return codexcat.WithBareSlugs(codexcat.CatalogUsed(magpieModels(at.list("codex")), get("model_reasoning_effort"), usage.CodexUsed()))
 	}
 	ownList := func() []byte {
 		cur, _ := edit.Read(catalogPath)
@@ -543,15 +545,16 @@ func codexIn(at place) *Agent {
 			return nil
 		}
 		// relisted: a named file now lists other models (a provider added
-		// or removed in magpie, a model the backend lists now), which
+		// or removed in magpie, a model the backend lists now), or its
+		// models in another order (a provider or a model dragged), which
 		// the app's app-server, reading the file only as it starts, would
-		// show only at the app's next launch (ashh on Discord)
+		// show only at the app's next launch (ashh on Discord, twice)
 		relisted := false
 		if cur, err := edit.Read(deskPath); err != nil || string(cur) != string(b) {
 			if err := edit.WriteAtomic(deskPath, b); err != nil {
 				return err
 			}
-			relisted = named && deskSlugs(cur) != deskSlugs(b)
+			relisted = named && deskNames(cur) != deskNames(b)
 		}
 		if named && relisted {
 			stash(map[string]string{at.key("codex.desk_at"): strconv.FormatInt(time.Now().UnixNano(), 10)})
@@ -2187,7 +2190,7 @@ func codexIn(at place) *Agent {
 			if err != nil {
 				return ""
 			}
-			return deskSlugs(b)
+			return deskNames(b)
 		},
 		HoldMatters: func() bool {
 			return stashShared()[at.key("codex.login")] == "" && chatGPT() &&
@@ -2366,6 +2369,15 @@ func codexIn(at place) *Agent {
 			if wired() && viaBase() && !hasProvider() {
 				if err := putProvider(); err != nil {
 					return err
+				}
+			}
+			// in a distro, the base URL magpie wrote where the distro
+			// doesn't reach magpie now follows it (codexWSLStale)
+			if wired() {
+				if u := get("openai_base_url"); codexWSLStale(at, u) {
+					if err := edit.SetTOMLTop(path, edit.KV{Path: "openai_base_url", Value: at.codexURL()}); err != nil {
+						return err
+					}
 				}
 			}
 			// CC Switch's tables, left from before magpie took them over
@@ -3087,6 +3099,34 @@ func codexKeptGateway(path string) string {
 	return cmp.Or(kept(base, gateway.CodexPath), table, gateway.URL())
 }
 
+// codexWSLStale says u, the openai_base_url of Codex in a distro, is
+// magpie's gateway where the distro doesn't reach it now: its own
+// 127.0.0.1 under NAT, where that is the distro, not Windows, or an address
+// it reached Windows at before (a via let go, an older WSL network). Sync
+// keeps only an empty one up to date while magpie is Codex's provider, and
+// a move only one at the address moved from, so CyberCaius's (Discord)
+// kept http://127.0.0.1:3425/backend-api/codex in Debian-Trixie under NAT
+// beside a base_url on the via: a thread on Codex's built-in provider went
+// nowhere. One with a path of its own before magpie's is the user's proxy's.
+func codexWSLStale(at place, u string) bool {
+	if at.wsl == nil {
+		return false
+	}
+	base, ok := strings.CutSuffix(strings.TrimSuffix(strings.TrimSpace(u), "/"), gateway.CodexPath)
+	if !ok || base == at.gw() {
+		return false
+	}
+	p, err := url.Parse(base)
+	if err != nil || p.Scheme != "http" || p.Path != "" || p.User != nil || p.RawQuery != "" || p.Fragment != "" {
+		return false
+	}
+	if h := p.Hostname(); h == "localhost" || net.ParseIP(h).IsLoopback() {
+		// the distro's own: Windows' only where WSL relays it
+		return offLoopback(at.gw()) && p.Port() == gateway.Port()
+	}
+	return wslHost(base)
+}
+
 // codexMoveGateway points Codex's config at to where it names magpie's
 // gateway at from: openai_base_url and [model_providers.magpie]'s
 // base_url, each only when it is at from; anything else is the user's.
@@ -3340,24 +3380,44 @@ func TakeCodexLeftovers() (bool, error) {
 	return codex(home).TakeLeftovers()
 }
 
-// deskSlugs is the models a list for the Codex app names, sorted; "" for
-// one that can't be read. Their order, efforts, names and text changing
-// is no new list for a running app-server: its next launch reads them.
-func deskSlugs(b []byte) string {
+// deskNames is what the picker of an app-server reading the list b for
+// the Codex app shows: the models it lists, in its order (priority, then
+// place in the file), then the hidden ones, sorted; "" for one that can't
+// be read. A model added, removed, shown, hidden or moved is another
+// list; its efforts, names and text changing are not, and wait for the
+// app-server's next launch.
+func deskNames(b []byte) string {
+	type entry struct {
+		Slug       string `json:"slug"`
+		Visibility string `json:"visibility"`
+		Priority   int    `json:"priority"`
+	}
 	var l struct {
-		Models []struct {
-			Slug string `json:"slug"`
-		} `json:"models"`
+		Models []entry `json:"models"`
 	}
 	if json.Unmarshal(b, &l) != nil {
 		return ""
 	}
-	slugs := make([]string, 0, len(l.Models))
+	var listed []entry
+	var hidden []string
 	for _, m := range l.Models {
-		slugs = append(slugs, m.Slug)
+		if m.Visibility == "hide" {
+			hidden = append(hidden, m.Slug)
+		} else {
+			listed = append(listed, m)
+		}
 	}
-	slices.Sort(slugs)
-	return strings.Join(slugs, "\n")
+	slices.SortStableFunc(listed, func(a, b entry) int { return cmp.Compare(a.Priority, b.Priority) })
+	slices.Sort(hidden)
+	names := make([]string, 0, len(l.Models)+1)
+	for _, m := range listed {
+		names = append(names, m.Slug)
+	}
+	// the hidden ones after a line of their own: one shown or hidden is
+	// another list too
+	names = append(names, "")
+	names = append(names, hidden...)
+	return strings.Join(names, "\n")
 }
 
 // CodexDesktopList is the list a Codex beside its ChatGPT sign-in is

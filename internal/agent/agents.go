@@ -38,6 +38,14 @@ func init() {
 		}
 		return out
 	}
+	// a search's agent is any of the names the agent goes by
+	sessions.AgentNames = func() map[string][]string {
+		names := map[string][]string{}
+		for _, a := range All() {
+			names[a.ID] = append(append(names[a.ID], a.SharedName(), a.Name), a.Aliases...)
+		}
+		return names
+	}
 	// the Sessions page reads the sessions of the agents in WSL distros
 	sessions.WSLHomes = wslHomes
 	sessions.WSLRunning = WSLRunning
@@ -97,6 +105,13 @@ func init() {
 	// switch of agy's account the user picked (agy_app.go)
 	if restartOnMac || restartOnWindows {
 		provider.AgyAppQuit = agyAppQuit
+	}
+	// and whether agy has `agy usage`, which magpie reads the account agy
+	// is on with by itself (agy_auto_read.go): its --version, kept per
+	// binary
+	provider.AgyVersion = func() string {
+		home, _ := homes()
+		return agy(home).InstalledVersion()
 	}
 	// and what the Codex app holds is read while Codex takes magpie's
 	// models beside its sign-in, Codex switched off in magpie or not
@@ -235,8 +250,11 @@ var others = []*Agent{
 	{ID: "kimi-code-desktop", Name: "Kimi Code Desktop", Icon: "kimi-code-desktop", UA: []string{"kimi-code-desktop"}},
 	// Kettu (kettu.sh) runs the user's own `codex app-server` with its name
 	// as clientInfo, which Codex makes its originator and User-Agent
-	// ("Kettu/0.169.0 (...)"), so its Codex turns are Kettu's and were drawn
-	// as the cube. Its icon is the app's own build/icon.png, inside an SVG.
+	// ("Kettu/0.169.0 (...)"), so its Codex turns were Kettu's and drawn
+	// as the cube. The gateway counts those, with Codex's turn headers, as
+	// Codex's now (codexForHost), as it does T3 Code's and Orca's; the name
+	// is kept for the rest and for calls recorded before. Its icon is the
+	// app's own build/icon.png, inside an SVG.
 	{ID: "kettu", Name: "Kettu", Icon: "kettu-color", UA: []string{"kettu"}},
 	// Raft (slock's raft-computer) runs Pi in each of its agents' folders;
 	// Sessions lists those as Raft's (internal/sessions/raft.go), while
@@ -372,6 +390,7 @@ func onMachine(home, cfg string) []*Agent { return dropMoved(onMachineAll(home, 
 func onMachineAll(home, cfg string) []*Agent {
 	return append([]*Agent{
 		claude(home),
+		ccHaha(home),
 		claudeDesktop(home),
 		claudeScience(),
 		codex(home),
@@ -453,6 +472,7 @@ func onMachineAll(home, cfg string) []*Agent {
 		piDesktop(home),
 		liveAgent(home),
 		raycast(home),
+		tinycast(home),
 		kiroCrew(home),
 		t3code(home),
 		orca(home, cfg),
@@ -1548,9 +1568,13 @@ func sameGateway(base, v1 string) bool {
 }
 
 func opencode(home, cfg string) *Agent {
-	return openCodeLike(here(home), "opencode", "OpenCode", "opencode", "opencode",
+	a := openCodeLike(here(home), "opencode", "OpenCode", "opencode", "opencode",
 		openCodeDir(cfg), filepath.Join(home, ".local", "share", "opencode", "auth.json"),
 		[]string{"opencode"}, "oc")
+	// one of its desktop apps, which runs its own opencode on this config,
+	// before it has made the folder (opencode_desktop.go)
+	a.sign = func() bool { return (&Agent{ID: "opencode"}).HasApp() }
+	return a
 }
 
 // opencodeIn is OpenCode in a WSL distro (see wsl.go): its config in
@@ -1972,6 +1996,8 @@ func piLikeKeyed(at place, id, name, dir string, key func() string) *Agent {
 		a.Fields = append(a.Fields, piSubagentEffortField(at, id, dir, path))
 		// the protocol it asks magpie's models on (pi_protocol.go)
 		a.Fields = append(a.Fields, piProtocolField(at, modelsPath, writeMagpie, viaExt))
+		// prompt cache and session-affinity provider settings (pi_compat.go)
+		a.Fields = append(a.Fields, piCompatFields(at, modelsPath, viaExt)...)
 	}
 	return a
 }

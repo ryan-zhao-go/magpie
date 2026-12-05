@@ -133,6 +133,10 @@ type Provider struct {
 	// reply has been sent: models as agents pick them (provider/model),
 	// tried in order.
 	Fallback []string `json:"fallback,omitempty"`
+	// alone is set on the copy the gateway routes a request that must stay
+	// on this provider (Alone): no fallback, its own or settings', is
+	// tried for it
+	alone bool
 
 	// Routing is how requests spread over the keys or accounts it has on:
 	// "" smart, the first while it has quota to spare, then whichever has
@@ -214,11 +218,15 @@ type Provider struct {
 	// used-up account (a switch off it, becoming its provider for it)
 	// restart it either way: the app greys Send there (8b0132b3d).
 	RestartApp bool `json:"restartApp,omitempty"`
-	// AutoSwitch, on Antigravity CLI's subscription with SwitchOnly, has
-	// magpie sign agy in to the next account with room by itself when the
-	// one it is on runs low (SwitchAgyWhenSpent). Off, the default, agy's
-	// account changes only when the user picks one (#1908).
+	// AutoSwitch, under SwitchOnly, has magpie move Codex's own sign-in to
+	// the next account with room (NextLogin), or sign agy in with
+	// SwitchAgyWhenSpent. Codex defaults on for a configuration saved
+	// before the choice existed; agy defaults off (#1908, #8542).
 	AutoSwitch bool `json:"autoSwitch,omitempty"`
+	// AutoSwitchSet distinguishes an explicit AutoSwitch choice from the
+	// old Codex configuration that had no such choice. It is kept on this
+	// computer with SwitchOnly, and lets false stay off after a restart.
+	AutoSwitchSet bool `json:"autoSwitchSet,omitempty"`
 	// KeepSelf, on a Remote magpie that turned out to be this magpie
 	// (SelfAnswered), keeps it in routing anyway: left alone, such a
 	// provider is left out (SelfLeftOut). It is this computer's own, as
@@ -387,6 +395,14 @@ type Provider struct {
 	// once through DeepSeek's Files API, for a day, and the turns name it
 	// by its file id (gateway's deepseek_files.go, #5407).
 	ImageFilesOff bool `json:"imageFilesOff,omitempty"`
+
+	// Flex, `flex=on`, asks Volcengine Ark's pay as you go at its Flex
+	// tier (在线推理（低优）, ArkFlexTier): service_tier "flex" goes in
+	// every Chat, Responses and Messages request a key of it sends to
+	// /api/v3, unless the request names a tier of its own. Its Coding and
+	// Agent Plan keys go as before; they don't serve it (ark_flex.go,
+	// gateway's ark_flex.go).
+	Flex bool `json:"flex,omitempty"`
 
 	// UpstreamProviders, on a Remote magpie, `upstream-providers=on`, names each
 	// of its models in the agents' lists by the provider serving it on
@@ -907,6 +923,10 @@ type file struct {
 	// successor's API magpie put beside them once (carrySearch), so one
 	// the user removes after that stays removed.
 	SearchesCarried []string `json:"searchesCarried,omitempty"`
+	// QuietSearchesDropped: the search APIs of a provider that acts only
+	// when asked that magpie had put on the list itself were taken off,
+	// once (dropQuietSearches); one the user adds after stays.
+	QuietSearchesDropped bool `json:"quietSearchesDropped,omitempty"`
 	// NoAutoGroups: the user turned off the groups magpie finds on its
 	// own (SetAutoGroups); the groups they made or changed stay.
 	NoAutoGroups bool `json:"noAutoGroups,omitempty"`
@@ -1092,9 +1112,17 @@ func store(f file) error {
 		}
 		return err
 	}
+	// what each group was before this write, for its history
+	histMu.Lock()
+	was, known := storedGroups()
 	if err := writeStored(p, append(b, '\n')); err != nil {
+		histMu.Unlock()
 		return err
 	}
+	if known {
+		recordGroups(was, f.Groups)
+	}
+	histMu.Unlock()
 	pruneIcons(f)
 	// what agents were handed of the catalog may be out of date now
 	catalog.Touched()
@@ -1264,6 +1292,9 @@ func allProviders() []Provider {
 		if a.ID == "antigravity" { // picked before its levels were one model
 			a.Models = antigravityPicks(a.Models)
 		}
+		// a plugin's, picked before its plugin listed them as one model
+		// (plugin_former.go)
+		a = withFormerPicks(a)
 		out = append(out, a)
 	}
 	return ordered(out, own.order)
@@ -1342,7 +1373,7 @@ func withPicks(a, pk Provider) Provider {
 func accountSettings(a, pk Provider) Provider {
 	a.PickedFrom, a.Delisted, a.DelistedAt = pk.PickedFrom, pk.Delisted, pk.DelistedAt
 	a.Models, a.Unlisted, a.Off, a.Fallback, a.Routing, a.Affinity, a.KeepLogin, a.KeepLoginAs, a.Contexts, a.Family = pk.Models, pk.Unlisted, pk.Off, pk.Fallback, pk.Routing, pk.Affinity, pk.KeepLogin, pk.KeepLoginAs, pk.Contexts, pk.Family
-	a.SwitchOnly, a.RestartApp, a.AutoSwitch = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch
+	a.SwitchOnly, a.RestartApp, a.AutoSwitch, a.AutoSwitchSet = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch, pk.AutoSwitchSet
 	a.Sink, a.NoModels, a.BestInFamily, a.FreeOnly = pk.Sink, pk.NoModels, pk.BestInFamily, pk.FreeOnly
 	a.NativeCompaction = pk.NativeCompaction
 	a.PromptAsWritten = pk.PromptAsWritten
@@ -1488,7 +1519,21 @@ func Slug(name string) string {
 }
 
 // Save adds or replaces a provider.
-func Save(p Provider) error {
+func Save(p Provider) error { return save(p, false) }
+
+// SavePicks is Save of a provider whose picks (Models) the user has just
+// made, looking at its list as it is now: in an editor, the TUI's toggles
+// or `models=`. The list is kept with them as the list they were picked
+// from (PickedFrom) even when they are the picks saved before. A model
+// listed since and served beside those picks (withNewlyListed), which the
+// editor shows ticked, is then left out when the user unticks it: kept
+// with the old list, it was new again and came back on every Save (Alex
+// on Discord: OpenCode Go's free models, Zen's listed beside them since
+// 12-02, couldn't be unticked). Save of the same picks for anything else
+// (a rename, a proxy) keeps the list they were picked from.
+func SavePicks(p Provider) error { return save(p, true) }
+
+func save(p Provider, picked bool) error {
 	// a key given a Vertex AI provider is refused here, before normalize
 	// drops it: it would never be sent
 	if p.IsVertex() && len(p.Keys) > 0 {
@@ -1618,7 +1663,7 @@ func Save(p Provider) error {
 		was = &f.Providers[i]
 	}
 	p.Models, p.Delisted = goneKeptAside(p, was)
-	p.PickedFrom = listedWith(p, was)
+	p.PickedFrom = listedWith(p, was, picked)
 	p.Delisted = delistedWith(p, was)
 	p.DelistedAt = delistedAtWith(p, was)
 	if was != nil {
@@ -1751,7 +1796,8 @@ func delistedAtWith(p Provider, was *Provider) time.Time {
 
 // listedWith is what p.PickedFrom is saved as: none without picks; what was
 // kept with the picks when they are the same picks; and the models listed
-// now when the picks are new, as the user picked them from that list. While
+// now when the picks are new, or made again from the list as it is
+// (picked, SavePicks), as the user picked them from that list. While
 // some picks are set aside, the list is known to be short, so those listed
 // when the picks were saved before are kept too: a model the user saw and
 // left unpicked isn't new when the list that left it out for a while has it
@@ -1761,24 +1807,31 @@ func delistedAtWith(p Provider, was *Provider) time.Time {
 // provider of keys saved before PickedFrom was kept is given it at its next
 // Save, the same picks too, as withNewlyListed serves those picks as they
 // are until it has one (TestLegacyPicksOfEveryModelGetPickedFromAtSave).
-func listedWith(p Provider, was *Provider) []string {
+func listedWith(p Provider, was *Provider, picked bool) []string {
 	if len(p.Models) == 0 {
 		return nil
 	}
+	// the same picks, saved for something else: the list they were
+	// picked from stays (picked: made just now, from the list as it is,
+	// SavePicks)
 	same := was != nil && slices.Equal(normalModels(was.Models), normalModels(p.Models))
-	if same && was.PickedFrom != nil {
+	if same && !picked && was.PickedFrom != nil {
 		return was.PickedFrom
 	}
 	from := p
 	if q, err := Find(p.ID); err == nil {
 		from = *q // with its account, whose list it is
 	}
-	if same && (from.Account != nil || p.Account != nil) {
+	if same && !picked && (from.Account != nil || p.Account != nil) {
 		return was.PickedFrom // a subscription keeps the date rule
 	}
 	var ids []string
 	for _, m := range from.Available() {
 		ids = append(ids, m.ID)
+	}
+	if same && len(ids) == 0 {
+		// no list read now says nothing of what the user saw
+		return was.PickedFrom
 	}
 	if was != nil && len(ids) > 0 && len(delistedWith(p, was)) > 0 {
 		for _, id := range was.PickedFrom {
@@ -2442,9 +2495,12 @@ func normalize(p Provider) Provider {
 			p.KeysURL = cmp.Or(r.KeysURL, p.KeysURL)
 			p.Website = cmp.Or(r.Website, p.Website)
 			// the catalog follows the region unless the user gave one
-			// of their own: the preset's or a region's is magpie's
+			// of their own: the preset's or a region's is magpie's, and
+			// so are Z.ai's from before it read its own dollar prices
+			// (#8599), Zhipu's yuan catalog alone
+			oldZai := p.Preset == "zai" && (p.Catalog == "zhipuai" || p.Catalog == "zai-coding-plan, zhipuai")
 			if slices.ContainsFunc(pr.Regions, func(x Region) bool { return x.Catalog != "" }) &&
-				(p.Catalog == pr.Catalog || slices.ContainsFunc(pr.Regions, func(x Region) bool { return x.Catalog == p.Catalog })) {
+				(oldZai || p.Catalog == pr.Catalog || slices.ContainsFunc(pr.Regions, func(x Region) bool { return x.Catalog == p.Catalog })) {
 				p.Catalog = cmp.Or(r.Catalog, pr.Catalog)
 			}
 		}
@@ -2994,6 +3050,49 @@ func HostOf(u string) string {
 		u = u[:i]
 	}
 	return strings.ToLower(u)
+}
+
+// UpstreamOrigin is the scheme://host[:port] every endpoint p is sent to shares,
+// for a middleware's onProvider to tell where a try goes whatever the
+// provider is called (#8519). It carries no userinfo, path, query or
+// fragment, so nothing a URL can hold a secret in. It is "" when p's
+// protocols go to different hosts (the try's protocol isn't chosen yet
+// when onProvider runs), for a plugin, whose transport is its own, and
+// when a base isn't an http(s) URL.
+func (p Provider) UpstreamOrigin() string {
+	if p.IsPlugin() {
+		return ""
+	}
+	origin := ""
+	for pr := range p.speaking {
+		o := urlOrigin(p.Base(pr))
+		if o == "" || origin != "" && o != origin {
+			return ""
+		}
+		origin = o
+	}
+	return origin
+}
+
+// urlOrigin is u's lower-cased scheme://host[:port], an IPv6 host in
+// brackets; "" when u isn't an http(s) URL with a host.
+func urlOrigin(u string) string {
+	v, err := url.Parse(strings.TrimSpace(u))
+	if err != nil || v.Hostname() == "" {
+		return ""
+	}
+	scheme := strings.ToLower(v.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := strings.ToLower(v.Hostname())
+	if port := v.Port(); port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host
 }
 
 // Mask hides all but the ends of a secret.

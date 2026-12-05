@@ -625,8 +625,10 @@ func clientNamedWorkDir(req *Request) string {
 // working directory: /x", alone on its line or inside a longer one) is no
 // caller's word. Only the forms a caller states in a turn are read there
 // (Codex's <environment_context> is one of the user's, OpenCode's <env> a
-// later message), and a line quoted from Claude Code's own words — its
-// instructions or a --bare run's "CWD:" — is never one of them.
+// later message, Claude Code's environment as a <system-reminder> text of
+// its own, claudeEnvReminder), and a line quoted from Claude Code's own
+// words — its instructions or a --bare run's "CWD:" — is never one of
+// them.
 //
 // Of the texts that name a folder, the first goes: the one the
 // conversation started in (in that text, its last line). A caller that
@@ -679,12 +681,42 @@ func clientNamedWorkPlace(req *Request) (dir string, inTurns bool) {
 			continue
 		}
 		for _, p := range m.Parts {
-			if p.Kind == Text {
-				look(p.Text, true, clientTurnWorkDir)
+			if p.Kind != Text {
+				continue
 			}
+			if env, ok := claudeEnvReminder(p.Text); ok {
+				look(env, true, clientSaidWorkDir)
+				continue
+			}
+			look(p.Text, true, clientTurnWorkDir)
 		}
 	}
 	return dir, inTurns
+}
+
+// claudeEnvReminder is the environment a client Claude Code gives in a
+// user turn, as a text of its own: "<system-reminder>\n# Environment\nYou
+// have been invoked in the following environment: \n - Primary working
+// directory: /x …</system-reminder>" (2.1.336 to a server it sends no
+// {role: "system"} message, captured), or "# Environment update" when its
+// folder moved. Unread, a Claude Code client on this computer had its run
+// work in magpie's own folder and told nothing more, its model given two
+// working directories, the client's and the run's, and a client on
+// another computer was told the environment "given elsewhere" is not its
+// tools', which both were (kitty123152 on X). Only a whole text that is
+// Claude Code's reminder of its environment is read: a line a user quotes
+// is still no caller's word.
+func claudeEnvReminder(text string) (string, bool) {
+	t := strings.TrimSpace(text)
+	body, ok := strings.CutPrefix(t, "<system-reminder>")
+	if !ok || !strings.HasSuffix(body, "</system-reminder>") {
+		return "", false
+	}
+	body = strings.TrimSpace(strings.TrimSuffix(body, "</system-reminder>"))
+	if !strings.HasPrefix(body, "# Environment\n") && !strings.HasPrefix(body, "# Environment update\n") {
+		return "", false
+	}
+	return body, true
 }
 
 // clientSaidWorkDir is where the caller itself says its working directory
@@ -1211,6 +1243,10 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		req.appendPrompt = appendsPrompt(req, binary)
 	}
 	req.replayed = false
+	if from == nil {
+		user, _ := ownerAccount(owner)
+		req.cacheTTL = runTTLForAccount(req, os.Environ(), user)
+	}
 	if from == nil && !req.told && sessions != nil && claudePrintWhy(req, binary) == "" {
 		// the interactive mode is given the conversation as Claude Code's
 		// own transcript, and typed its last turn (replaySession)
@@ -1262,7 +1298,6 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 		prefix = from.cachePrefix
 		prompt = renderClaudeTurn(req.Messages[len(req.Messages)-len(from.since):], req.Tools)
 	} else {
-		req.cacheTTL = runTTLFor(req, os.Environ())
 		prompt, err = renderClaudePrompt(req)
 		if err != nil {
 			cleanup()
@@ -2748,14 +2783,11 @@ func (r *subscriptionRun) ended(req *Request, said, stop string, ok bool) {
 		r.convPrev = keys[n-2]
 	}
 	r.bridge.mu.Unlock()
-	if why, over := r.oversized(2); over {
-		r.bridge.letGoOversized(r, key, conv, why)
-		return
-	}
 	if !r.bridge.keepIdle(r, key, conv) {
 		return // it ended during its reply (#1667)
 	}
 	r.endIn(idleLongest)
+	r.sizeUp(2, func(why string) { r.bridge.letGoOversized(r, key, why) })
 }
 
 // keepIdle leaves run waiting for the turn after the conversation key
@@ -2829,21 +2861,20 @@ func (b *subscriptionBridge) keepIdle(r *subscriptionRun, key, conv string) bool
 // waiting let go first: each is a file of its conversation.
 const shelfMost = 64
 
-// savedSession is the saved Claude Code session of a run let go past idleMost,
-// kept for its conversation's next turn as long as the run would have
-// waited. That turn starts Claude Code with --resume on it, told only the
-// messages since, so Anthropic is asked the conversation as the run would
-// have asked it, a prefix it has cached; a run started anew is told the
-// whole conversation in one message, and writes all of it to the cache
-// again (X, AncientTwo: a Claude subscription's limits went much faster
-// through magpie than in Claude Code — with more than idleMost
+// savedSession is the saved Claude Code session of a run let go past
+// idleMost or stopped in its turn. Its conversation's next turn resumes it,
+// told only the messages since, so Anthropic is asked the conversation as
+// the run would have asked it, a prefix it has cached; a run started anew
+// is told the whole conversation in one message, and writes all of it to
+// the cache again (X, AncientTwo: a Claude subscription's limits went much
+// faster through magpie than in Claude Code — with more than idleMost
 // conversations going, each turn of each wrote its whole conversation).
 type savedSession struct {
 	session  string
 	sessions []string // Claude Code's project folders it is saved in
 	owner    string
 	conv     string // its conversation whatever the model (convKey)
-	key      string // where it is on the shelf (turnKey)
+	key      string // where it is on the shelf (turnKey, or run:<token> at a stop)
 	// behind is where the conversation's next turn comes by when the run
 	// went on with a side question after its last turn (behindKey): the
 	// session carries that exchange, and the next turn leaves it out, so
@@ -2856,9 +2887,18 @@ type savedSession struct {
 	behindTurn string
 	behindLine string
 	behindMsg  string
-	loose      *looseTurn
-	tools      map[string]bool // the tools its agent was told of
-	at         time.Time       // since when it waits
+	// back is where a run that ended or was parked during its turn began:
+	// a turn sent again after a restart is cut there and told alone
+	backKey  string
+	backLine string
+	backMsg  string
+	// told is the history before its turn, and started when the run began:
+	// retryBranch uses them to choose the latest matching saved turn
+	told    string
+	started time.Time
+	loose   *looseTurn
+	tools   map[string]bool // the tools its agent was told of
+	at      time.Time       // since when it waits
 	// until, when set, is when it is let go, in place of idleLongest
 	// after at: a session kept past a turn refused for the account's
 	// limit waits for the limit to reset (keepForReset, #6292)
@@ -3018,6 +3058,41 @@ func (b *subscriptionBridge) shelve(run *subscriptionRun) {
 	run.mu.Unlock()
 	b.shelfTimer(s)
 	b.trimShelf()
+}
+
+// shelveStopped keeps a run that ended in its turn, or is parked on the
+// client's tool results, as the gateway stops. A normal turn is not one:
+// the run remains live and its session goes when it ends.
+func (b *subscriptionBridge) shelveStopped(run *subscriptionRun, at time.Time, parked bool) {
+	run.mu.Lock()
+	if run.shelved || run.clientMarks || run.rewound || run.handed ||
+		(parked && (run.closed || run.parkedAt.IsZero() || run.idleKey != "")) {
+		run.mu.Unlock()
+		return
+	}
+	sid, sessions := run.sessionID, slices.Clone(run.sessions)
+	conv, backKey, backLine, backMsg := run.convKey, run.backKey, run.backLine, run.backMsg
+	told, started := run.told, run.started
+	tui, appended, lean, prefix := run.tui, run.appended, run.lean, run.cachePrefix
+	tools := maps.Clone(run.tools)
+	lines, seq := newestLines(run.lines, linesMost), run.lineSeq
+	run.mu.Unlock()
+	if sid == "" || len(sessions) == 0 || (len(lines) == 0 && backLine == "" && backMsg == "") || run.token == "" {
+		return
+	}
+	key := "run:" + run.token
+	if old := b.shelf[key]; old != nil {
+		go old.discard()
+	}
+	s := &savedSession{session: sid, sessions: sessions, owner: run.owned(), conv: conv, key: key,
+		backKey: backKey, backLine: backLine, backMsg: backMsg, told: told, started: started,
+		tools: tools, at: at, tui: tui, appended: appended, cachePrefix: prefix, lean: lean}
+	s.lines, s.lineSeq = lines, seq
+	b.shelf[key] = s
+	run.mu.Lock()
+	run.shelved = true
+	run.mu.Unlock()
+	b.shelfTimer(s)
 }
 
 // shelfTimer lets s go from the shelf once it has waited as long as it
@@ -3411,6 +3486,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 	if key, _ := nextTurn(req, owner); key == "" {
 		return nil
 	}
+	b.loadShelf()
 	keys, want := conversationKeys(owner, req.Messages), historyKey(req.Messages)
 	b.mu.Lock()
 	runs := make([]*subscriptionRun, 0, len(b.runs))
@@ -3430,9 +3506,16 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 			runs = append(runs, run)
 		}
 	}
+	shelved := make([]*savedSession, 0, len(b.shelf))
+	for _, s := range b.shelf {
+		if s.owner == owner {
+			shelved = append(shelved, s)
+		}
+	}
 	b.mu.Unlock()
 	var found *savedSession
 	var foundEnded *subscriptionRun
+	var foundShelved *savedSession
 	var at time.Time
 	for _, run := range runs {
 		_, gone := ended[run]
@@ -3464,15 +3547,49 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 		key, since := turnFrom(req, owner, backKey)
 		found, at = &savedSession{session: cut, sessions: sessions, owner: owner, key: key, at: time.Now(), since: since, tui: tui, appended: appended, cachePrefix: prefix}, started
 		foundEnded = nil
+		foundShelved = nil
 		if gone {
 			foundEnded = run
 		}
+	}
+	for _, s := range shelved {
+		s.mu.Lock()
+		gone, sid, conv, sessions := s.gone, s.session, s.conv, slices.Clone(s.sessions)
+		backKey, backLine, backMsg := s.backKey, s.backLine, s.backMsg
+		started, told := s.started, s.told
+		tui, appended, lean, prefix := s.tui, s.appended, s.lean, s.cachePrefix
+		s.mu.Unlock()
+		if started.IsZero() {
+			started = s.at
+		}
+		if gone || sid == "" || conv == "" || !slices.Contains(keys, conv) || backLine == "" && backMsg == "" || len(sessions) == 0 ||
+			told != want || lean != req.leanPrompt || !tui && wantTUI(req) {
+			continue
+		}
+		if found != nil && !started.After(at) {
+			continue
+		}
+		cut, err := cutReply(sessions, sid, backLine, backMsg)
+		if err != nil {
+			log.Printf("claude: the saved run's session couldn't be cut before the turn sent again (%v)", err)
+			continue
+		}
+		if found != nil {
+			found.discard()
+		}
+		key, since := turnFrom(req, owner, backKey)
+		found, at = &savedSession{session: cut, sessions: sessions, owner: owner, key: key, at: time.Now(), since: since, tui: tui, appended: appended, cachePrefix: prefix}, started
+		foundEnded, foundShelved = nil, s
 	}
 	if found == nil {
 		return nil
 	}
 	if foundEnded != nil {
 		log.Printf("claude: a turn sent again after its run ended answering it (%s ago: %s) goes on in a branch of the session kept, cut before the turn", time.Since(ended[foundEnded]).Round(time.Second), foundEnded.whyLost())
+		return found
+	}
+	if foundShelved != nil {
+		log.Printf("claude: a turn sent again after its run ended or the gateway stopped while it was in the turn goes on in a branch of the saved session, cut before the turn")
 		return found
 	}
 	log.Printf("claude: a turn sent again while its run is busy answering it goes on in a branch of its session, cut before the turn")
@@ -4105,11 +4222,18 @@ func (r *subscriptionRun) park() {
 		// its turn was sent again: its client may have given up on it
 		r.endIn(parkLongest)
 	}
-	if why, over := r.oversized(3); over {
+	r.sizeUp(3, func(why string) {
+		// let go only where it waits still: results that came meanwhile
+		// have it under way again, and it is read once that turn is over
+		r.mu.Lock()
+		still := !r.closed && r.parkedAt.Equal(now)
+		r.mu.Unlock()
+		if !still {
+			return
+		}
 		log.Printf("claude: Claude Code pid %d (%s) is let go while it waits on tool calls: %s; their results go to a new one told the whole conversation", r.pid(), r.model, why)
 		r.abortFor(why)
-		return
-	}
+	})
 	b := r.bridge
 	if b == nil {
 		return
@@ -4392,8 +4516,18 @@ func claudeForced5m(env []string) bool {
 // account's Claude Code reads the settings of the account's folder, not
 // the user's (linkaww: 5m picked, every relayed write an hour's).
 func claudeRunTTL(env []string) string {
+	return claudeRunTTLFor("", env)
+}
+
+// claudeRunTTLFor is claudeRunTTL for user's account: with no pick, Claude
+// Code writes five minutes while the account is spending overage and an hour
+// while it is within the plan.
+func claudeRunTTLFor(user string, env []string) string {
 	if ttl := claudePickedTTL(env); ttl != "" {
 		return ttl
+	}
+	if provider.ClaudeUsingOverage(user) {
+		return "5m"
 	}
 	return "1h"
 }
@@ -4448,9 +4582,16 @@ func claudeSettingsKnown() bool {
 //     remote magpie's relay was given the hour of its own setting, never
 //     the Mac's, Linka); only Claude Code's: another client's marks that
 //     name no ttl pick nothing (bareMarksNoPick, #8260);
-//   - else, for a request with no marks, this computer's pick or an hour
-//     (claudeRunTTL).
+//   - else, for a request with no marks, this computer's pick, else five
+//     minutes when Claude Code last said the account is spending overage,
+//     else an hour (claudeRunTTLFor).
 func runTTLFor(req *Request, env []string) string {
+	return runTTLForAccount(req, env, "")
+}
+
+// runTTLForAccount is runTTLFor where user is the account the run uses, ""
+// when unknown.
+func runTTLForAccount(req *Request, env []string, user string) string {
 	if claudeForced5m(env) {
 		return "5m"
 	}
@@ -4462,13 +4603,13 @@ func runTTLFor(req *Request, env []string) string {
 		case "5m", "1h":
 			return req.pickedTTL
 		case "default":
-			return claudeRunTTL(env)
+			return claudeRunTTLFor(user, env)
 		}
 		if req.askedTTL != "" {
 			return req.askedTTL
 		}
 	}
-	return claudeRunTTL(env)
+	return claudeRunTTLFor(user, env)
 }
 
 func cleanClaudeEnv(env []string) []string {
@@ -5123,7 +5264,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			// Claude Code is signed in to by now: switched off the
 			// owner's, what it says is another's (nil_1024)
 			if user, own := ownerAccount(r.owned()); user != "" && !(own && provider.ClaudeCodeMovedOff(user)) {
-				provider.NoteClaudeLimits(user, claudeLimits(envelope.RateLimitInfo))
+				provider.NoteClaudeLimitsWithOverage(user, claudeLimits(envelope.RateLimitInfo), claudeUsingOverage(envelope.RateLimitInfo))
 			}
 			refusedTill = rejectedTill(envelope.RateLimitInfo, time.Now())
 			return
@@ -5184,13 +5325,22 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 						text += ": " + strings.Join(envelope.Errors, "; ")
 					}
 				}
-				// Anthropic refused the account's sign-in: kept on it, so
-				// it isn't run again on that one (provider/claude_auth.go) —
-				// not when Claude Code's own run went on as another account,
-				// which is read only for such an error
-				if user, own := ownerAccount(r.owned()); user != "" && provider.ClaudeSignInRequired(text) &&
-					!(own && provider.ClaudeCodeMovedOff(user)) {
-					provider.NoteClaudeSignInFailure(user, r.loginVersion, text)
+				// Anthropic refused the account's sign-in, or Claude Code
+				// has none for it (its authentication_failed, as "Not
+				// logged in · Please run /login"): kept on it, so it isn't
+				// run again on that one (provider/claude_auth.go), and the
+				// failure is told as the account's sign-in, which serve
+				// neither asks again after a pause nor rests (failAuth):
+				// as a 502 it was asked six times in a minute, each request
+				// over (gakiclin1 on X) — not when Claude Code's own run
+				// went on as another account, which is read only for such
+				// an error
+				if user, own := ownerAccount(r.owned()); user != "" &&
+					provider.ClaudeCodeSignInLost(errKind, envelope.APIErrorStatus, text) {
+					text = provider.ClaudeSignInLostWords(text)
+					if !(own && provider.ClaudeCodeMovedOff(user)) {
+						provider.NoteClaudeSignInFailure(user, r.loginVersion, text)
+					}
 				}
 				r.emit(Event{Kind: KError, Text: text, Status: envelope.APIErrorStatus, Code: errKind, RequestID: reqID, Resets: refusedTill})
 				r.endSegment()
@@ -5528,6 +5678,18 @@ func claudeLimits(raw json.RawMessage) []provider.ClaudeLimit {
 	return out
 }
 
+// claudeUsingOverage is a rate_limit_event's isUsingOverage, nil when the
+// event did not say.
+func claudeUsingOverage(raw json.RawMessage) *bool {
+	var info struct {
+		UsingOverage *bool `json:"isUsingOverage"`
+	}
+	if json.Unmarshal(raw, &info) != nil {
+		return nil
+	}
+	return info.UsingOverage
+}
+
 // rejectedTill is when the limit a rate_limit_event's info says turned the
 // request away renews: its resetsAt, when it is rejected and the time is
 // still to come. Zero otherwise: one that only reports what is used says
@@ -5855,7 +6017,8 @@ const envUnknownNote = "\n\nThe environment given elsewhere in this conversation
 
 // envTurnsNote is envElsewhereNote, in either mode, for a caller whose
 // environment is in its messages, not its instructions (Claude Code
-// 2.1.296 and later, req.envInTurns), dir the working directory it names.
+// 2.1.296 and later, as a {role: "system"} message or a <system-reminder>
+// in the user's turn, req.envInTurns), dir the working directory it names.
 // envElsewhereNote pointed the model at instructions that describe no
 // environment. d77da5bff then said the last environment given is the
 // caller's, taking the run's own to come first; but the run's Claude Code
@@ -7451,7 +7614,8 @@ func (r *subscriptionRun) abortFor(why string) {
 // to be interrupted with it.
 func (b *subscriptionBridge) abortAll() {
 	b.keepShelf() // the next gateway resumes what waits for a next turn (#6292)
-	// the sessions of runs that ended go, and those ending now aren't kept
+	// the sessions of runs that ended go unless keepShelf wrote them to
+	// the shelf (#8522), and those ending now aren't kept
 	b.dropAllEnded()
 	b.mu.Lock()
 	runs := make([]*subscriptionRun, 0, len(b.runs))

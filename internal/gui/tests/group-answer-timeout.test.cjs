@@ -14,8 +14,8 @@ const models = [
   { id: "an/claude-opus-5-5", name: "claude-opus-5-5", providerName: "Anthropic", icon: "generic" },
 ];
 const members = models.map((m) => m.id);
-const saved = { firstToken: 0, answerTimeout: 0, review: "", routing: "order", classifyImage: false };
-const groups = () => ({ models, pools: [], groups: [{ id: "sol", name: "Sol", members, routing: saved.routing, review: saved.review, classifyImage: saved.classifyImage, ready: true,
+const saved = { firstToken: 0, answerTimeout: 0, review: "", routing: "order", pick: "", classifyImage: false };
+const groups = () => ({ models, pools: [], groups: [{ id: "sol", name: "Sol", members, routing: saved.routing, pick: saved.pick, review: saved.review, classifyImage: saved.classifyImage, ready: true,
   firstToken: saved.firstToken, answerTimeout: saved.answerTimeout, memberInfo: members.map((id) => ({ id, ready: true })) }] });
 
 const words = {
@@ -46,6 +46,7 @@ function serve(lang, posts) {
       saved.answerTimeout = body.answerTimeout || 0;
       saved.review = body.review || "";
       saved.routing = body.routing ?? saved.routing;
+      saved.pick = body.pick ?? saved.pick;
       saved.classifyImage = !!body.classifyImage;
       return json(groups());
     }
@@ -154,10 +155,57 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await adv.locator("label", { hasText: "No answer" }).waitFor();
     assert.deepEqual(errors, []);
   });
+  test(`${engine}: card routing and manual pick preserve answerTimeout`, async (t) => {
+    saved.firstToken = 0;
+    saved.answerTimeout = 60;
+    saved.review = "";
+    saved.routing = "order";
+    saved.pick = "";
+    saved.classifyImage = false;
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    const page = await (await browser.newContext({ viewport: { width: 1100, height: 2000 }, reducedMotion: "reduce" })).newPage();
+    t.after(() => browser.close());
+    page.setDefaultTimeout(6000);
+    page.setDefaultNavigationTimeout(60000);
+    const errors = [], posts = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.route("**/*", serve("en", posts));
+    await page.goto("http://magpie.test/?view=groups");
+    const card = page.locator(".rt-group", { hasText: "Sol" });
+    await card.waitFor();
+    await card.locator(".rt-groute").click();
+    const menu = page.locator(".proto-menu");
+    await menu.waitFor();
+    await menu.locator(".pm-item", { hasText: "Manual" }).click();
+    await page.waitForFunction(() => !!document.querySelector(".rt-group .rt-picks"));
+    const routeSave = posts.filter((p) => p.path === "/api/groups/save").at(-1).body;
+    assert.equal(routeSave.routing, "manual");
+    assert.equal(routeSave.answerTimeout, 60, "card routing save keeps answerTimeout");
+    await card.locator(`.rt-pick[data-member="${members[1]}"]`).click();
+    await page.waitForFunction((m) => document.querySelector(`.rt-pick[data-member="${m}"]`)?.getAttribute("aria-checked") === "true", members[1]);
+    const pickSave = posts.filter((p) => p.path === "/api/groups/save").at(-1).body;
+    assert.equal(pickSave.pick, members[1]);
+    assert.equal(pickSave.answerTimeout, 60, "manual pick save keeps answerTimeout");
+    await card.locator(".rt-groute").click();
+    await menu.waitFor();
+    await menu.locator(".pm-item", { hasText: "In order" }).click();
+    await card.locator(".tag", { hasText: words.en.tag }).waitFor();
+    const backSave = posts.filter((p) => p.path === "/api/groups/save").at(-1).body;
+    assert.equal(backSave.routing, "order");
+    assert.equal(backSave.answerTimeout, 60, "switching back keeps answerTimeout");
+    assert.deepEqual(errors, []);
+  });
 }
 
 test("every group save preserves answerTimeout and every locale has its copy", async () => {
   const client = await fs.readFile(path.join(assets, "plugins/routing/client.js"), "utf8");
+  for (const helper of [/const savedOf = \(g\) => \(\{[^\n]+/, /const editDraftOf = \(g\) => \(\{[^\n]+/]) {
+    const match = client.match(helper);
+    assert(match, `missing helper ${helper}`);
+    assert(match[0].includes("answerTimeout:"), match[0]);
+    assert(match[0].includes("review:"), match[0]);
+    assert(match[0].includes("classifyImage:"), match[0]);
+  }
   for (const literal of client.match(/groupAction\("save", \{[^\n]+/g) || []) {
     if (literal.includes("firstToken:")) {
       assert(literal.includes("answerTimeout:"), literal);
@@ -165,6 +213,7 @@ test("every group save preserves answerTimeout and every locale has its copy", a
       assert(literal.includes("classifyImage:"), literal);
     }
   }
+  assert(client.includes('["answerTimeout", "No answer"]'), "HIST_FIELDS includes answerTimeout");
   const source = await fs.readFile(path.join(assets, "plugins/routing/i18n.js"), "utf8");
   const dictionaries = Function(`let out; const magpie = { strings: (x) => { out = x; } };\n${source}\nreturn out`)();
   for (const key of [
