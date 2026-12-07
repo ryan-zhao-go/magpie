@@ -238,7 +238,7 @@ func unforbid(f forbidden) {
 // a provider rest or after a model-specific rest.
 func clearRest(key string) {
 	restingUntil.Lock()
-	kept := ladderRest(restingUntil.note[key])
+	kept := keptRest(restingUntil.note[key])
 	delete(restingUntil.m, key)
 	delete(restingUntil.note, key)
 	delete(restingUntil.askedResting, key) // back, it is handed requests again
@@ -294,6 +294,15 @@ const (
 	// afternoon without anyone acting; the Routing page lifts it at once
 	// (Unrest) for a user whose appeal went through
 	restrictedRest = 2 * time.Hour
+	// disabledRest: an account its vendor disabled for its terms, pending
+	// an appeal (Google's "disabled in this account for violation of
+	// Terms of Service", googleSuspended), is out until the user acts:
+	// Check again on its row (Unrest), or removes it. An appeal takes
+	// days, and two hours had it asked again, and refused, all day, with
+	// nothing left on its row between (canlee886 on X, 12-05: two agy-cli
+	// accounts, one banned, and no row said which). A month, kept over a
+	// restart (rest_store.go), bounds a misread
+	disabledRest = 30 * 24 * time.Hour
 	// slowRests is how many slow starts in a row (restSlow) rest a model
 	// on an account or key, and slowForget how long after the last one
 	// the next starts a new run
@@ -514,7 +523,8 @@ const (
 	// gives, and is sent again asking for the least it takes
 	failFloor = "floor"
 	// failSight: the model turned an image away (imageRefused), and is
-	// asked again with the request's images described (refuseSight)
+	// asked again with the request's images described (refuseSight), or
+	// with a tool's or an earlier turn's omitted, or the next is asked
 	failSight = "sight"
 	// failUpdate: the upstream turned away the configuration_update items
 	// a changed effort went as (#617), and the request is sent again
@@ -1010,6 +1020,8 @@ type Rest struct {
 	// "cooldown" (a minute), "backoff" (longer each time it fails again,
 	// or is rate limited again as soon as it is back), "restricted" (the
 	// vendor restricted the account: two hours, or until lifted by hand),
+	// "disabled" (the vendor disabled the account for its terms, Vendor
+	// names it: until the user acts, disabledRest),
 	// "off" (no rest: its provider is set not to rest after an unknown
 	// failure, provider.RestCapOff), "once" (no rest: an account a
 	// provider keeps at once failed a 5xx the first time in a row, its
@@ -1027,6 +1039,9 @@ type Rest struct {
 	Model string `json:"model,omitempty"`
 	// Link: where the vendor said to verify the account, for failVerify
 	Link string `json:"link,omitempty"`
+	// Vendor: who disabled the account, for a "disabled" rest ("Google"),
+	// for its row to say so
+	Vendor string `json:"vendor,omitempty"`
 	// Probed: a key resting after an outage that names no time (a 5xx, its
 	// vendor unreachable) is asked again in the background, and its rest
 	// lifted as soon as it answers (rest_probe.go)
@@ -1329,7 +1344,7 @@ func RestsUnder(prefix string) []Rest {
 func (s *Server) Unrest(key string) bool {
 	restingUntil.Lock()
 	_, ok := restingUntil.m[key]
-	kept := ladderRest(restingUntil.note[key])
+	kept := keptRest(restingUntil.note[key])
 	delete(restingUntil.m, key)
 	delete(restingUntil.note, key)
 	liftedLocked(key, time.Now())
@@ -1352,7 +1367,7 @@ func (s *Server) UnrestAll(key string) int {
 	n, now, kept := 0, time.Now(), false
 	for k := range restingUntil.m {
 		if k == key || strings.HasPrefix(k, key+"/") {
-			kept = kept || ladderRest(restingUntil.note[k])
+			kept = kept || keptRest(restingUntil.note[k])
 			delete(restingUntil.m, k)
 			delete(restingUntil.note, k)
 			liftedLocked(k, now)
@@ -2090,6 +2105,11 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// out until the vendor lifts it: an appeal, not a wait (#1849).
 		// Its words, for restrictedHeld to give again while it rests
 		d, r.By = restrictedRest, "restricted"
+		if googleSuspended(c.p, status, body) {
+			// disabled for Google's terms: out until the user checks it
+			// again or removes it, its row saying so (disabledRest)
+			d, r.By, r.Vendor = disabledRest, "disabled", "Google"
+		}
 		r.said = provider.APIError(body, http.StatusText(status))
 	case failSuspended:
 		// until it answers again: asked in the background (probeable)
@@ -2305,7 +2325,7 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			r.askAt = now.Add(fallbackCooldown)
 		}
 	}
-	kept := ladderRest(r) || ladderRest(restingUntil.note[id])
+	kept := keptRest(r) || keptRest(restingUntil.note[id])
 	// a failure answering while a longer rest still stands doesn't shorten
 	// it (#3289, wjq990112): a 429 resting for the minute it starts at used
 	// to replace the half-hour rest a 402 out of credit had taken a moment
@@ -2624,7 +2644,7 @@ func restSlow(c candidate, now time.Time) (Rest, bool) {
 		restingUntil.Unlock()
 		return kept, true
 	}
-	ladder := ladderRest(restingUntil.note[id])
+	ladder := keptRest(restingUntil.note[id])
 	restingUntil.m[id] = r.Until
 	restingUntil.note[id] = r
 	restingUntil.Unlock()
@@ -3110,6 +3130,10 @@ type left struct {
 	// credits in it expire, sooner than it renews (Allowance.Pace)
 	restarts              time.Time
 	dueRestart, dueExpiry bool
+	// dueShort: pace went by a short window beside the week, due is when
+	// it renews and dueLeft its own share left then (Allowance.PaceShort)
+	dueShort bool
+	dueLeft  float64
 	// the count used is the share of, when the vendor counts it so
 	// (Allowance.Count): amount of of, in unit
 	amount, of float64
@@ -3155,7 +3179,16 @@ func learns(c candidate, lefts map[allowanceKey]left) bool {
 // others (sink.go). A group's heads keep the group's order: a member's
 // trial is spent before the next member.
 func weigh(p provider.Provider, cs []candidate, model string, from provider.Protocol) ([]candidate, weighing) {
-	cs, wg := weighRouted(p, cs, model, from)
+	return weighAs(p, cs, model, from, false)
+}
+
+// weighAs is weigh, dry for a preview (PlanGroup): the routing's strategy
+// orders cs from its pool's state and changes none of it (routes.Peek),
+// another magpie's card isn't asked for again, and a strategy a plugin
+// registered isn't run — it may keep state of its own — so its pool is
+// left in its listed order.
+func weighAs(p provider.Provider, cs []candidate, model string, from provider.Protocol, dry bool) ([]candidate, weighing) {
+	cs, wg := weighRouted(p, cs, model, from, dry)
 	if p.Routing != provider.Manual && !strings.HasPrefix(p.ID, provider.GroupPrefix) {
 		cs, wg.behind = behindOthers(cs, time.Now())
 	}
@@ -3195,7 +3228,7 @@ func goesRound(routing string) bool {
 }
 
 // weighRouted is weigh by the routing alone.
-func weighRouted(p provider.Provider, cs []candidate, model string, from provider.Protocol) ([]candidate, weighing) {
+func weighRouted(p provider.Provider, cs []candidate, model string, from provider.Protocol, dry bool) ([]candidate, weighing) {
 	var wg weighing
 	if len(cs) == 0 {
 		return cs, wg
@@ -3216,7 +3249,7 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			// model there, as last read from it (#6708, zzh11223311 on X);
 			// read again in the background only when there is another to
 			// weigh it against
-			a, m, free, ok = remoteSeat(c.p, c.model, len(cs) > 1)
+			a, m, free, ok = remoteSeat(c.p, c.model, len(cs) > 1 && !dry)
 		} else if c.p.Account == nil {
 			// a key that reads its own windows is weighed by them as an
 			// account is; any other key isn't known
@@ -3237,6 +3270,7 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			l := left{used: u, renews: r, fullest: a.Fullest(m, now), fullestName: a.FullestName(m, now), soon: a.Renewal(m, now), unreached: a.Unreached(m, now), lapse: a.Lapse(m, now), lapsing: a.Lapsing(m, now), pace: pc, due: due, amount: amt, of: of, unit: unit,
 				restarts: rs, dueRestart: !rs.IsZero() && due.Equal(rs), credits: spendsCredits(c.p, a)} // one not known counts as unused
 			l.dueExpiry = !l.dueRestart && !l.lapse.IsZero() && due.Equal(l.lapse)
+			l.dueLeft, l.dueShort = a.PaceShort(m, now)
 			l.weekLow = u >= lowShare && u < usedShare && a.CapUsed(m, now) < lowShare
 			l.first = l.credits && c.p.Account.UsageAgent() == "codex" && provider.CodexCreditsFirst(c.p.Account.User)
 			if b, bu, has := a.Left(m); has {
@@ -3254,6 +3288,9 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 	// the routing's strategy orders them (internal/routes): Smart, or one
 	// a plugin registered; one not registered leaves them in their order
 	st, ok := routes.Find(p.Routing)
+	if ok && dry {
+		st, ok = builtinStrategy(p.Routing)
+	}
 	if !ok {
 		return cs, wg
 	}
@@ -3344,7 +3381,11 @@ func weighRouted(p provider.Provider, cs []candidate, model string, from provide
 			wg.window[c.restID()] = seats[i].Window
 		}
 	}
-	order := routes.Apply(st, p.ID, seats)
+	pool := p.ID
+	if dry {
+		pool = routes.Peek(pool)
+	}
+	order := routes.Apply(st, pool, seats)
 	out := make([]candidate, 0, len(cs))
 	for _, i := range order {
 		out = append(out, cs[i])
