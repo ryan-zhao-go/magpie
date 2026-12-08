@@ -58,7 +58,8 @@ const usage = `magpie — one place to pick every agent's model
   magpie tray                     start in the menu bar only
   magpie panel                    open the menu bar icon's quick panel, or close it
   magpie autostart [on|off]       open magpie (in the menu bar) when you log in, or say whether it does
-  magpie tui                      the same thing, in the terminal (serves the gateway while open when no magpie does)
+  magpie tui [--gateway]          the same thing, in the terminal (serves the gateway while open when no magpie does)
+                                  --gateway: gateway mode, no Agents page (on by itself in a container or with no agents here)
   magpie web [--addr host:port] [--lan] [--no-open] [--gateway] [--tls-cert <file> --tls-key <file>]
                                   the app's window in a browser, with the gateway (no desktop needed: WSL, a server over SSH)
                                   a new key each run, signed in until the next; MAGPIE_WEB_KEY (16+ letters, digits, - . _ ~) keeps one, signed in for 400 days
@@ -347,6 +348,18 @@ func runTUI() error {
 	return tuiRun(ownSignals)
 }
 
+// tuiCmd: magpie tui [--gateway], --gateway being gateway mode
+// (tui.Gateway) unless Settings say otherwise, as magpie web's.
+func tuiCmd(args []string) error {
+	for _, a := range args {
+		if a != "--gateway" {
+			return fmt.Errorf("magpie tui: unknown %q · magpie tui [--gateway]", a)
+		}
+		tui.Gateway.Store(true)
+	}
+	return runTUI()
+}
+
 // tuiRun is tui.Run; a var so tests can stand in for it.
 var tuiRun = tui.Run
 
@@ -462,6 +475,9 @@ func run(args []string) error {
 		switch args[0] {
 		case "-v", "--version", "version":
 			fmt.Println("magpie", version)
+			return nil
+		case "help":
+			fmt.Print(usage)
 			return nil
 		case "licenses":
 			fmt.Print(notices.Text)
@@ -598,6 +614,10 @@ func run(args []string) error {
 	// a model Claude Code names that magpie doesn't serve goes to the one
 	// it is set to use for that tier
 	gateway.StandIn = agent.StandIn
+	// Claude Desktop's inferenceModels brought up to what the gateway
+	// serves as Desktop starts, and when its menu named a model magpie
+	// serves no more (fishstar on Discord)
+	gateway.DesktopListCheck = agent.SyncCatalogSoon
 	// a bare name an agent asks for goes to its own subscription, unless
 	// magpie set the agent to the group magpie found by that name
 	gateway.SetToGroup = agent.SetToGroup
@@ -698,7 +718,7 @@ func run(args []string) error {
 	}
 	switch args[0] {
 	case "tui":
-		return runTUI()
+		return tuiCmd(args[1:])
 	case "web":
 		return webCmd(args[1:])
 	case "app", "gui":
@@ -1099,7 +1119,7 @@ func fieldForValue(a *agent.Agent, v string) *agent.Field {
 // hidden in the app, and are dimmed.
 func list(agents []*agent.Agent, detectedOnly bool, dimFrom int) error {
 	if len(agents) == 0 {
-		return fmt.Errorf("no supported agents found on this machine")
+		return fmt.Errorf("no agents on this computer · an agent on another computer connects with magpie agent config <agent> --gateway <url> --key-env <NAME>")
 	}
 	type row struct{ name, vals, path string }
 	var rows []row

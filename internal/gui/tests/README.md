@@ -1,5 +1,17 @@
 # Dropdown browser regression
 
+`library-bring-in-pinned.test.cjs` checks that Bring in stays at the foot
+of the agents menu, in sight, however many agents it lists (try2relax_top on
+X: with many agents the Library's Bring in was below the menu's fold). With
+16 agents and 40 found servers, the MCP row's Bring in, the Select bar's
+and a skill's open a menu that scrolls; Bring in is seen (by
+`elementFromPoint`) with the ticks scrolled to the top, middle and end, the
+last agent sits above it, and the focus stepped down with the arrow keys
+never goes under it. Both paths still bring the server in. In all five
+languages at 1100px and 420px on Chromium and WebKit; `MAGPIE_ASSETS`
+selects older assets to see it fail, `BROWSER`, `LANGS`, `WIDTHS` and
+`THEME` narrow a run, and `ARTIFACT_DIR` keeps a screenshot of each.
+
 `usage-range-pins.test.cjs` checks that the Usage page's Custom spans can be
 tabs (iXerol on X: why are This month and Last month only presets under
 Custom?). The pin at the end of the Custom menu's spans, or a right-click
@@ -855,6 +867,17 @@ the editor a model with a fast mode shows a "Standard speed"/"Fast" toggle
 beside its reasoning and one without none, toggling moves nothing on the page,
 a member whose reasoning changes stays fast under its new id, one taken out
 leaves it, and the save sends the members sent fast as fast.
+
+`group-speed.test.cjs` gives a group a speed of its own (connor_yang on
+Discord: a group of GPT models from several providers was set fast one member
+at a time). Under Advanced, beside Levels, Speed is the agent's, Fast or
+Ultrafast; a group with no model that has a fast mode has no such row. A
+member that follows it says "Group's speed", unlit, and one of its own or held
+at the usual speed is lit; with a group speed the member's menu has Follow the
+group and Standard speed apart, without one it is as it was. The card says
+"· fast" of a member the group's speed sends fast, not of one held, and the
+save sends `speed` and `standard`. In all five languages at 420px and 1100px
+on Chromium and WebKit.
 
 `group-member-name-room.test.cjs` draws the group editor with the fourteen
 members of onezion12344's screenshot on X (long names and providers, free,
@@ -1853,12 +1876,14 @@ WebKit, in English and Chinese, with `/api/plugins` faked.
 
 `own-skill-all.test.cjs` lists four agents' own skills by the library's
 names (zysicyj on X: ten agents, a click each): the warning's heading has
-one "All agents" menu, whose "Use the library's" and "Keep each agent's
-own" post `skills/use-library-all` and `skills/keep-own-all` with every
-agent's names; Claude Desktop's still stand after "use", with no menu.
-One agent's own Keep says what it did, not the other agents' own skills
-still listed. One agent alone, or a write that failed beside them, gets
-no menu. All five languages, Chromium and WebKit, at 980px and 360px; the API is faked.
+two buttons, no menu (aromxLee on X read the old "All agents" menu as a
+filter): "Use the library's for all" and "Keep each agent's own" post
+`skills/use-library-all` and `skills/keep-own-all` with every agent's
+names, each button as tall as an agent's own and inside the card; Claude
+Desktop's still stand after "use", with no buttons. One agent's own Keep
+says what it did, not the other agents' own skills still listed. One
+agent alone, or a write that failed beside them, gets neither. All five
+languages, Chromium and WebKit, at 980px and 360px; the API is faked.
 
 `same-name-skill.test.cjs` has Claude Code's own aside-browser beside the
 library's aside-browser given to Codex alone (629911dw on X): with Claude

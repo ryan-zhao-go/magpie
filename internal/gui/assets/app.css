@@ -724,6 +724,10 @@ body.side-nav .crumb { display: flex; align-items: baseline; gap: 7px; min-width
 .crumb > span { color: var(--muted); }
 .crumb > i { font-style: normal; color: var(--faint); }
 .crumb > b { font-weight: calc(600 + var(--ui-shift, 0)); color: var(--fg); overflow: hidden; text-overflow: ellipsis; }
+/* the tab a sub-page is under (app.js renderCrumb): back to it, a click
+   away however far the page is scrolled */
+.crumb > .crumb-up { padding: 0; color: var(--muted); cursor: pointer; transition: color .15s ease; --wails-draggable: no-drag; }
+@media (hover: hover) and (pointer: fine) { .crumb > .crumb-up:hover { color: var(--fg); } }
 body.side-nav :is(#usageTab, #view-library .lib-tabs, #view-plugins .lib-tabs, #setTabs) { display: none !important; }
 /* the sidebar's button (app.js toggleSideNav), in the title bar where a Mac
    app has it: the drawing's left pane filled while the sidebar shows */
@@ -1271,6 +1275,13 @@ body.panel .row.pref.flash { border-radius: 10px; }
 .subscription-bound > .subscription-account .ic { width: 14px; height: 14px; }
 .subscription-bound > .subscription-account b { color: var(--fg); font-weight: calc(600 + var(--ui-shift, 0)); }
 .subscription-bound + .quota-spend { margin-top: 9px; }
+/* a remote's card (remoteGroups): its heading across, its providers'
+   boxes side by side where they fit at 260px, one column when narrow.
+   The columns are capped at its providers' count, as the heading spanning
+   them keeps auto-fit's empty tracks open */
+.subscription-remote { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, max(260px, calc((100% + 7px) / var(--remote-providers) - 7px))), 1fr)); gap: 9px 7px; align-content: start; align-items: start; }
+.subscription-remote > .subscription-head { grid-column: 1 / -1; margin-bottom: 0; }
+.subscription-remote > .subscription-bound { margin-top: 0; }
 .subscription-account .user { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* an account the user named (#1515): the name, then the account and the
    key plan it stands in for, muted, giving their room up first */
@@ -1877,9 +1888,6 @@ body.masked :hover > .acct-eye, body.masked .pq-card:hover .acct-eye, body.maske
 .led-rank .rk { display: block; width: 100%; padding: 6px 8px 7px; border: 0; border-radius: 8px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .led-rank .rk:hover { background: var(--pill); }
 .led-rank .rk.on { background: var(--accent-soft); }
-.led-rank .rk-nm > .chev { display: inline-flex; flex: none; align-self: center; margin-left: 2px; color: var(--muted); transition: transform .15s cubic-bezier(.23, 1, .32, 1); }
-.led-rank .rk-other[aria-expanded="true"] .chev { transform: rotate(90deg); }
-@media (prefers-reduced-motion: reduce) { .led-rank .rk-nm > .chev { transition: none; } }
 /* a name keeps its model whole beside the figure, " · provider" cut first;
    a model too long for both keeps the line, and the figure goes under it
    (tmr11235 on X: the model was cut to "claud…"). The provider's part is
@@ -3163,7 +3171,7 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 /* the providers in no group under an Ungrouped header among the groups
    (pv-gnone, chen on Discord). A group's grip, in the margin before its
    name, is drawn as a row's is, with the pointer on the header (always on
-   a touch screen); held, the header stays under the pointer with its rows
+   a touch screen); it or the name (from a mouse) held, the header stays under the pointer with its rows
    tucked away, and a row can be taken into another group or onto a folded
    one's header (pv-drop) */
 #view-providers .pv-ghead { position: relative; }
@@ -3174,7 +3182,7 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 }
 #view-providers.pv-picking .pv-ggrip { display: none; }
 #view-providers .pv-ghead.dragging { border-radius: 6px; background: var(--card); box-shadow: 0 0 0 6px var(--card), 0 0 0 7px var(--line), 0 8px 20px 4px rgba(20, 22, 30, .12); }
-#view-providers.pv-lifting, #view-providers.pv-lifting .pv-ggrip { cursor: var(--grabbing); user-select: none; -webkit-user-select: none; }
+#view-providers.pv-lifting, #view-providers.pv-lifting :is(.pv-ggrip, .pv-ghead .fold) { cursor: var(--grabbing); user-select: none; -webkit-user-select: none; }
 #view-providers.pv-lifting .list { overflow: visible; }
 #view-providers.pv-lifting .list:not(:has(> :not(.dragging, [hidden]))) { border-color: transparent; background: none; }
 #view-providers.pv-lifting :is(#pvGroups > *, #providers, #offHead, #offProviders, .list > .row.provider) { transition: transform .2s cubic-bezier(.23, 1, .32, 1); }
@@ -3874,7 +3882,12 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .proto-menu .pm-item:disabled { background: none; }
 .proto-menu .pm-item:disabled .pm-name { color: var(--muted); }
 /* what a menu of ticks does with them, under them (openProtoMenu's go) */
-.proto-menu .pm-item.pm-go { margin-top: 4px; box-shadow: 0 -1px 0 var(--line-2); border-radius: 0 0 7px 7px; }
+/* it stays at the menu's foot while the ticks scroll over it, so a long
+   list of agents never hides it (try2relax_top on X): opaque, as they
+   pass under it, and the focus stepped down the list stops above it */
+.proto-menu .pm-item.pm-go { position: sticky; bottom: -4px; z-index: 1; margin-top: 4px; box-shadow: 0 -1px 0 var(--line-2); border-radius: 0 0 7px 7px; background: linear-gradient(var(--pop-bg), var(--pop-bg)), var(--card); }
+.proto-menu .pm-item.pm-go:hover, .proto-menu .pm-item.pm-go:focus { background: var(--pill); }
+.pop.proto-menu:has(> .pm-go) { scroll-padding-bottom: 40px; }
 .proto-menu .pm-go .pm-name { color: var(--mark); font-weight: calc(600 + var(--ui-shift, 0)); }
 .proto-menu .pm-tick { width: 14px; height: 16px; flex: none; display: grid; place-items: center; color: var(--fg); }
 /* a menu of actions, where nothing is or can be ticked, keeps no room for
@@ -5725,17 +5738,22 @@ body.panel .modal { padding: 16px 12px; }
    its list's: at -8px, with the card's 12px padding, it stood on the border
    (real-jacket, #1581) */
 .subscription-head .us-handle { position: relative; width: 24px; height: 24px; margin: -4px -3px; }
-.subscription-head .us-handle::before { content: ""; position: absolute; left: -5px; top: 50%; width: 6px; height: 11px; margin-top: -5.5px; background: radial-gradient(circle, var(--muted) .9px, transparent 1.2px) 0 0 / 3px 3.75px; opacity: 0; transition: opacity .15s; }
-.subscription-card:is(:hover, .dragging) .us-handle::before { opacity: 1; }
+/* a remote's provider's (remoteUsageHandle): its box's 9px padding, so
+   the grip stands 4px inside the box's border too */
+.subscription-bound > .subscription-account .us-handle { position: relative; width: 20px; height: 20px; margin: -3px; }
+.us-handle::before { content: ""; position: absolute; left: -5px; top: 50%; width: 6px; height: 11px; margin-top: -5.5px; background: radial-gradient(circle, var(--muted) .9px, transparent 1.2px) 0 0 / 3px 3.75px; opacity: 0; transition: opacity .15s; }
+.subscription-bound .us-handle::before { left: -2px; }
+.subscription-card:is(:hover, .dragging) > .subscription-head .us-handle::before, .subscription-bound:is(:hover, .dragging) .us-handle::before { opacity: 1; }
 /* apart: Safari before 15.4 drops a whole selector list with :focus-visible in it */
 .us-handle:focus-visible::before { opacity: 1; }
-.subscription-usage.sorting { user-select: none; -webkit-user-select: none; }
+.subscription-usage.sorting, .subscription-remote.sorting { user-select: none; -webkit-user-select: none; }
 .subscription-usage.sorting > .subscription-card { transition: transform .22s cubic-bezier(.22, 1, .36, 1); }
-.subscription-usage.sorting .us-handle { cursor: var(--grabbing); }
-.subscription-usage > .subscription-card.dragging { position: relative; z-index: 2; box-shadow: 0 8px 22px rgba(20, 22, 30, .14), 0 0 0 1px var(--line); transition: none; }
+.subscription-remote.sorting > .subscription-bound { transition: transform .22s cubic-bezier(.23, 1, .32, 1); }
+:is(.subscription-usage, .subscription-remote).sorting .us-handle { cursor: var(--grabbing); }
+.subscription-usage > .subscription-card.dragging, .subscription-remote > .subscription-bound.dragging { position: relative; z-index: 2; box-shadow: 0 8px 22px rgba(20, 22, 30, .14), 0 0 0 1px var(--line); transition: none; }
 /* where a dragged card lands (dragCards): a dashed slot its size, gliding
    to the next place as the others make room */
-.subscription-usage.sorting, .pq-alist.sorting { position: relative; }
+.subscription-usage.sorting, .subscription-remote.sorting, .pq-alist.sorting { position: relative; }
 .drag-slot {
   position: absolute; left: 0; top: 0; box-sizing: border-box; pointer-events: none;
   border: 1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent); border-radius: 10px;
@@ -5743,7 +5761,7 @@ body.panel .modal { padding: 16px 12px; }
   transition: transform .22s cubic-bezier(.23, 1, .32, 1); animation: fade-in .15s cubic-bezier(.23, 1, .32, 1);
 }
 @media (prefers-reduced-motion: reduce) {
-  .accts.sorting > [data-account-id], #agents.sorting > .row, .subscription-usage.sorting > .subscription-card, .pq-alist.sorting > .pq-arow, .drag-slot { transition: none; }
+  .accts.sorting > [data-account-id], #agents.sorting > .row, .subscription-usage.sorting > .subscription-card, .subscription-remote.sorting > .subscription-bound, .pq-alist.sorting > .pq-arow, .drag-slot { transition: none; }
 }
 /* the show while the session files are indexed: the words on the left, a
    field of dots that light up as the files land on the right, a hairline

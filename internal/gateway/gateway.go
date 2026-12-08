@@ -1166,7 +1166,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	// and, when settings say to, keeps the computer awake while agents work
 	bg.Go("awake.Keep", func() {
 		awake.Keep(ctx, func() awake.Level {
-			switch set := settings.Load(); {
+			switch set := settings.Shared(); {
 			case !set.KeepAwake:
 				return awake.Off
 			case set.KeepAwakeDisplay:
@@ -1941,7 +1941,7 @@ func newModelRows(r *http.Request, shown []provider.Entry) modelRows {
 	told := local(r) || sharedWith(r)
 	rs := modelRows{tiers: codexTiers(shown), prices: told && r.Header.Get(provider.PricesHeader) != ""}
 	if told {
-		rs.priceOf = provider.EntryPricer(settings.Load(), provider.GroupFinder())
+		rs.priceOf = provider.EntryPricer(settings.Shared(), provider.GroupFinder())
 	}
 	return rs
 }
@@ -1975,7 +1975,7 @@ func pricedModelObject(r *http.Request, e provider.Entry) map[string]any {
 	toolsTold(m, e)
 	ratesTold(m, e)
 	if local(r) || sharedWith(r) {
-		if pr, ok := provider.EntryPriceIn(settings.Load(), provider.GroupFinder(), e); ok {
+		if pr, ok := provider.EntryPriceIn(settings.Shared(), provider.GroupFinder(), e); ok {
 			m["pricing"] = catalog.OpenRouterPricing(pr)
 		}
 	}
@@ -2593,6 +2593,12 @@ func unprefixed(id string) string {
 		return id
 	}
 	if _, ok := provider.GroupFor(id); ok {
+		return id
+	}
+	// one of magpie's own aliases whose number names no model now stays
+	// the alias, so its refusal names what the menu asked for
+	// (menuStale), not "magpie-<number>"
+	if magpieAliasAsked(id) {
 		return id
 	}
 	return rest
@@ -3214,7 +3220,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// dirOf, a pause by folder): held, one parse serves them all
 	// (factsOf), where each read parsed the whole conversation again,
 	// ~27 MB a time for a 4 MB Codex request (XiaoYin_OK on X)
-	holdBody(r.Context(), plain)
+	if rel := holdBodyScoped(plain, nil); rel != nil {
+		defer rel()
+	}
 	capture := &captureResponseWriter{ResponseWriter: w}
 	if wholeBodies {
 		capture.whole = &spool{limit: wholeBodyLimit, pattern: "magpie-whole-*"}
@@ -3329,6 +3337,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		sub, _ := subagentOf(r.Header)
 		probe := desktopProbe(body)
 		desktopCheck = probe
+		if probe {
+			// Desktop starting: the list it reads at its next start is
+			// what the gateway serves now
+			desktopListCheck()
+		}
 		var why string
 		asked, why = desktopMove(asked, body, claudeCodeAsks(r), sub != "")
 		move(asked, why)
@@ -3535,7 +3548,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			return
 		}
 		msg := unknownModel(r, call.Model, "")
-		if moved != nil && asked != call.Model {
+		if (agent == "claude-desktop" || agent == ScienceID) && moved == nil && magpieAliasAsked(asked) {
+			// Claude Desktop's or Science's menu, read before the model
+			// left magpie: said so, and the list magpie wrote for it
+			// brought up to date, rather than another model answering
+			// (fishstar on Discord)
+			app := "Claude Desktop"
+			if agent == ScienceID {
+				app = "Claude Science"
+			}
+			msg = menuStale(app, asked)
+			if agent == "claude-desktop" {
+				desktopListCheck()
+			}
+		} else if moved != nil && asked != call.Model {
 			// magpie put it on another model (Claude Desktop's moves), and
 			// that one is gone: name it, not the one the client asked for,
 			// which magpie serves (#6719: "magpie knows no model X; did
@@ -3818,7 +3844,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// image: the model picked is given the description, not left to fail
 	// over to the same model at another provider that sees (xyenon)
 	unknownSight := false
-	if !isGroup && (imageInput == nil || *imageInput) && hasImage(from, body) && s.blindTo(p.ID, model, imageInput) {
+	if !isGroup && (imageInput == nil || *imageInput) && s.blindTo(p.ID, model, imageInput) && hasImage(from, body) {
 		if _, ok := seeing(); ok {
 			no := false
 			imageInput, unknownSight = &no, imageInput == nil && !s.sightRefused(p.ID, model)
@@ -4217,7 +4243,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// groupUnknown is whether the member the images are first described
 	// for is counted text-only for knowing nothing of it (CallFor.Unknown)
 	groupUnknown := false
-	if isGroup && hasImage(from, body) {
+	if isGroup && provider.HeldSettings().Vision != "off" && hasImage(from, body) {
 		if see, ok := seeing(); ok {
 			seenGroup = sync.OnceValues(func() ([]byte, error) {
 				return s.seenBody(withDescribeFor(r.Context(), call.Agent, call.Model, sessionOf(r.Header), groupUnknown), from, body, see)
@@ -4471,6 +4497,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// cached, asked once more after a moment for a failure that passes
 	// before it moves (keptAgain, jiabubu)
 	keptAsked := false
+	// how many times this request asked each model on its account its
+	// vendor said is overloaded (overloadAsks), by restID
+	overAsked := map[string]int{}
 	// ended is when the last try's reply ended: the request's ms end there,
 	// not after what magpie writes down of it once it has (#1939: sticks
 	// and the provider's last answer, saved to disk, took seconds on a busy
@@ -4604,8 +4633,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if q, ok := provider.Readdressed(c.p); ok {
 			// a Remote magpie saved at another address since the
 			// request read it is asked there, a retry of it too
-			// (le13ure on X)
+			// (le13ure on X), its overload at the old address
+			// forgotten
 			c.p = q
+			forgetOverload(c)
 		}
 		if i < len(cands)-1 && lanUnreachable(c.p) {
 			// a Remote magpie on a network this computer isn't on now
@@ -4652,13 +4683,26 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		if i < len(cands)-1 {
 			_, _, spent := quotaHeld(cands[i:])
-			if _, _, timed := timedHeld(cands[i:]); spent || timed {
+			_, _, over := overloadHeld(cands[i:])
+			if _, _, timed := timedHeld(cands[i:]); spent || timed || over {
 				// every key left is out of its allowance, resting until it
 				// is back, or every one left is limited till a time its
-				// vendor named: none is asked, and the agent is told so at
-				// once (#1772; hsjzg58958 on X)
+				// vendor named, or overloaded: none is asked, and the agent
+				// is told so at once (#1772; hsjzg58958 on X; 希莉綾 on
+				// Discord)
 				cands = cands[:i+1]
 			}
+		}
+		if i < len(cands)-1 && overloadResting(c) {
+			// its vendor said it is overloaded, and its rest isn't over
+			// (restOverload): it isn't asked through it, as the one back
+			// soonest (probeLeft) or a round's member asked after those
+			// back (replan), while another is left to ask (希莉綾 on
+			// Discord: a ChatGPT account answering 529 was asked again on
+			// every request for days, until it was banned). The last one
+			// left is answered from its rest (overloadHeld)
+			skipped = append(skipped, c.label()+": overloaded, resting")
+			continue
 		}
 		if by := accountSkipped(r.Context(), c.p, c.model); by != "" {
 			// a middleware's onAccount passed the account over for this
@@ -5330,6 +5374,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		held := false           // answered as its vendor did a moment ago, without asking
 		heldRestricted := false // held as an account its vendor restricted (restrictedHeld)
 		var heldBack time.Time  // when the first of those held out of their allowance is back
+		heldOver := false       // held as overloaded (overloadHeld)
 		var queued int64        // ms it waited for a slot of its key's or account's
 		var laneErr error       // turned away by its key's or account's queue
 		at := &wireAt{}         // the level a translated request was built at
@@ -5359,7 +5404,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// of them is back as Retry-After, for an agent that waits as
 			// told to ask then rather than at once
 			msg := fmt.Sprintf("%s (out of its allowance: not asked again before %s)", rested.said, heldClock(back, time.Now()))
-			held, heldBack, call.Status, call.Error = true, back, rested.Status, c.p.Name+": "+msg
+			held, heldBack, call.Status, call.Error = true, back, rested.Status, nameOnce(c.p, msg)
 			// the answer names who held it, as one asked would: a magpie
 			// using this one rests that model of it alone (remoteModelRest)
 			noteMember(hw, r, c.p, c.model)
@@ -5382,7 +5427,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				what = "out of its allowance"
 			}
 			msg := fmt.Sprintf("%s (%s: not asked again before %s)", said, what, heldClock(back, time.Now()))
-			held, heldBack, call.Status, call.Error = true, back, rested.Status, c.p.Name+": "+msg
+			held, heldBack, call.Status, call.Error = true, back, rested.Status, nameOnce(c.p, msg)
 			if wait := time.Until(back); wait > 0 {
 				hw.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
 			}
@@ -5396,6 +5441,25 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			} else {
 				writeError(hw, from, call.Status, msg)
 			}
+		} else if rested, back, ok := overloadHeld(cands[i:]); ok && last {
+			// its vendor said it is overloaded, and it rests so, as does
+			// every one that was left, or out of its allowance or limited
+			// till a time named: the agent is answered the overload here,
+			// with when the first of them is back as Retry-After, rather
+			// than the vendor asked again on every retry of the agent's
+			// (希莉綾 on Discord: two ChatGPT Business accounts banned
+			// after days of 529s, each asked again as Codex retried)
+			said := rested.Error
+			if said == "" {
+				said = http.StatusText(rested.Status)
+			}
+			msg := fmt.Sprintf("%s (overloaded: not asked again before %s)", said, heldClock(back, time.Now()))
+			held, heldOver, heldBack, call.Status, call.Error = true, true, back, rested.Status, nameOnce(c.p, msg)
+			if wait := time.Until(back); wait > 0 {
+				hw.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
+			}
+			noteMember(hw, r, c.p, c.model)
+			writeError(hw, from, call.Status, msg)
 		} else {
 			// a stream that fails before anything is said is let go at
 			// once (hw.stop), not read on until the vendor hangs up
@@ -5869,6 +5933,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		try.Reviewed = reviewedAs
 		watched.attempt(call, try, c.p.ID, sent, hw, capture)
+		// its vendor said it is overloaded (vendorOverloaded): it rests,
+		// longer each time (restOverload), and is asked no more than
+		// overloadAsks times in this request (overSpent), never again at
+		// once but for a kept conversation's one ask after a moment
+		// (keptAgain, jiabubu), and in a round not before its rest is
+		// over (noteBusy)
+		overTry := heldOver || hw.failed() && !hw.refused && !hw.turnedAway && overloadedFailure(c, hw.code(), hw.header, hw.errBody())
+		if overTry && !heldOver {
+			overAsked[c.restID()]++
+		}
+		overSpent := heldOver || overTry && overAsked[c.restID()] >= overloadAsks
 		if reviewedAs == "redo" {
 			// the reviewer sent the answer back: it answers in its place,
 			// its candidates next, and the rest of the turn goes to it
@@ -6537,7 +6612,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			break
 		}
 		planAgain = 0
-		if wait, ok := passing(hw.code(), hw.header, hw.errBody(), again); ok && !protected && !last && hw.failed() && spentAfter(cands[i+1:]) {
+		if overTry && !protected && !last && spentAfter(cands[i+1:]) {
+			// overloaded, and the others left are out of their
+			// allowance: this one is the last that may answer, and is
+			// waited for as the last one is, after its rest
+			// (restOverload), not asked again at once, nor the spent ones
+			// after it, whose usage limit the agent would be told
+			cands, last = cands[:i+1], true
+		}
+		if wait, ok := passing(hw.code(), hw.header, hw.errBody(), again); ok && !protected && !last && !overTry && hw.failed() && spentAfter(cands[i+1:]) {
 			// the others left are out of their allowance (Discord, waroy: a
 			// Codex account run out, Grok busy a moment): this one is the
 			// last that may answer, and is tried again as the last is
@@ -6686,7 +6769,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
 				}
 				rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
-				try.Fail, try.Rest = rest.Why, &rest
+				try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
 				s.trace.update(tr, func(t *Route) {
 					t.Tries[len(t.Tries)-1] = try
 					t.Order, t.Left = askUnlisted(t.Order, t.Left, c, nextW)
@@ -6738,7 +6821,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 			continue
 		}
-		if wait, ok := keptAgain(aff, c, hw, keptAsked); ok && !last && !kept.tooQuiet(wait) {
+		if wait, ok := keptAgain(aff, c, hw, keptAsked); ok && !last && !overSpent && !kept.tooQuiet(wait) {
 			// the one the conversation is kept on, for what its vendor
 			// cached of it, failed a way that passes — overloaded, a 5xx,
 			// timed out, not a rate limit, quota or sign-in: it is asked
@@ -6774,14 +6857,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			} else {
 				rest = s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
 			}
-			try.Fail, try.Rest = rest.Why, &rest
+			try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
 			at := -1
 			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1], at = try, len(t.Tries)-1 })
 			if plain403 || words5xx != "" {
 				forbade = append(forbade, forbidden{c: c, rest: rest, try: at, words: words5xx})
 			}
 			skipped = append(skipped, c.label()+": "+call.Error)
-			if waitsOf(c.patience, patienceFallback) > 0 && !hw.turnedAway && busyFor(c, hw.code(), hw.errBody()) && !routedThere(hw.header) {
+			if waitsOf(c.patience, patienceFallback) > 0 && !hw.turnedAway && busyFor(c, hw.code(), hw.errBody()) && !routedThere(hw.header) && !overSpent {
 				busyNow = noteBusy(busyNow, c, hw.header)
 			}
 			continue
@@ -6802,7 +6885,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			slices.Contains([]string{failQuota, failCredit}, failure(hw.code(), hw.errBody())) && !spentAfter([]candidate{c})
 		if _, same := passingFor(c, hw.code(), hw.header, hw.errBody(), again); last && patience > 0 && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && hw.failed() && (busyFor(c, hw.code(), hw.errBody()) && (!routedThere(hw.header) || len(busyNow) > 0) || lastSpent) &&
 			(isGroup || !codexReset(hw.code(), hw.errBody())) &&
-			(len(busyNow) > 0 || waitsOf(c.patience, patienceFallback) > 0 && !same) {
+			(len(busyNow) > 0 || waitsOf(c.patience, patienceFallback) > 0 && (!same || overTry)) {
 			// every member has failed, each in a way that passes — busy,
 			// overloaded, rate limited for a moment — with nothing of a
 			// reply sent: after a pause, longer each round and no shorter
@@ -6817,7 +6900,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			if waitFrom.IsZero() {
 				waitFrom = time.Now()
 			}
-			if waitsOf(c.patience, patienceFallback) > 0 && !lastSpent && !routedThere(hw.header) {
+			if overTry && !held && try.Rest == nil {
+				// overloaded, the last one left too: it rests, for the
+				// round to wait it out (noteBusy) and the agent's retries
+				// to be answered from it (overloadHeld)
+				rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
+				try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			}
+			if waitsOf(c.patience, patienceFallback) > 0 && !lastSpent && !routedThere(hw.header) && !overSpent {
 				// (another magpie's routed answer isn't asked again:
 				// its own patience had its turn, routedThere)
 				busyNow = noteBusy(busyNow, c, hw.header)
@@ -6832,7 +6923,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
 				if lastSpent {
 					rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
-					try.Fail, try.Rest = rest.Why, &rest
+					try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
 				}
 				if isGroup {
 					// a plain provider's is told as the last one left
@@ -6841,7 +6932,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				}
 				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 				skipped = append(skipped, c.label()+": "+call.Error)
-				rounds, busyNow = rounds+1, nil
+				rounds, busyNow = rounds+1, carriedOver(busyNow, next)
 				if pauseAlive(r.Context(), w, kept, streams, start, wait, readdressedOf(next)) {
 					cands = append(cands[:i+1:i+1], next...)
 					continue
@@ -6852,7 +6943,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				break
 			}
 		}
-		if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !sameRefusal && !signInLost && !hw.turnedAway && hw.failed() && waitFrom.IsZero() && !kept.tooQuiet(wait) && !kept.outlives(wait) {
+		if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !overTry && hw.failed() && waitFrom.IsZero() && !kept.tooQuiet(wait) && !kept.outlives(wait) {
 			// nobody else is left: the same one again, after a moment (not
 			// what Antigravity turned away: it turns it away again; nor
 			// once the group's patience is spent; nor an account whose
@@ -6928,7 +7019,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					resort = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
 				}
 				rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
-				try.Fail, try.Rest = rest.Why, &rest
+				try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
 				s.trace.update(tr, func(t *Route) {
 					t.Tries[len(t.Tries)-1] = try
 					t.Order = append(slices.Clip(t.Order), nextW...)
@@ -6953,7 +7044,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// quotaHeld still holds keys alone, and autoReset lifts the
 			// rest of an account it spends a reset of
 			rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
-			try.Fail, try.Rest = rest.Why, &rest
+			try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
 		} else if last && !held && !hw.passing && hw.failed() && hw.code() == http.StatusTooManyRequests && !hw.turnedAway && try.Fail != failPrompt && failure(hw.code(), hw.errBody()) == failRate && vendorSaidWhen(hw.header, hw.errBody()) {
 			// the last one left is rate limited till a time its vendor
 			// named: it rests till then too, for the agent's retries to be
@@ -6962,7 +7053,23 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// X). A 429 naming no time rests nobody, as before: a relay's
 			// moment of saturation is asked again
 			rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
-			try.Fail, try.Rest = rest.Why, &rest
+			try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
+		} else if last && !held && !hw.passing && overTry && try.Rest == nil {
+			// the last one left is overloaded, with no patience to wait it
+			// out: it rests all the same (restOverload), for the agent's
+			// retries to be answered from the rest (overloadHeld) rather
+			// than sent on to the vendor (希莉綾 on Discord)
+			rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
+			try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
+		}
+		if !hw.passing && !held && overTry && hw.header.Get("Retry-After") == "" {
+			// the vendor said nothing of when: the agent is told when
+			// magpie asks again, the first of those resting back
+			if back, ok := soonestBack(cands[:i+1]); ok {
+				if wait := time.Until(back); wait > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
+				}
+			}
 		}
 		if !hw.passing && hw.code() == http.StatusTooManyRequests && hw.header.Get("Retry-After") == "" {
 			// the vendor said nothing of when: the agent is told when
@@ -7082,7 +7189,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// and nobody rests, as for that 400 sent before the 200
 			} else if lateRests(call.Error) {
 				rest := s.restAfter(c, call.Status, hw.header, []byte(call.Error))
-				try.Fail, try.Rest = rest.Why, &rest
+				try.Fail, try.Rest = restFail(rest, call.Status, []byte(call.Error)), &rest
 			}
 			if hw.looped == "" && !hw.refusedAfter {
 				// an upstream's error frame that named its status (#4855,
@@ -8469,7 +8576,16 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// a relay's effort family goes as the id of the effort asked
 	// (effort_variants.go); any other model as magpie knows it
 	upstream := provider.UpstreamNameAsIn(wiresOf(r.Context()), p.ID, model, p.SentIDAt(model, sentEffortIf(p, model, proto, body)))
-	body = rewriteModel(body, upstream)
+	var relModel func()
+	if proto == provider.Anthropic && !anthropicModel.MatchString(model) && !provider.Reasonless(p.ID, model) &&
+		!anthropicReplaysThinking(p.VendorHost(), model) && !anthropicReplaysThinking(p.VendorHost(), upstream) {
+		body, relModel = rewriteModelAndThinkingOffHeld(body, upstream)
+	} else {
+		body, relModel = rewriteModelHeld(body, upstream)
+	}
+	if relModel != nil {
+		defer relModel()
+	}
 	// the name it goes out as, for ${modelProvider} and ${modelName} in
 	// the user's headers (modelparts.go)
 	r = r.WithContext(provider.WithSentName(r.Context(), p.ID, upstream))
@@ -8749,7 +8865,11 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			body = withThinkingOnToolTurns(body)
 		}
 		if !anthropicModel.MatchString(model) && !provider.Reasonless(p.ID, model) {
-			body = thinkingOffUnlessAsked(body)
+			var relThink func()
+			body, relThink = thinkingOffUnlessAskedHeld(body)
+			if relThink != nil {
+				defer relThink()
+			}
 			// Claude Code's auto mode classifier, on a vendor's model that
 			// may think whatever it is told (#250); a Claude model's request
 			// goes as it was sent, safeguards and all
@@ -10642,8 +10762,8 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 			// opaque state in long call_ids, which must go back unchanged.
 			body = plainItemIDs(boundCallIDs(body))
 		}
-		if to == provider.Chat && req.WebSearch && p.IsRemoteMagpie() {
-			// the other magpie searches for it (search_remote.go)
+		if to == provider.Chat && req.WebSearch && (p.IsRemoteMagpie() || chatPluginSearches(p)) {
+			// the other magpie, or a chat plugin whose upstream searches, searches for it
 			body = withFields(body, map[string]any{"web_search_options": map[string]any{}})
 		}
 		if to == provider.Responses && !s.fits(p.ID, idlessReasoningRefused(model), to) {
@@ -12634,18 +12754,122 @@ func modelOf(body []byte) string {
 // Claude Code in (packy) takes a body with its fields sorted and its < and >
 // escaped, as re-encoding leaves it, for one tampered with (#179).
 func rewriteModel(body []byte, model string) []byte {
+	out, _ := rewriteModelWithLong(body, model, false)
+	return out
+}
+
+func rewriteModelHeld(body []byte, model string) ([]byte, func()) {
+	out, pre := rewriteModelWithLong(body, model, true)
+	if pre == nil {
+		return out, nil
+	}
+	return out, holdBodyScoped(out, pre)
+}
+
+// rewriteModelAndThinkingOffHeld applies rewriteModel and thinkingOffUnlessAsked
+// in a single allocation when body is a held long JSON object that needs both.
+func rewriteModelAndThinkingOffHeld(body []byte, model string) ([]byte, func()) {
+	if len(body) >= validMemoMin {
+		valid, members := longBody(body)
+		if valid && members != nil {
+			lead := skipJSONSpace(body, 0)
+			raw := body[lead:]
+			modelIdx := -1
+			hasThinking := false
+			for i, m := range members {
+				k := raw[m.k0:m.k1]
+				if modelIdx < 0 && keyIs(k, "model") {
+					modelIdx = i
+				} else if keyIs(k, "thinking") {
+					hasThinking = true
+				}
+			}
+			if !hasThinking && modelIdx >= 0 {
+				m := members[modelIdx]
+				val := raw[m.v0:m.v1]
+				if len(val) >= 2 && val[0] == '"' {
+					if s, ok := stringBytes(val); ok && string(s) == model {
+						return thinkingOffUnlessAskedHeld(body)
+					}
+					b := bytes.TrimRight(body, " \t\r\n")
+					if len(b) >= 2 && b[len(b)-1] == '}' {
+						name, _ := json.Marshal(model)
+						idx := lead + m.v0
+						needComma := len(members) > 0
+						extra := len(thinkingOffSuffix)
+						if needComma {
+							extra++
+						}
+						out := make([]byte, 0, len(b)-1-len(val)+len(name)+extra)
+						out = append(out, b[:idx]...)
+						out = append(out, name...)
+						out = append(out, b[idx+len(val):len(b)-1]...)
+						if needComma {
+							out = append(out, ',')
+						}
+						kStart := len(out)
+						out = append(out, thinkingOffSuffix...)
+						shifted := shiftMembers(members, m.v0, len(val), len(name))
+						ks := kStart - lead
+						ke := ks + len(`"thinking"`)
+						vs := ke + 1
+						ve := len(out) - 1 - lead
+						shifted = append(shifted, memberSpan{k0: ks, k1: ke, v0: vs, v1: ve})
+						return out, holdBodyScoped(out, &heldLong{n: len(out), valid: true, members: shifted})
+					}
+				}
+			}
+		}
+	}
+	return rewriteModelHeld(body, model)
+}
+
+func rewriteModelWithLong(body []byte, model string, keepLong bool) ([]byte, *heldLong) {
+	var oldMembers []memberSpan
+	var lead int
+	if len(body) >= validMemoMin {
+		valid, members := longBody(body)
+		if valid && members != nil {
+			oldMembers = members
+			lead = skipJSONSpace(body, 0)
+			raw := body[lead:]
+			for _, m := range members {
+				if keyIs(raw[m.k0:m.k1], "model") {
+					val := raw[m.v0:m.v1]
+					if len(val) < 2 || val[0] != '"' {
+						return withFields(body, map[string]any{"model": model}), nil
+					}
+					if s, ok := stringBytes(val); ok && string(s) == model {
+						return body, nil
+					}
+					name, _ := json.Marshal(model)
+					idx := lead + m.v0
+					out := make([]byte, 0, len(body)-len(val)+len(name))
+					out = append(out, body[:idx]...)
+					out = append(out, name...)
+					out = append(out, body[idx+len(val):]...)
+					if keepLong {
+						shifted := shiftMembers(oldMembers, m.v0, len(val), len(name))
+						return out, &heldLong{n: len(out), valid: true, members: shifted}
+					}
+					return out, nil
+				}
+			}
+			return withFields(body, map[string]any{"model": model}), nil
+		}
+	}
 	v := topGet(body, "model")
 	if v.Type == gjson.String && v.Str == model {
-		return body
+		return body, nil
 	}
-	if v.Type != gjson.String || v.Index <= 0 || !gjson.ValidBytes(body) {
-		return withFields(body, map[string]any{"model": model})
+	if v.Type != gjson.String || v.Index <= 0 || !jsonValid(body) {
+		return withFields(body, map[string]any{"model": model}), nil
 	}
 	name, _ := json.Marshal(model)
-	out := make([]byte, 0, len(body)+len(name))
+	out := make([]byte, 0, len(body)-len(v.Raw)+len(name))
 	out = append(out, body[:v.Index]...)
 	out = append(out, name...)
-	return append(out, body[v.Index+len(v.Raw):]...)
+	return append(out, body[v.Index+len(v.Raw):]...), nil
 }
 
 // developerAsSystem turns "developer" messages into "system" ones. Agents
@@ -13604,6 +13828,21 @@ func streamError(w http.ResponseWriter, proto provider.Protocol, model string, s
 	if byteCap && !ownShape && !alreadySaid {
 		ev.Text = text + " (request_too_large)"
 	}
+	// An overflow is said in the text too: once the stream has begun the
+	// openai SDK throws a Chat error event with no status or body, so
+	// DeepSeek Harness (pi-ai's overflow.ts, dsh's
+	// isContextWindowExceededError) reads the message alone, and CodeArts'
+	// "the prompt length … must less than the maximum input length" is in
+	// neither's words (鸭神0.0 on Discord). Anthropic's clients read "prompt
+	// is too long", as writeErrorSaid says it before the headers go.
+	lower := strings.ToLower(ev.Text)
+	switch {
+	case !overflow || ownShape:
+	case proto == provider.Anthropic && !strings.Contains(lower, "prompt is too long"):
+		ev.Text = "prompt is too long: " + ev.Text
+	case proto != provider.Anthropic && !strings.Contains(lower, "context_length_exceeded"):
+		ev.Text += " (context_length_exceeded)"
+	}
 	if byteCap && proto == provider.Responses {
 		// The Responses API has one code that says the input must be
 		// smaller. Codex reads only the code: server_error had it send
@@ -13638,13 +13877,14 @@ func upstreamDown(status int, body []byte) bool {
 // place, failed, as the Routing page words it: the vendor overloaded
 // (danzi002 on Discord: ChatGPT's 529 server_is_overloaded, on an
 // account with its allowance left, read as "quota used up" beside the
-// last account's usage limit), the agent's prompt turned away, or as
+// last account's usage limit; AutoClaw's 403 "high demand", 煮酒),
+// the agent's prompt turned away, or as
 // failure reads its status and words.
 func toldFail(o *Try) string {
 	switch {
 	case o.errType == turnedAwayErrType:
 		return failPrompt
-	case saidOverloaded(o.Status, string(wordsOf([]byte(o.Error)))):
+	case vendorOverloaded(o.Status, []byte(o.Error)):
 		return failOverloaded
 	}
 	return failure(o.Status, []byte(o.Error))
@@ -13828,6 +14068,14 @@ func geminiStatus(code int) string {
 // "Context window is full" is how Kiro-backed relays (kiro.rs,
 // kiro2claude) say Kiro's CONTENT_LENGTH_EXCEEDS_THRESHOLD, a 400
 // (ergou0954_54426 on Discord, through a new-api relay).
+// Huawei CodeArts (ModelArts' InferHub, InferHub.ModelArts.81001.400) says
+// it two ways: "Prompt length exceeds: the prompt length 1614992 must less
+// than the maximum input length 1044480" (鸭神0.0 on Discord, DeepSeek
+// Harness) and "input token limit is 1048576 (InferHub.ModelArts.81001.400)"
+// (#7495, Codex). The first is matched as a prompt's length against the
+// maximum input length, so a field's length or the reply's is not taken;
+// the second only with InferHub's code after it, as a day's allowance is
+// said "input token limit" too.
 // The third line is Chinese that names the input rather than the context
 // (#4420, MYCF711): a group member's 400 "内容太长了，请精简输入或开启新对话",
 // z.ai's code 1261 "Prompt 超长", iFlytek Spark's 10907 "token数量超过上限。
@@ -13837,7 +14085,7 @@ func geminiStatus(code int) string {
 // "输出过长" (the reply) isn't taken; bare "token数量超过上限" isn't either,
 // as a day's allowance is said so too.
 var tooLongRe = lazyre.New(`(?i)context_length_exceeded|prompt is too long|input is too long|(exceeds?|exceeded|over|beyond)( the)?( model'?s?)?( maximum)? context|context (length|limit|window) (exceeded|is exceeded)|context (window )?(is )?full\b|maximum context length|too many (input |prompt )?tokens|上下文(长度)?(超|过长)|超(过|出)(了)?(模型)?(的)?(最大)?上下文` +
-	`|input token count.*exceeds the maximum|maximum prompt length is \d|reduce the length of the messages|maximum allowed input length|longer than the model'?s? context length|available context size|greater than the context length|prompt token count of [\d,]+ exceeds the limit|context window exceeds limit|exceeded model token limit|configured context size|prompt too long|prompt exceeds max length|context_window_exceeded|exceeded (max |maximum )?context length|range of input length should be|token limit exceeded|input tokens? (count )?(exceeds?|exceeded) (the )?(max(imum)? )?limit` +
+	`|input token count.*exceeds the maximum|maximum prompt length is \d|reduce the length of the messages|maximum allowed input length|longer than the model'?s? context length|available context size|greater than the context length|prompt token count of [\d,]+ exceeds the limit|context window exceeds limit|exceeded model token limit|configured context size|prompt too long|prompt exceeds max length|context_window_exceeded|exceeded (max |maximum )?context length|range of input length should be|token limit exceeded|input tokens? (count )?(exceeds?|exceeded) (the )?(max(imum)? )?limit|prompt length (of )?\d+ (must (be )?less than|exceeds?|is (greater|more|larger) than) (the )?max(imum)? input length|\binput token limit is \d+ \(InferHub\.` +
 	`|(内容|输入|文本|提示词?|prompt|问题|对话|消息)(内容|文本)?(长度)?\s*(太长|过长|超长)|字数(太多|过多)` +
 	`|(内容|输入|文本|提示词?|prompt|问题|对话|消息)[^，。,.;；!！]{0,12}超(过|出)[^，。,.;；!！]{0,12}(长度|token|令牌|字数)` +
 	`|(输入|提示词?|prompt)\s*的?\s*(长度|token|令牌|字数)[^，。,.;；!！]{0,8}超(过|出)`)
