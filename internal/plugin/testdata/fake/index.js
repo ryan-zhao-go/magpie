@@ -272,6 +272,9 @@ export const FakePlugin = async ({ client, magpie }) => ({
   auth: {
     provider: ID,
     single: process.env.FAKE_KEYLESS === "1",
+    // FAKE_USAGE_CMD_ONLY: the usage hook takes usageCmdOnly, as agy-cli's
+    // declares it (#9577)
+    usageCmdOnly: process.env.FAKE_USAGE_CMD_ONLY === "1",
     // FAKE_SAME: one account is one uid, whatever it is named by now, as
     // WorkBuddy's plugin says (its nickname names it, or its phone)
     same: process.env.FAKE_SAME === "1" ? (a, b) => (a.uid && b.uid ? a.uid === b.uid : undefined) : undefined,
@@ -378,6 +381,7 @@ export const FakePlugin = async ({ client, magpie }) => ({
         const u = new URL(process.env.FAKE_USAGE)
         if (options?.printOnly === true) u.searchParams.set("printOnly", a.accountId ?? "")
         if (options?.asked === true) u.searchParams.set("asked", a.accountId ?? "")
+        if (options?.usageCmdOnly === true) u.searchParams.set("usageCmdOnly", a.accountId ?? "")
         const r = await fetch(u)
         // a 401 there: the vendor refused the sign-in
         if (r.status === 401) return { error: "the FakeCo sign-in has expired — sign in again" }
@@ -519,8 +523,18 @@ export const FakePlugin = async ({ client, magpie }) => ({
                 return { outcome: "done", credit: 50 }
               case "ck-captcha":
                 return { outcome: "captcha", message: "slide the puzzle" }
+              case "ck-captcha-long":
+                return { outcome: "captcha", message: "claim it at https://example.test/claim ".repeat(20) }
               case "ck-throw":
                 throw new Error("FakeCo's check-in is down")
+              case "ck-expired":
+                return { outcome: "failed", signIn: "expired", message: "the device token refresh was refused" }
+              case "ck-expired-throw":
+                throw Object.assign(new Error("the device token refresh was refused"), { signIn: "expired" })
+              case "ck-kept":
+                return { outcome: "done", signIn: "kept" }
+              case "ck-renewed":
+                return { outcome: "done", signIn: "renewed" }
               case "ck-odd":
                 return { outcome: "yes", message: "the daily credits were refreshed" }
               case "ck-until":
@@ -622,10 +636,24 @@ export const FakePlugin = async ({ client, magpie }) => ({
         if (auth?.key === "audio-key-2") return { "workbuddy-tts-second": audio("workbuddy-tts-second", { text: true }, { audio: true }) }
         p.models["workbuddy-tts"] = audio("workbuddy-tts", { text: true }, { audio: true })
         p.models["workbuddy-tts-alt"] = audio("workbuddy-tts-alt", { text: true }, { text: true, audio: true })
+        p.models["workbuddy-tts-other"] = audio("workbuddy-tts-other", { text: true }, { audio: true })
         p.models["workbuddy-transcribe"] = audio("workbuddy-transcribe", { audio: true }, {})
         p.models["voice-out-chat"] = audio("voice-out-chat", { text: true, audio: true }, { text: true, audio: true })
         p.models["voice-in-chat"] = audio("voice-in-chat", { text: true, audio: true }, { text: true })
         if (process.env.FAKE_AUDIO_CHAT_ONLY) return { "voice-out-chat": p.models["voice-out-chat"], "voice-in-chat": p.models["voice-in-chat"] }
+      }
+      // $FAKE_SPEECH_CAPABILITIES: speech without a tts id beside mixed
+      // output models whose ids do contain tts (#8663)
+      if (process.env.FAKE_SPEECH_CAPABILITIES) {
+        const voice = (id, output, apiId = id) => ({ ...p.models["fake-1"], id, name: id, api: { ...p.models["fake-1"].api, id: apiId },
+          capabilities: { ...p.models["fake-1"].capabilities, input: { text: true }, output } })
+        p.models["chat-tts"] = voice("chat-tts", { text: true, audio: true })
+        p.models["image-tts"] = voice("image-tts", { image: true, audio: true })
+        p.models["video-tts"] = voice("video-tts", { video: true, audio: true })
+        p.models["pdf-tts"] = voice("pdf-tts", { pdf: true, audio: true })
+        p.models["text-tts"] = voice("text-tts", { text: true })
+        p.models["eleven_multilingual_v2"] = voice("eleven_multilingual_v2", { audio: true })
+        p.models["listed-voice"] = voice("listed-voice", { audio: true }, "eleven_v3")
       }
       // $FAKE_SEARCHER: one more model, that searches the web by itself
       // when asked in plain words, marked on the list the hook gives, as

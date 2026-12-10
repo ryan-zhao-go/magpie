@@ -1368,6 +1368,9 @@ body.panel .row.pref.flash { border-radius: 10px; }
    The meter keeps its size; the tick is laid over it */
 .quota-track.elapsed, .acc .aq-track.elapsed { position: relative; overflow: visible; }
 .q-elapsed { position: absolute; top: -2px; bottom: -2px; left: calc(var(--e) * 1%); width: 1px; margin-left: -.5px; background: var(--muted); pointer-events: none; }
+/* a position the window's plugin marks on it (#9314): a firmer, wider line than the elapsed tick */
+.quota-track.marked, .acc .aq-track.marked { position: relative; overflow: visible; }
+.q-marker { position: absolute; top: -2px; bottom: -2px; left: calc(var(--m) * 1%); width: 2px; margin-left: -1px; border-radius: 1px; background: var(--fg); pointer-events: none; }
 /* a provider's accounts together (CryptoSarom on X): a quiet inset under
    the card's head, each window's figure over a thin bar, side by side
    while they fit, the accounts as they were below it */
@@ -1387,7 +1390,7 @@ body.panel .row.pref.flash { border-radius: 10px; }
 .quota-all.pq-all { margin: 0; padding: 7px 12px 8px; border-radius: 10px; font-size: 11px; }
 .subscription-error { font-size: 11px; color: var(--muted); }
 /* the way to the provider's settings, on a plan card that needs its access key (#1821) */
-.subscription-error .quota-fix { font: inherit; color: var(--accent); padding: 0; background: none; border: 0; cursor: pointer; }
+.subscription-error .quota-fix, .quota-reset .quota-fix { font: inherit; color: var(--accent); padding: 0; background: none; border: 0; cursor: pointer; }
 /* WorkBuddy's credits a day (#568): the period's sum over a bar a day; a
    day before counting began is an empty slot, not a zero */
 .credit-days { margin-top: 10px; }
@@ -2604,6 +2607,7 @@ body.panel .profiles #save { height: 25px; } /* the field's: the line keeps its 
    share of a turn */
 .pq-dial { position: relative; }
 .pq-dial > .q-elapsed { top: -1px; bottom: auto; left: 50%; height: 5px; transform-origin: 50% 18px; transform: rotate(calc(var(--e) * 3.6deg)); }
+.pq-dial > .q-marker { top: -1px; bottom: auto; left: 50%; height: 5px; transform-origin: 50% 18px; transform: rotate(calc(var(--m) * 3.6deg)); }
 .pq-dial b { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--card); font-size: 9.5px; font-weight: calc(600 + var(--ui-shift, 0)); color: var(--fg-2); font-variant-numeric: tabular-nums; }
 .pq-ring.full .pq-dial { background: conic-gradient(var(--amber) calc(var(--p) * 1%), color-mix(in srgb, var(--amber) 18%, transparent) 0); }
 .pq-ring.full b { color: var(--fg); }
@@ -4003,6 +4007,10 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
    buttons go on a row of their own under the words, at its end */
 .signing.choose { flex-wrap: wrap; justify-content: flex-end; row-gap: 8px; }
 .signing.choose .tt { flex-basis: calc(100% - 40px); }
+/* a failed card's buttons go under its reason when the row is too narrow
+   for both, instead of squeezing the reason to a letter a line */
+.signing.failed { flex-wrap: wrap; justify-content: flex-end; row-gap: 8px; }
+.signing.failed .tt { flex: 1 1 min(220px, calc(100% - 27px)); }
 .signing.choose > .text { margin: 0; max-width: 100%; white-space: normal; height: auto; min-height: 26px; line-height: 1.3; }
 .signing .acts { display: flex; flex-wrap: wrap; gap: 2px; margin: 2px 0 0 -4px; min-width: 0; }
 .signing .acts .link { color: var(--fg-2); }
@@ -5656,7 +5664,8 @@ body.panel .modal { padding: 16px 12px; }
 .editor.importapps { grid-template-columns: minmax(0, 1fr); }
 .editor.importapps .appnote { font-size: 12px; color: var(--muted); line-height: 1.5; }
 .editor.importapps .applist { display: flex; flex-direction: column; gap: 14px; max-height: min(56vh, 460px); overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
-.editor.importapps .apptabs { display: flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--pill); overflow-x: auto; scrollbar-width: none; }
+/* Keep the scrollbar available to a mouse when the app sources overflow (#9078) */
+.editor.importapps .apptabs { display: flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--pill); overflow-x: auto; }
 .editor.importapps .apptab { flex: 1 1 0; min-width: max-content; display: flex; align-items: center; justify-content: center; gap: 7px; padding: 6px 12px; border-radius: 7px; font-size: 12.5px; font-weight: calc(500 + var(--ui-shift, 0)); color: var(--muted); white-space: nowrap; }
 .editor.importapps .apptab:hover { color: var(--fg); }
 .editor.importapps .apptab.on { background: var(--mark-fill, var(--seg-thumb)); color: var(--mark); box-shadow: var(--seg-edge); }
@@ -6125,7 +6134,7 @@ body.window .row + .row.agent.conn > .who { min-height: 41px; } /* the line abov
 .ag-conn-gap { flex: none; width: 32px; margin-left: 10px; }
 .row.agent.conn.unplugged .ag-handle .ic { opacity: .7; }
 /* opened: the settings as named lines on the row's quieter ground */
-.ag-exp { flex: 0 0 calc(100% + 26px); margin: 7px -12px -7px -14px; padding: 4px 16px 14px 50px; border-top: 1px solid var(--line-2); background: var(--card-2); cursor: default; }
+.ag-exp { flex: 0 0 calc(100% + 26px); min-width: 0; margin: 7px -12px -7px -14px; padding: 4px 16px 14px 50px; border-top: 1px solid var(--line-2); background: var(--card-2); cursor: default; }
 /* the labels and values in one grid, the label column as wide as its longest
    label (#1169); the space between the columns is the label's own padding,
    so each line over a row runs unbroken across both */
@@ -6215,9 +6224,9 @@ details.adv-fold { display: block; }
 .ag-vl .field.ag-eff:disabled, .ag-vl .field.ag-eff:disabled:hover { background: var(--pill); opacity: .5; cursor: default; }
 .ag-vl .field.ag-pick .v { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 .ag-exp .extras-cell { justify-content: flex-start; }
-.ag-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 6px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); font-size: 12px; color: var(--fg-2); }
+.ag-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 0 8px; border-radius: 6px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); font-size: 12px; color: var(--fg-2); overflow-wrap: anywhere; }
 .ag-chip .ic { width: 13px !important; height: 13px !important; }
-.ag-chip .n { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ag-chip .n { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
 .ag-foot { display: flex; align-items: center; gap: 8px; margin-top: 2px; padding-top: 12px; border-top: 1px solid var(--line-2); font-size: 12px; color: var(--muted); }
 .ag-files { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ag-path { color: var(--fg-2); }
@@ -6266,7 +6275,7 @@ details.adv-fold { display: block; }
   body.window .row.agent.conn { display: flex; }
   /* the name beside its logo; the link and the switch wrap under it when short of room */
   body.window .row.agent.conn > .who { width: auto; flex: 1 1 160px; min-width: 0; }
-  .ag-exp { padding-left: 16px; min-width: 0; }
+  .ag-exp { padding-left: 16px; }
   .ag-settings { display: block; }
   .ag-kv { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 11px 0; border-top: 1px solid var(--line-2); }
   .ag-kv:first-child { border-top: 0; }

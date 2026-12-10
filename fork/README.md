@@ -23,6 +23,9 @@ trusted-thinking handover alongside whole-summary byte-cap recovery, so a
 conflict resolution must retain both behaviors. Slow byte-cap fitting is checked
 with Codex's own User-Agent as well as without it. A held client stream receives
 keepalives, but a whole-summary recorder or a nonstream client never does.
+The carried-reasoning gate includes simultaneous requests over one foreign seal,
+and the routing UI gate keeps upstream's strict-affinity account-gone choice
+alongside the fork's answer timeout in every language and both browser engines.
 
 A release is created as a draft and published only when all five assets are
 uploaded. A retry preserves an existing release's version and binary, uploads

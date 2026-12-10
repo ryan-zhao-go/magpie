@@ -42,7 +42,7 @@ import (
 // error, and what it leaves in dst, are encoding/json's own. So does a dst
 // that already holds something, which encoding/json decodes into in ways
 // of its own (a slice's old elements are decoded over, not replaced).
-func decodeJSON(data []byte, dst any) error { return decodeJSONIn(data, dst, false) }
+func decodeJSON(data []byte, dst any) error { return decodeJSONIn(data, dst, copyAll) }
 
 // decodeJSONView is decodeJSON for a reader that keeps nothing it decodes
 // past its return and writes none of it: every raw value shares data's
@@ -50,9 +50,26 @@ func decodeJSON(data []byte, dst any) error { return decodeJSONIn(data, dst, fal
 // body. A body a route has rewritten is held by nobody, so each reader of
 // a rewritten Codex request copied its whole input to look at it: 1.4 of
 // the 16.4 MB a 680 KB request allocated (#3383).
-func decodeJSONView(data []byte, dst any) error { return decodeJSONIn(data, dst, true) }
+func decodeJSONView(data []byte, dst any) error { return decodeJSONIn(data, dst, shareRaw) }
 
-func decodeJSONIn(data []byte, dst any, share bool) error {
+// decodeJSONFacts is decodeJSONView for a reader that keeps nothing at all
+// of what it decodes, not a string either: a string of plain ASCII is
+// data's own bytes too, as factStringView reads one. readFacts' parse is
+// dropped as soon as its few facts are read (cloned), and copying every
+// tool's description, every message's role and the system prompt was most
+// of what it allocated.
+func decodeJSONFacts(data []byte, dst any) error { return decodeJSONIn(data, dst, shareText) }
+
+// jsonShare is how much of the bytes it decodes a decodeJSON shares.
+type jsonShare uint8
+
+const (
+	copyAll   jsonShare = iota // decodeJSON: a copy, but of a held body
+	shareRaw                   // decodeJSONView: raw values shared
+	shareText                  // decodeJSONFacts: plain ASCII strings too
+)
+
+func decodeJSONIn(data []byte, dst any, share jsonShare) error {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.IsNil() || !v.Elem().IsZero() {
 		return json.Unmarshal(data, dst)
@@ -354,15 +371,17 @@ func (f *fastFields) field(key []byte) int {
 
 // fillJSON decodes raw, a whole valid JSON value, into v; errSlowJSON or
 // another error leaves it to encoding/json.
-func fillJSON(raw []byte, v reflect.Value, share bool) error { return fillJSONIn(raw, v, nil, share) }
+func fillJSON(raw []byte, v reflect.Value, share jsonShare) error {
+	return fillJSONIn(raw, v, nil, share)
+}
 
 // fillJSONIn is fillJSON with where raw's members are, when known
 // (longBody): a struct or map at raw's top is filled from them. share
 // is decodeJSONView's: every raw value is raw's own bytes.
-func fillJSONIn(raw []byte, v reflect.Value, members []memberSpan, share bool) error {
+func fillJSONIn(raw []byte, v reflect.Value, members []memberSpan, share jsonShare) error {
 	t := v.Type()
 	if t == rawMessageType {
-		if share || inHeldBody(raw) {
+		if share != copyAll || inHeldBody(raw) {
 			// the request's own body, which nothing writes to: shared,
 			// and capped so an append to it can't write over the body
 			v.SetBytes(raw[:len(raw):len(raw)])
@@ -395,6 +414,12 @@ func fillJSONIn(raw []byte, v reflect.Value, members []memberSpan, share bool) e
 		}
 		if raw[0] != '"' {
 			return errSlowJSON
+		}
+		if share == shareText && len(raw) >= 2 && raw[len(raw)-1] == '"' {
+			if in := raw[1 : len(raw)-1]; plainASCII(in) {
+				v.SetString(unsafe.String(unsafe.SliceData(in), len(in)))
+				return nil
+			}
 		}
 		s, ok := unquoteJSON(raw)
 		if !ok {
@@ -640,6 +665,12 @@ func elementsOf(raw []byte) []json.RawMessage {
 		return true
 	})
 	return out
+}
+
+// hasElements says raw, a valid JSON value, is an array with an element:
+// what a non-empty elementsOf says, without listing them.
+func hasElements(raw []byte) bool {
+	return len(raw) > 0 && raw[0] == '[' && raw[skipJSONSpace(raw, 1)] != ']'
 }
 
 // inputList is a request's input list, raw from a decoded body (so valid
@@ -1713,28 +1744,7 @@ func marshalRaw(v any, escapeHTML bool) (_ []byte, ok bool) {
 		if v == nil {
 			return []byte("null"), true
 		}
-		n := 2
-		keys := make([]string, 0, len(v))
-		for k, raw := range v {
-			n += len(k) + len(raw) + 4
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		dst := make([]byte, 0, n)
-		dst = append(dst, '{')
-		for i, k := range keys {
-			if i > 0 {
-				dst = append(dst, ',')
-			}
-			if dst, ok = appendJSONKey(dst, k, escapeHTML); !ok {
-				return nil, false
-			}
-			dst = append(dst, ':')
-			if dst, ok = appendRawJSON(dst, v[k], escapeHTML); !ok {
-				return nil, false
-			}
-		}
-		return append(dst, '}'), true
+		return appendRawObject(make([]byte, 0, rawObjectSize(v)), v, escapeHTML)
 	case []json.RawMessage:
 		if v == nil {
 			return []byte("null"), true
@@ -1754,8 +1764,64 @@ func marshalRaw(v any, escapeHTML bool) (_ []byte, ok bool) {
 			}
 		}
 		return append(dst, ']'), true
+	case []map[string]json.RawMessage:
+		// a message's tool calls, each edited: encoding/json's way with
+		// them was its encoder's, each value compacted through a buffer
+		if v == nil {
+			return []byte("null"), true
+		}
+		n := 2
+		for _, m := range v {
+			n += rawObjectSize(m) + 1
+		}
+		dst := make([]byte, 0, n)
+		dst = append(dst, '[')
+		for i, m := range v {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			if m == nil {
+				dst = append(dst, "null"...)
+			} else if dst, ok = appendRawObject(dst, m, escapeHTML); !ok {
+				return nil, false
+			}
+		}
+		return append(dst, ']'), true
 	}
 	return nil, false
+}
+
+// rawObjectSize is about what appendRawObject writes of v.
+func rawObjectSize(v map[string]json.RawMessage) int {
+	n := 2
+	for k, raw := range v {
+		n += len(k) + len(raw) + 4
+	}
+	return n
+}
+
+// appendRawObject is v, a map of raw values, written as encoding/json
+// writes it: its keys sorted, each value compacted.
+func appendRawObject(dst []byte, v map[string]json.RawMessage, escapeHTML bool) (_ []byte, ok bool) {
+	keys := make([]string, 0, len(v))
+	for k := range v {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	dst = append(dst, '{')
+	for i, k := range keys {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		if dst, ok = appendJSONKey(dst, k, escapeHTML); !ok {
+			return nil, false
+		}
+		dst = append(dst, ':')
+		if dst, ok = appendRawJSON(dst, v[k], escapeHTML); !ok {
+			return nil, false
+		}
+	}
+	return append(dst, '}'), true
 }
 
 // appendJSONKey is key quoted as encoding/json quotes a string: as it is

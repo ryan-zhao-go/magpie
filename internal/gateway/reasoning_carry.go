@@ -249,16 +249,19 @@ func withoutRefusedCarry(ctx context.Context, p provider.Provider, req *Request)
 
 // refuseCarried remembers the reasoning body's calls carry, in a request
 // from a client of from, as refused by who in the conversation key — with
-// others, only what who isn't known to have sealed itself (sealedWho); true
-// when any of it wasn't already, so that asking again leaves something
-// out.
-func refuseCarried(key, who string, from provider.Protocol, body []byte, others bool) bool {
+// others, only what who isn't known to have sealed itself (sealedWho).
+// Carried is true when the body has any such reasoning, recorded before
+// or not: a request sent while another of the conversation was being
+// refused carried it still, and gets its own retry (#8664). Fresh tells
+// serve whether this request found another seal to take out after that
+// retry, so a cleaned request refused again is not asked unchanged.
+func refuseCarried(key, who string, from provider.Protocol, body []byte, others bool) (carried, fresh bool) {
 	if from == provider.Responses || !bodyHas(body, reasonTail) {
-		return false
+		return false, false
 	}
 	req, err := parseRequest(from, body, false, true)
 	if err != nil {
-		return false
+		return false, false
 	}
 	var ss [][sha256.Size]byte
 	for _, m := range req.Messages {
@@ -274,16 +277,14 @@ func refuseCarried(key, who string, from provider.Protocol, body []byte, others 
 	k := key + "|" + who
 	refusedSeals.Lock()
 	r := refusedSeals.m[k]
-	fresh := false
 	for _, h := range ss {
 		if !r.seals[h] || time.Since(r.at) > stickKeep {
 			fresh = true
 		}
 	}
 	refusedSeals.Unlock()
-	if !fresh {
-		return false
+	if fresh {
+		noteRefused(key, who, ss)
 	}
-	noteRefused(key, who, ss)
-	return true
+	return len(ss) > 0, fresh
 }

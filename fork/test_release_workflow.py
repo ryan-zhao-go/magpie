@@ -48,6 +48,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(name, block)
 
+    def test_release_gates_cover_upstream_carried_reasoning_and_routing_merge(self):
+        source = workflow.read_text()
+        gateway = source.split("- name: Test answer-timeout gateway behavior and races\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("TestConcurrentForeignCarriedReasoningRetriesEachRequest", gateway)
+        ui = source.split("- name: Test routing UI in Chromium and WebKit\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("group-answer-timeout.test.cjs", ui)
+        self.assertIn("stays-strict-gone.test.cjs", ui)
+
     def test_merge_preserves_resolved_patch_history(self):
         source = workflow.read_text()
         self.assertIn('git merge --no-edit "$UPSTREAM_SHA"', source)

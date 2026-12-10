@@ -19,6 +19,7 @@ import (
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/termsafe"
 )
 
 // accountsCmd: `magpie accounts [agent] [--json]`, `magpie accounts add <agent>`,
@@ -349,10 +350,12 @@ func accountsCmd(args []string) error {
 		if r.Lapsed != "" {
 			line += "  " + muted.Render(r.Lapsed)
 		} else if r.Error != "" {
-			line += "  " + muted.Render(r.Error)
+			line += "  " + muted.Render(termsafe.Text(r.Error))
 		}
 		line += quotaReadingCell(r.AsOf, r.ReadAt, r.Windows)
-		fmt.Println(line)
+		// a vendor's or plugin's words (a plan, a window's name or text,
+		// a balance) can't drive the terminal; magpie's colours stay
+		fmt.Println(termsafe.Frame(line))
 	}
 	if agyLine != "" {
 		fmt.Println(agyLine)
@@ -499,7 +502,7 @@ func accountRows(ls []provider.Login, now time.Time) []accountRow {
 			// a pool's own windows stand in for the models' drawing on it,
 			// as the usage page shows them
 			for _, w := range provider.PooledWindows(q.Windows) {
-				s := quotaSpan{Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, NotReadSince: w.NotReadSince, Display: w.Display, Text: w.Text, Pool: w.Pool, Unit: w.Unit, Balance: w.Balance}
+				s := quotaSpan{Name: w.Name, Used: w.Used, Remaining: max(0, 100-w.Used), ResetsAt: w.ResetsAt, NotReadSince: w.NotReadSince, Display: w.Display, Text: w.Text, Pool: w.Pool, Unit: w.Unit, Balance: w.Balance, BalanceText: w.BalanceText}
 				if s.ResetsAt == nil && w.ResetSecs > 0 {
 					t := now.Add(time.Duration(w.ResetSecs) * time.Second)
 					s.ResetsAt = &t
@@ -532,7 +535,7 @@ func quotaCell(w quotaSpan, now time.Time) string {
 	cell := fmt.Sprintf("%s %.0f%%", name, w.Used)
 	if w.Balance != nil {
 		// a wallet tells what is left, never a share (#3950)
-		cell = name + " " + provider.BalanceText(*w.Balance, w.Unit)
+		cell = name + " " + provider.WalletText(*w.Balance, w.Unit, w.BalanceText)
 	} else if w.Text {
 		// a row of text alone has no share to tell
 		cell = name + " " + w.Display
@@ -934,7 +937,7 @@ func importAccounts(args []string) error {
 			}
 			fmt.Println(muted.Render("="), who, muted.Render("· "+why))
 		default:
-			fmt.Println(bold.Render("✗"), who+":", r.Error)
+			fmt.Println(bold.Render("✗"), who+":", termsafe.Text(r.Error))
 		}
 	}
 	if took == 0 {
@@ -1078,7 +1081,7 @@ func refreshAccounts(asJSON bool) error {
 		case r.Renewed:
 			fmt.Println(green.Render("✓"), r.Agent, shownAccount(r.Agent, r.User), muted.Render("renewed"))
 		default:
-			fmt.Println(muted.Render("✗"), r.Agent, shownAccount(r.Agent, r.User), muted.Render(r.Err))
+			fmt.Println(muted.Render("✗"), r.Agent, shownAccount(r.Agent, r.User), muted.Render(termsafe.Text(r.Err)))
 		}
 	}
 	if !asJSON && len(rs) == 0 {
@@ -1170,7 +1173,7 @@ func checkinWorkBuddy(asJSON bool) error {
 		case provider.CheckinInactive:
 			fmt.Println(muted.Render("·"), r.User, muted.Render("no check-in event now"+checkinWhy(r.Msg)+later))
 		case provider.CheckinCaptcha:
-			fmt.Println(muted.Render("·"), r.User, muted.Render(strings.TrimSpace("asks for a captcha: check in in its own app "+r.Msg)))
+			fmt.Println(muted.Render("·"), r.User, muted.Render(captchaWords(r)))
 		case provider.CheckinOwnApp:
 			// Trae CN's 9074 (#808): Trae CN refused the claim (#1920);
 			// WorkBuddy's check-in answered 401 while the sign-in works
@@ -1184,7 +1187,7 @@ func checkinWorkBuddy(asJSON bool) error {
 			}
 			fmt.Println(muted.Render("·"), r.User, muted.Render(name+" only gives check-in credits to its own app; check in in the "+name+" app"))
 		default:
-			fmt.Println(muted.Render("✗"), r.User, muted.Render(r.Msg))
+			fmt.Println(muted.Render("✗"), r.User, muted.Render(termsafe.Text(r.Msg)))
 		}
 	}
 	if !asJSON && len(rs) == 0 {
@@ -1205,10 +1208,22 @@ var checkinAll = func(ctx context.Context) []provider.WorkBuddyCheckin {
 	return append(rs, provider.CheckInPlugins(ctx)...)
 }
 
+// captchaWords is a captcha the vendor asks for. A plugin's message says
+// where to answer it and stands for "in its own app" (plugins#2220:
+// raccoon names its client, its web page and the day's deadline); a
+// relay's is the site's refusal and follows the sentence.
+func captchaWords(r provider.WorkBuddyCheckin) string {
+	where := ": check in in its own app"
+	if strings.HasPrefix(r.By, "plugin:") && checkinWhy(r.Msg) != "" {
+		where = ""
+	}
+	return "asks for a captcha" + where + checkinWhy(r.Msg)
+}
+
 // checkinWhy is why a check-in had nothing to claim, in the vendor's or
 // plugin's own words, set after its label (plugins#304); empty without.
 func checkinWhy(msg string) string {
-	if msg = strings.TrimSpace(msg); msg != "" {
+	if msg = strings.TrimSpace(termsafe.Text(msg)); msg != "" {
 		return " · " + msg
 	}
 	return ""

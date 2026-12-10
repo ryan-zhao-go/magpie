@@ -709,7 +709,7 @@ const closedCodes = new Set(["ECONNRESET", "ConnectionClosed"])
 // (L_8ang on X). Its code and first sentence stay, which the gateway and
 // magpie's other readers match (linkBroke, unanswered); what follows " — "
 // the GUI says in the reader's language (HINTS). partway: the reply had
-// begun, and its body was cut (bodySaid).
+// begun, and its body was cut (bodySaid, fetchAs).
 function closedSaid(e, input, partway = false) {
   if (!e || !closedCodes.has(e.code) || typeof e.message !== "string" || e.message.includes(" — ")) return e
   const h = hostOf(input)?.host
@@ -731,7 +731,7 @@ const BODY_READS = ["text", "json", "arrayBuffer", "bytes", "blob", "formData"]
 // only Bun's words, "ECONNRESET: The socket connection was closed
 // unexpectedly. For more information, pass `verbose: true` …", on the
 // card, and read like the vendor refusing the account (ljq906416 on X,
-// WorkBuddy). A stream read off res.body is left as it is.
+// WorkBuddy). The fetch relay names a cut stream in fetchAs.
 function bodySaid(res, input) {
   if (!(res instanceof Response)) return res
   const own = (k, fn) => {
@@ -2024,6 +2024,39 @@ function withProviders(l) {
   return { ...l, provides: ids, ...(Object.keys(servedBy).length ? { servedBy } : {}) }
 }
 
+// withFiles is a plugin added by its path (target), loaded with no error,
+// with the files of its folder Bun loaded as modules: its entry and what
+// that imports, its node_modules and dot folders left out. magpie starts
+// the host again when one of them changes (pathsStamp), not when the
+// plugin writes something else into its folder, such as the data its
+// panel reads: that started the host again at once, which ran the
+// plugin, which wrote it again (lzyleo on Discord). No list, when Bun
+// has no require.cache or none of its modules is in the folder, is
+// unknown: magpie then looks at every file there.
+function withFiles(l, target) {
+  if (!target || l.error) return l
+  const cache = typeof require === "undefined" ? undefined : require.cache
+  if (!cache || typeof cache !== "object") return l
+  const st = fs.statSync(target, { throwIfNoEntry: false })
+  if (!st) return l
+  // the folder as named and as it really is (a link to it), whichever
+  // Bun keyed its modules by
+  const dir = st.isDirectory() ? target : path.dirname(target)
+  const dirs = [dir]
+  try { dirs.push(fs.realpathSync(dir)) } catch {}
+  const files = new Set()
+  for (const f of Object.keys(cache)) {
+    if (!path.isAbsolute(f)) continue
+    for (const d of dirs) {
+      const rel = path.relative(d, f)
+      if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) continue
+      if (rel.split(path.sep).some((s) => s === "node_modules" || s.startsWith("."))) continue
+      files.add(f)
+    }
+  }
+  return files.size ? { ...l, files: [...files].sort() } : l
+}
+
 // ---- tools ----------------------------------------------------------------
 //
 // A plugin's tools are OpenCode's tool hook: {tool: {name: {description,
@@ -3062,6 +3095,9 @@ function rowOf(id, a, keys, stored, p, own) {
     // refused (invalid_grant). magpie never carries such a sign-in to
     // another computer (#5583)
     rotating: a.auth.rotating === true,
+    // its usage hook takes usageCmdOnly: magpie's own ten-minute read of
+    // the account agy is on runs `agy usage` alone or nothing (#9577)
+    usageCmdOnly: a.auth.usageCmdOnly === true,
     options: optionsOf(a.auth),
     decide: p.decide === true,
     searches: p.searches === true,
@@ -3712,6 +3748,14 @@ async function renew(provider, key, a) {
   }
 }
 
+// renewedWhose heads a renewal's line in the log: the plugin, and the
+// provider it renews for (one plugin serves several: qoder's serves
+// qwenwork too).
+function renewedWhose(provider) {
+  const spec = auths().get(provider)?.spec
+  return spec && spec !== provider ? `${spec}: auth.refresh (${provider})` : `${provider}: auth.refresh`
+}
+
 async function renewLocked(provider, key, a, was) {
   // read past authSeen: another host renewed it while this one waited,
   // and its token stands
@@ -3735,13 +3779,22 @@ async function renewLocked(provider, key, a, was) {
     // the token was spent by a host that didn't wait for this one's lock
     // (a magpie from before it) and saved what it got: not signed out
     if (changed(readAuthState().all[key], was)) {
-      send({ event: "log", level: "error", message: `${auths().get(provider)?.spec ?? provider}: auth.refresh: ${e?.message ?? e} (renewed elsewhere meanwhile)` })
+      send({ event: "log", level: "info", message: `${renewedWhose(provider)}: ${e?.message ?? e}; renewed by another magpie meanwhile, nothing is lost` })
       forgetAccount(key)
       return
     }
-    failedRenewal(key, was, e?.signIn === "expired", String(e?.message ?? e))
-    if (e?.signIn === "expired") send({ event: "signIn", provider, account: key, said: "expired" })
-    send({ event: "log", level: "error", message: `${auths().get(provider)?.spec ?? provider}: auth.refresh: ${e?.message ?? e}` })
+    const refused = e?.signIn === "expired"
+    failedRenewal(key, was, refused, String(e?.message ?? e))
+    if (refused) send({ event: "signIn", provider, account: key, said: "expired" })
+    // This is the one line a failed renewal gets, whoever asked for it (a
+    // request, a models or usage read, the background keep-alive, which
+    // logs nothing of its own for it: plugins#2001). Only a refusal is an
+    // error: anything else (a connection reset, a timeout, the vendor's
+    // 5xx) leaves the sign-in as it was, to be renewed on a later try,
+    // and said so it doesn't read as one.
+    send(refused
+      ? { event: "log", level: "error", message: `${renewedWhose(provider)}: ${e?.message ?? e}; refused by the vendor, the account is marked to sign in again` }
+      : { event: "log", level: "warn", message: `${renewedWhose(provider)}: ${e?.message ?? e}; not renewed this time, the sign-in is kept and renewed on a later try` })
     return
   }
   if (!got || typeof got !== "object") {
@@ -3770,7 +3823,7 @@ async function renewLocked(provider, key, a, was) {
     unsaved.set(key, { secret: secretOf(was), fields })
     const why = `saving the renewed sign-in: ${e?.message ?? e}`
     failedRenewal(key, was, false, why)
-    send({ event: "log", level: "error", message: `${auths().get(provider)?.spec ?? provider}: auth.refresh: ${why}` })
+    send({ event: "log", level: "error", message: `${renewedWhose(provider)}: ${why}` })
     return
   }
   unsaved.delete(key)
@@ -3853,7 +3906,13 @@ async function load({ provider, account, proxy }) {
 //       (how much is left, in unit, of a prepaid wallet with no total:
 //       sent without used, it is no share, yet routing knows the account
 //       and puts the one with the most left first among the provider's
-//       accounts in the same unit, #3950) }],
+//       accounts in the same unit, #3950), balanceText? (with balance:
+//       the words the window says in place of magpie's "6,291 积分
+//       left", the plugin's own figure; routing still goes by balance,
+//       and one at 0 is still used up, #9532), marker? (a percent, 0 to
+//       100: a line drawn on the window's meter at that share used, a
+//       position the vendor names, beside the fill or alone; display
+//       only, #9314) }],
 //     signIn?: "expired" | "kept" | "renewed" (what the read means for the
 //       account's sign-in, as a model request's X-Magpie-Sign-In says;
 //       without it an error saying to sign in again marks the account and
@@ -3868,29 +3927,33 @@ async function load({ provider, account, proxy }) {
 // read (a refresh they pressed or ran), not magpie by itself (Switch
 // automatically): agy-cli lets agy renew an ended sign-in then
 // (plugins#1923), with the user there if Google asks them to sign in.
-async function usage({ provider, account, proxy, printOnly, asked }, signal) {
-  return via.run(proxy ?? "", () => usageOf(provider, account, signal, printOnly === true, asked === true))
+// usageCmdOnly says the read is magpie's ten-minute auto-read of the
+// account agy is on: agy-cli runs `agy usage` alone on the agy it picks,
+// or answers { notRead: true } without running `agy -p /usage`.
+async function usage({ provider, account, proxy, printOnly, asked, usageCmdOnly }, signal) {
+  return via.run(proxy ?? "", () => usageOf(provider, account, signal, printOnly === true, asked === true, usageCmdOnly === true))
 }
 
 // usageOptions are the options a usage hook is handed: none when there
 // is nothing to say, as before any was
-function usageOptions(signal, printOnly, asked = false) {
-  if (signal === undefined && !printOnly && !asked) return undefined
+function usageOptions(signal, printOnly, asked = false, usageCmdOnly = false) {
+  if (signal === undefined && !printOnly && !asked && !usageCmdOnly) return undefined
   return {
     ...(signal === undefined ? {} : { signal }),
     ...(printOnly ? { printOnly: true } : {}),
     ...(asked ? { asked: true } : {}),
+    ...(usageCmdOnly ? { usageCmdOnly: true } : {}),
   }
 }
 
-async function usageOf(provider, account, signal, printOnly = false, asked = false) {
+async function usageOf(provider, account, signal, printOnly = false, asked = false, usageCmdOnly = false) {
   const a = auths().get(provider)?.auth
   if (typeof a?.usage !== "function") throw new Error(`${provider}'s plugin doesn't tell its usage`)
   const key = accountKey(provider, account)
   if (!readAuth()[key]) throw new Error("not signed in")
   await fresh(provider, key)
   const p = await infoOf(provider, key)
-  const u = (await inScope(provider, key, () => a.usage(async () => authCopy(key), JSON.parse(JSON.stringify(p)), usageOptions(signal, printOnly, asked)))) ?? {}
+  const u = (await inScope(provider, key, () => a.usage(async () => authCopy(key), JSON.parse(JSON.stringify(p)), usageOptions(signal, printOnly, asked, usageCmdOnly)))) ?? {}
   const when = (v) => {
     if (v === undefined || v === null || v === "") return ""
     const d = new Date(typeof v === "number" && v < 1e11 ? v * 1000 : v)
@@ -3900,6 +3963,7 @@ async function usageOf(provider, account, signal, printOnly = false, asked = fal
   const num = (v) => (typeof v === "number" && isFinite(v) ? v : 0)
   const ids = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : [])
   return {
+    ...(u.notRead === true ? { notRead: true } : {}),
     plan: text(u.plan),
     until: when(u.until),
     renew: u.renew === "auto" || u.renew === "off" ? u.renew : "",
@@ -3938,6 +4002,8 @@ async function usageOf(provider, account, signal, printOnly = false, asked = fal
       outlasts: Math.max(0, num(w?.outlasts)),
       credits: !!w?.credits,
       balance: typeof w?.balance === "number" && isFinite(w.balance) ? Math.max(0, w.balance) : null, // null: not said
+      balanceText: text(w?.balanceText),
+      marker: typeof w?.marker === "number" && isFinite(w.marker) ? Math.max(0, Math.min(100, w.marker)) : null, // null: none
     })),
     actions: actionsOf(provider, key, a, u.actions),
   }
@@ -4015,7 +4081,9 @@ async function actionOf(provider, account, id, signal) {
 //       user checks in in its own app; never solved) | "failed",
 //     credit? (what it gave), streak? (days in a row), message?,
 //     until? (when the vendor's own day turns: an RFC 3339 time or epoch
-//       milliseconds; Qoder's daily credits open at 10:00 UTC+8)
+//       milliseconds; Qoder's daily credits open at 10:00 UTC+8),
+//     signIn?: "expired" | "kept" | "renewed" (what the check-in means
+//       for this account's sign-in, as an error thrown by the hook may say)
 //   }
 // magpie asks once a Beijing day per account while the user has it on, and
 // again later that day after a failure, or at until; a hook that throws is
@@ -4034,9 +4102,18 @@ async function checkinOf(provider, account) {
   if (!readAuth()[key]) throw new Error("not signed in")
   await fresh(provider, key)
   const p = await infoOf(provider, key)
-  const r = (await inScope(provider, key, () => a.checkin(async () => authCopy(key), JSON.parse(JSON.stringify(p))))) ?? {}
+  let r
+  try {
+    r = (await inScope(provider, key, () => a.checkin(async () => authCopy(key), JSON.parse(JSON.stringify(p))))) ?? {}
+  } catch (e) {
+    if (["expired", "kept", "renewed"].includes(e?.signIn)) send({ event: "signIn", provider, account: key, said: e.signIn })
+    throw e
+  }
+  if (["expired", "kept", "renewed"].includes(r.signIn)) send({ event: "signIn", provider, account: key, said: r.signIn })
   const num = (v) => (typeof v === "number" && isFinite(v) ? Math.max(0, v) : 0)
-  const message = typeof r.message === "string" ? r.message : ""
+  // shown to the user as plain text beside the outcome (a captcha's says
+  // where to answer it, plugins#2220), so held to an action's 300
+  const message = typeof r.message === "string" ? r.message.slice(0, 300) : ""
   // a time that doesn't read is not told
   const t = typeof r.until === "number" ? r.until : typeof r.until === "string" ? Date.parse(r.until) : NaN
   const until = Number.isFinite(t) && t > 0 ? new Date(t).toISOString() : ""
@@ -4181,6 +4258,7 @@ async function fetchAs(id, record, key, params) {
   // the sign-in as the request found it, before its loader or magpie
   // renewed it: a 401 is judged against it (staleAccess)
   const before = key ? readAuth()[key] : undefined
+  let replyURL
   try {
     const o = await options(provider, key)
     checkFetch(record)
@@ -4233,6 +4311,8 @@ async function fetchAs(id, record, key, params) {
       body: bodyOf(body),
       signal: ctl.signal,
     })
+    // A fetch hook can send to another host than the provider declared
+    replyURL = res.url
     record.unconsumedBody = res.body
     checkFetch(record)
     transitionFetch(record, "streaming")
@@ -4276,6 +4356,7 @@ async function fetchAs(id, record, key, params) {
     transitionFetch(record, "finishing")
     await sendForFetch(record, { id, result: null })
   } catch (e) {
+    e = closedSaid(e, replyURL, true)
     transitionFetch(record, "finishing")
     // a fetch hook that threw on its sign-in (a refresh the vendor turned
     // away) marks the account, as a built-in's refused refresh marked it
@@ -4310,7 +4391,8 @@ const handlers = {
     await loadPlugins(p.plugins ?? [])
     // from here on, when magpie holds this host as the one calls go to
     watchHeavy(p.heavy)
-    return { plugins: loaded.map(withProviders) }
+    const paths = new Map((p.plugins ?? []).filter((x) => x.path).map((x) => [x.spec, x.target]))
+    return { plugins: loaded.map(withProviders).map((l) => withFiles(l, paths.get(l.spec))) }
   },
   providers: (p, signal) => providers(p ?? {}, signal),
   prompt: async (p) => ({ prompt: await nextPrompt(p.provider, p.method, p.inputs ?? {}) }),

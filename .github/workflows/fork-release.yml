@@ -92,7 +92,7 @@ jobs:
 
       - name: Test answer-timeout gateway behavior and races
         if: steps.existing.outputs.skip != 'true'
-        run: go test -tags nogui -race -count=1 -timeout 10m ./internal/gateway -run '^(TestAnswerKinds|TestWholeAnswerKinds|TestAnswerTimeoutRace|TestGroupAnswerTimeout|TestAnswerTimeoutStreamingKeepalive|TestGroupWalkStopsAtItsBudget|TestResponsesMissingReasoning|TestForeignCarriedReasoning|TestUnreadableCarriedReasoning|TestClaudeClientCacheStreamingHeaders|TestClaudeClientCacheTryKeepalive|TestHeldUnsureKeptAlive|TestHeldGeminiStreamSendsNoComment|TestCompactionOverByteCapEveryTime|TestCompactionOverByteCapSlowFitting|TestHeldKeepaliveRespectsWholeAndClientStream|TestThinkingHeldFor|TestClaudeTrustedThinkingStreamsThroughGroup|TestClaudeTrustedThinkingErrorFailsOver|TestTrustedThinkingFailsOverOnEveryPath)'
+        run: go test -tags nogui -race -count=1 -timeout 10m ./internal/gateway -run '^(TestAnswerKinds|TestWholeAnswerKinds|TestAnswerTimeoutRace|TestGroupAnswerTimeout|TestAnswerTimeoutStreamingKeepalive|TestGroupWalkStopsAtItsBudget|TestResponsesMissingReasoning|TestForeignCarriedReasoning|TestConcurrentForeignCarriedReasoningRetriesEachRequest|TestUnreadableCarriedReasoning|TestClaudeClientCacheStreamingHeaders|TestClaudeClientCacheTryKeepalive|TestHeldUnsureKeptAlive|TestHeldGeminiStreamSendsNoComment|TestCompactionOverByteCapEveryTime|TestCompactionOverByteCapSlowFitting|TestHeldKeepaliveRespectsWholeAndClientStream|TestThinkingHeldFor|TestClaudeTrustedThinkingStreamsThroughGroup|TestClaudeTrustedThinkingErrorFailsOver|TestTrustedThinkingFailsOverOnEveryPath)'
 
       - uses: actions/setup-node@v4
         if: steps.existing.outputs.skip != 'true'
@@ -107,7 +107,7 @@ jobs:
 
       - name: Test routing UI in Chromium and WebKit
         if: steps.existing.outputs.skip != 'true'
-        run: node --test --test-concurrency=1 internal/gui/tests/group-answer-timeout.test.cjs
+        run: node --test --test-concurrency=1 internal/gui/tests/group-answer-timeout.test.cjs internal/gui/tests/stays-strict-gone.test.cjs
 
       - name: Build Linux AMD64 release
         if: steps.existing.outputs.skip != 'true'
