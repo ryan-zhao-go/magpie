@@ -59,13 +59,47 @@ const Token = "magpie"
 // go out as the AI SDK's ("ai-sdk/openai/…"), with nothing of Alma's own.
 func TokenFor(agent string) string { return Token + "-" + agent }
 
+// keyNamed is the agent r's key names (TokenFor), and whether it is one
+// naming an agent at all: a Claude Code config folder's (claudeFolderOf)
+// names none, being the plain token's but for the folder it tells apart,
+// so its requests are read as the plain token's are (its User-Agent's
+// agent, Claude Code's, its hook scripts' none).
+func keyNamed(r *http.Request) (string, bool) {
+	id, ok := strings.CutPrefix(callerKey(r), Token+"-")
+	if !ok || claudeFolderID(id) {
+		return "", false
+	}
+	return id, true
+}
+
+// claudeFolderOf is the Claude Code config folder's row (claude#<name>,
+// beside the claude row: a Claude Code run with CLAUDE_CONFIG_DIR at
+// ~/.claude-<name>) r's key names, "" for any other key. magpie gives
+// each folder's Claude Code TokenFor(that row), so a request of it is
+// held to the accounts the row is set to (agentHeld); it is counted as
+// Claude Code's all the same (keyNamed).
+func claudeFolderOf(r *http.Request) string {
+	if id, ok := strings.CutPrefix(callerKey(r), Token+"-"); ok && claudeFolderID(id) {
+		return id
+	}
+	return ""
+}
+
+// claudeFolderID says id is a Claude Code config folder's row's:
+// claude#<name>, claude-magpie's launch folder (claude#launch, which
+// is wired with the plain token) aside.
+func claudeFolderID(id string) bool {
+	name, ok := strings.CutPrefix(id, "claude#")
+	return ok && name != "" && name != "launch"
+}
+
 // agentOf is the agent a request came from: the one its token names
 // (TokenFor), else the one its User-Agent does.
 func agentOf(r *http.Request) string {
 	if id := pathAgent(r); id != "" {
 		return id
 	}
-	if id, ok := strings.CutPrefix(callerKey(r), Token+"-"); ok && id != "" {
+	if id, ok := keyNamed(r); ok && id != "" {
 		if id == T3Key && fromClaudeCode(r.Header) {
 			// the Claude Code T3 Code runs as magpie's instance, given a
 			// key of its own only to be told apart (t3_thread.go): counted
@@ -152,7 +186,7 @@ func claudeCodeInside(r *http.Request, agent string) bool {
 	if pathAgent(r) != "" {
 		return true
 	}
-	id, ok := strings.CutPrefix(callerKey(r), Token+"-")
+	id, ok := keyNamed(r)
 	return ok && id != ""
 }
 
@@ -249,7 +283,7 @@ func startedByAgent(r *http.Request, agent string) bool {
 	if pathAgent(r) != "" {
 		return false
 	}
-	if _, ok := strings.CutPrefix(callerKey(r), Token+"-"); ok {
+	if _, ok := keyNamed(r); ok {
 		return false
 	}
 	return agent != "claude-desktop" && agent != "cursor-local" && agent != ScienceID && !usage.IsAgent(agent)
@@ -777,6 +811,11 @@ type Server struct {
 	// ran, by "<provider>/<model>" (refuseSight): kept for the run alone,
 	// so a vendor that adds sight is asked again after a restart
 	blind sync.Map
+	// toolBlind are the models that turned away an image in a tool's
+	// output while this server ran, by "<provider>/<model>"
+	// (refuseToolImages): each is sent a tool's images in a user turn
+	// after its output (tool_images.go), kept for the run as blind is
+	toolBlind sync.Map
 	// the requests out at each key or account with a MaxConcurrency, and
 	// those waiting their turn (concurrency.go)
 	lanes lanes
@@ -1097,7 +1136,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	pruned := make(chan struct{})
 	go func() { defer close(pruned); keepHubPruned(freshCtx) }()
 	defer func() { stopFresh(); <-pruned }()
-	srv := &http.Server{Handler: s.closesWhenHandedOff(s.Front()), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, ConnState: s.unread.note}
+	srv := &http.Server{Handler: s.closesWhenHandedOff(s.Front()), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, ConnState: s.unread.note, ConnContext: callerConn}
 	// what the magpie serving the gateway does, and only it: at once, or
 	// once another magpie on this config folder lets go of it (serving.go:
 	// a Kubernetes rolling update's old pod, draining)
@@ -2157,10 +2196,11 @@ func videomakerObjects(r *http.Request) []map[string]any {
 // Studio's new-api provider reads the model's kind from (listModels.ts
 // ENDPOINT_TYPE_ALIASES: "embeddings", "jina-rerank"); an audio model's
 // has no such word, and says none. Models disabled in magpie are left
-// out, and a gateway key held to some models or accounts is told of those
+// out, and so are those unticked in their provider's editor
+// (provider.HiddenAPIModels; a request that names one is still served),
+// and a gateway key held to some models or accounts is told of those
 // alone, as its chat list is (#2579).
 func retrievalObjects(r *http.Request, kind string) []map[string]any {
-	who, held := keyListHolds(r)
 	named := mediaNamer(r)
 	path, ends := "/v1/embeddings", []string{"embeddings"}
 	switch kind {
@@ -2172,29 +2212,45 @@ func retrievalObjects(r *http.Request, kind string) []map[string]any {
 		path, ends = "/v1/audio/transcriptions", nil
 	}
 	var out []map[string]any
+	for _, l := range retrievalListed(r, kind) {
+		p, m := l.p, l.m
+		name, label := named(p.ID+"/"+m.ID, cmp.Or(m.Name, m.ID), p.Name)
+		o := map[string]any{"id": p.ID + "/" + m.ID, "object": "model", "type": "model", "kind": kind, "created": 0,
+			"owned_by": p.ID, "display_name": name, "magpie_label": label,
+			"native_endpoints": []string{path},
+			"magpie_via":       catalog.ViaHere(m.Via)}
+		if ends != nil {
+			o["supported_endpoint_types"] = ends
+		}
+		if m.Context > 0 {
+			o["context_window"] = m.Context
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+// listedModel is a model of a provider's.
+type listedModel struct {
+	p provider.Provider
+	m catalog.Model
+}
+
+// retrievalListed are the models of kind's API /v1/models?kind= lists
+// for r (retrievalObjects): apiListed of every provider switched on,
+// those a gateway key held to some models may use alone.
+func retrievalListed(r *http.Request, kind string) []listedModel {
+	who, held := keyListHolds(r)
+	var out []listedModel
 	for _, p := range provider.All() {
 		if !p.On() || p.DecideOnly() {
 			continue
 		}
-		for _, m := range servedModels(p, kind) {
-			if _, off := modelOff(p, m.ID, p.ID+"/"+m.ID); off {
-				continue
-			}
+		for _, m := range apiListed(p, kind) {
 			if held && (!modelAllowed(who, p, m.ID) || !accountServes(who, p, m.ID)) {
 				continue
 			}
-			name, label := named(p.ID+"/"+m.ID, cmp.Or(m.Name, m.ID), p.Name)
-			o := map[string]any{"id": p.ID + "/" + m.ID, "object": "model", "type": "model", "kind": kind, "created": 0,
-				"owned_by": p.ID, "display_name": name, "magpie_label": label,
-				"native_endpoints": []string{path},
-				"magpie_via":       catalog.ViaHere(m.Via)}
-			if ends != nil {
-				o["supported_endpoint_types"] = ends
-			}
-			if m.Context > 0 {
-				o["context_window"] = m.Context
-			}
-			out = append(out, o)
+			out = append(out, listedModel{p, m})
 		}
 	}
 	return out
@@ -2217,6 +2273,58 @@ func servedModels(p provider.Provider, kind string) []catalog.Model {
 		if m.Serves == kind {
 			out = append(out, m)
 		}
+	}
+	return out
+}
+
+// apiListed are p's models of kind's API that lists of them show
+// (servedModels): less those disabled in magpie and those unticked in
+// p's editor (provider.HiddenAPIModels), which are still served when
+// named.
+func apiListed(p provider.Provider, kind string) []catalog.Model {
+	return slices.DeleteFunc(servedModels(p, kind), func(m catalog.Model) bool {
+		_, off := modelOff(p, m.ID, p.ID+"/"+m.ID)
+		return off || p.APIModelHidden(m.ID)
+	})
+}
+
+// EmbeddingModel is one of the embedding models magpie serves, as an
+// agent's config is given it.
+type EmbeddingModel struct {
+	ID   string // provider/model, what /v1/embeddings takes as model
+	Name string // as the agent's list names its chat models (provider.LabelsFor)
+}
+
+// EmbeddingModelsFor are the embedding models /v1/models?kind=embedding
+// lists (apiListed of every provider switched on), each named as the
+// agent of that id's list names a chat model: "text-embedding-v4 · Qwen
+// (China)", the name the user gave it, or with Model IDs as names its id.
+func EmbeddingModelsFor(agent string) []EmbeddingModel {
+	names := provider.HeldSettings().ModelNames
+	var es []provider.Entry
+	for _, p := range provider.All() {
+		if !p.On() || p.DecideOnly() {
+			continue
+		}
+		for _, m := range apiListed(p, catalog.ServesEmbedding) {
+			ref := p.ID + "/" + m.ID
+			if slices.ContainsFunc(es, func(e provider.Entry) bool { return e.ID == ref }) {
+				continue
+			}
+			e := provider.Entry{ID: ref, Model: m.ID, Name: cmp.Or(m.Name, m.ID), Plain: m.Plain, By: m.By, Provider: &p}
+			if n, ok := names[ref]; ok && n != "" {
+				e.Name, e.Default = n, e.Name
+			}
+			es = append(es, e)
+		}
+	}
+	if len(es) == 0 {
+		return nil
+	}
+	labels := provider.LabelsFor(agent, es)
+	out := make([]EmbeddingModel, len(es))
+	for i, e := range es {
+		out[i] = EmbeddingModel{ID: e.ID, Name: labels[i]}
 	}
 	return out
 }
@@ -2766,8 +2874,9 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// counted as the HEIC photos in it will be sent (heic.go), their
-	// base64 read as it will be sent (base64_input.go)
-	body = heicAsJPEG(provider.Anthropic, stdBase64Body(provider.Anthropic, body))
+	// base64 read as it will be sent (base64_input.go), an image cut short
+	// as the text that goes in its place (broken_image.go)
+	body = brokenImagesOut(provider.Anthropic, heicAsJPEG(provider.Anthropic, stdBase64Body(provider.Anthropic, body)))
 	var err error
 	var model string
 	body, model, err = requestModel(body)
@@ -3262,6 +3371,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// a HEIC photo goes as JPEG (or PNG), which every vendor takes, on
 	// every route below (heic.go)
 	body = heicAsJPEG(from, body)
+	// an image whose bytes end early or don't hold together goes as a
+	// line of text saying so, on every route below: one such image broke
+	// every turn of its conversation (broken_image.go)
+	body = brokenImagesOut(from, body)
 	// the upstream names in force for this request, read once here rather
 	// than once per place a name is looked up below
 	r = withWires(r)
@@ -4237,12 +4350,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		} else if keyWho.Group != "" {
 			call.Error = "every account outside the group's accounts"
 		}
-		msg := keyAccountsError(keyWho, call.Model)
-		if keyWho.Group != "" {
-			// those the group may use may leave the model out of their own
-			// list: that list is what to change, or the group's (#8603)
-			msg = groupBarredError(keyWho, call.Model, pl.left)
-		}
+		// those the key or its group may use may leave the model out of
+		// their own list, the vendor's for their plan or the user's in
+		// magpie: that list is what to change, or the accounts (#8603,
+		// #9749)
+		msg := keyListsError(keyWho, call.Model, pl)
 		writeError(w, from, 403, msg)
 		turnedAway()
 		return
@@ -4280,7 +4392,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	if isGroup {
 		inOrder = routingOf(g.Routing) == provider.Ordered
 	}
-	cands, pl, aff, stuck := affine(scope, mode, rotate, spread, inOrder, hit != nil && hit.Ended > 0, r.Header, from, body, plain, cands, pl)
+	// the conversation's id hashes its opening, pictures and all (~2 ms
+	// of a request with three): the account it stays on and the turn's
+	// trace (convOf) read the one hash
+	convID := sync.OnceValue(func() string { return conversationID(r.Header, body) })
+	cands, pl, aff, stuck := affineAt(stickKeyOf(scope, r.Header, affinityIDOf(r.Header, convID)), scope, mode, rotate, spread, inOrder, hit != nil && hit.Ended > 0, r.Header, from, plain, cands, pl)
 	if isGroup && g.NoReroute && mode == provider.AffinityStrict && aff.Why == "gone" {
 		// the key or account a strict conversation is on is gone from
 		// the group, and the user set it to be refused then, not routed
@@ -4503,7 +4619,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		capture.tools = tools
 	}
 	tierAsked := bodyTier(from, body) // the service tier the client asked for (#1784)
-	tr := s.trace.beginFor(r, Route{turn: turn, dirOf: dirOf(from, plain), tools: tools, imageTurn: drawingTurnID(metadata.Turn), imageCaller: codexTurnKey(r, call.Agent), TitleLink: link, Pinned: pinnedName(pin), Time: start, Agent: call.Agent, Session: sessionOf(r.Header), Conv: convOf(r.Header, call.Agent, plain, body), LastConvs: dshLastConvs(call.Agent, body), ParentSession: titleParentSession(r.Header, metadata, call.Kind), Kind: call.Kind, For: call.For, Model: call.Model, Effort: requestEffort(from, body), Tier: tierAsked, Provider: p.ID, Group: group, Rule: hit, Nested: nested, SealedTask: sealedTask, LeadAccount: leadAccount, Compaction: compactionWho(checkpoint), Subagent: subagent, Moved: moved, SubagentEffort: subagentEffort, Sub: subOf(r.Header), SubagentID: subagentID, Affinity: shown, Order: pl.order, Left: append(slices.Clip(pl.left), smallW...)})
+	tr := s.trace.beginFor(r, Route{turn: turn, dirOf: dirOf(from, plain), tools: tools, imageTurn: drawingTurnID(metadata.Turn), imageCaller: codexTurnKey(r, call.Agent), TitleLink: link, Pinned: pinnedName(pin), Time: start, Agent: call.Agent, Session: sessionOf(r.Header), Conv: convOfBy(r.Header, call.Agent, plain, convID), LastConvs: dshLastConvs(call.Agent, body), ParentSession: titleParentSession(r.Header, metadata, call.Kind), Kind: call.Kind, For: call.For, Model: call.Model, Effort: requestEffort(from, body), Tier: tierAsked, Provider: p.ID, Group: group, Rule: hit, Nested: nested, SealedTask: sealedTask, LeadAccount: leadAccount, Compaction: compactionWho(checkpoint), Subagent: subagent, Moved: moved, SubagentEffort: subagentEffort, Sub: subOf(r.Header), SubagentID: subagentID, Affinity: shown, Order: pl.order, Left: append(slices.Clip(pl.left), smallW...)})
 	if watched != nil {
 		watched.routeID = tr.ID
 	}
@@ -5269,6 +5385,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// stays, for it to turn away and the next to be asked
 			attemptBody, _ = textOnlyBody(from, attemptBody)
 		}
+		// sightBody is the try's images where the client put them, before
+		// a tool's are moved into a user turn: a moved one is the tool's
+		// still, not an image of the user's to be turned away for
+		sightBody := attemptBody
+		if s.toolImagesRefused(c.p.ID, c.model) {
+			// a model that took a tool's image only as text ("Only text
+			// tool outputs are supported", xiaoyumuxi on Discord) is sent
+			// it in a user turn after the output, where it sees it
+			// (tool_images.go)
+			attemptBody = toolImagesAsUserTurn(from, attemptBody)
+		}
 		// a middleware's onProvider changes what this provider is sent
 		attemptBody = triedOn(r.Context(), c.p, c.model, attemptBody)
 		// the system prompt the user gave this model goes after the
@@ -5826,12 +5953,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		outgrew := false // a failure that didn't say so was the request's length
 		if !hw.passing && !hw.refused && hw.code() >= 400 {
-			if req, err := parse(from, attemptBody); err == nil {
-				if msg, ok := tooLongUnsaid(c.p, c.model, estimate(req), s.heldOf(c.p.ID, c.model), hw.code(), hw.errBody()); ok {
-					// told as an overflow: not asked again, of this one or
-					// another, and nobody rests
-					hw.failure, hw.failMsg, outgrew = http.StatusBadRequest, msg, true
+			size := func() int {
+				req, err := parse(from, attemptBody)
+				if err != nil {
+					return -1
 				}
+				return estimate(req)
+			}
+			if msg, ok := tooLongUnsaidOf(c.p, c.model, size, s.heldOf(c.p.ID, c.model), hw.code(), hw.errBody()); ok {
+				// told as an overflow: not asked again, of this one or
+				// another, and nobody rests
+				hw.failure, hw.failMsg, outgrew = http.StatusBadRequest, msg, true
 			}
 		}
 		reviewedAs := ""
@@ -6221,7 +6353,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// left out: its writer's refusal goes back as it came (#1099)
 			if !ok && !missingReasoning && checkpoint == nil && !s.compactsNatively(c.p, c.model) {
 				resealed = 3
-				if b, ok = withoutCompaction(body); ok {
+				if b, ok = withoutRefusedCompaction(body); ok {
 					refused(stuck, c.vendor(), attemptBody, b)
 				}
 			}
@@ -6244,6 +6376,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		if plainFor == c.who()+"|"+c.model && call.Status > 0 && call.Status < 400 {
 			effortUpdatesRefused(c.who(), c.model)
+		}
+		if !hw.passing && !s.toolImagesRefused(c.p.ID, c.model) && toolImageRefused(hw.code(), hw.errBody()) && hasToolImage(from, sightBody) {
+			// the model takes an image from the user but not in a tool's
+			// output (xiaoyumuxi on Discord, Codex and pi to a DeepSeek
+			// provider: "Only text tool outputs are supported"): it is
+			// asked again at once with the tool's images in a user turn
+			// after it, as every later request to it is, keeping its
+			// place, and doesn't rest
+			s.refuseToolImages(c.p.ID, c.model)
+			try.Fail = failToolImages
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			i--
+			continue
 		}
 		if !hw.passing && !s.sightRefused(c.p.ID, c.model) && imageRefused(hw.code(), hw.errBody()) && hasImage(from, attemptBody) {
 			// the model turned the image away, its list or models.dev
@@ -6270,7 +6415,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					i--
 					continue
 				}
-			} else if _, current := textOnlyBody(from, attemptBody); !current {
+			} else if _, current := textOnlyBody(from, sightBody); !current {
 				// nothing describes them, and the images are a tool's or
 				// an earlier turn's: it is asked again with them omitted
 				// (sightRefused above), keeping its place (aaron0x10 on X)
@@ -7345,7 +7490,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// is booked at it, in the Routing and Usage views, though
 				// the agent's 200 went out before it
 				if named := failedNamed(hw.header, namedStatus([]byte(call.Error))); named >= 400 {
-					call.Status = named
+					// the try too, as a held try's failure is: the last
+					// one was booked 200 with its rests' 429 before it
+					// (#9464)
+					call.Status, try.Status = named, named
 				}
 			}
 		} else if call.Status < 400 {
@@ -7677,6 +7825,12 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 	if relay && advisedHere(r, p, from, from, model, body, wiresOf(r.Context())) {
 		relay, ownAPI = false, true
 	}
+	// DeepSeek's own Anthropic API search turns that can't swap to native web
+	// tools (client tools present or thinking off) leave relay so searchReply
+	// can offer web_fetch backed solely by DeepSeek's Fetch API (search_deepseek.go)
+	if relay && s.deepseekFetchRelay(r.Context(), p, from, model, provider.UpstreamNameIn(wiresOf(r.Context()), p.ID, model), body) {
+		relay, ownAPI = false, true
+	}
 	// Copilot seals an argument the tools mark "encrypted" (spawn_agent's
 	// message, MultiAgentV2) and then can't open what it sealed: the
 	// subagent's turn came back "Encrypted function output content could
@@ -7939,6 +8093,10 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 				p = q
 				res, err = s.forwardAsSent(ctx, p, to, path, body, in)
 			}
+			if err != nil && ctx.Err() == nil {
+				// what to check on the other magpie's computer (remote_reach.go)
+				err = provider.WithRemoteReachHint(p, err)
+			}
 		}
 		return res, err
 	}
@@ -7973,6 +8131,10 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 			// nobody took the connection: a group passes it over on
 			// this network until it is reachable again (lan_reach.go)
 			noteReach(p, false)
+			// and a Remote magpie's failure says what to check on its
+			// computer, after Go's words (provider's remote_reach.go;
+			// EKvan on Discord)
+			err = provider.WithRemoteReachHint(p, err)
 		}
 	}
 	if err == nil && res.StatusCode >= 400 {
@@ -8177,7 +8339,15 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	// user's own fields and headers for the provider (conversation.go);
 	// its Subagent is the request's Claude Code subagent, for
 	// ${subagentId} in an extra body value (yetone/magpie#2937)
-	conv := provider.Conversation{Session: cmp.Or(sessionOf(in), conversationID(in, body)), Subagent: subOf(in)}
+	// the id derived from the conversation hashes its first user message,
+	// screenshots and all (~3 ms of a request with three), so it is
+	// derived only for a provider that sends it: Mistral's affinity, or a
+	// header or extraBody value naming it. Elsewhere nothing reads it: an
+	// empty Session expands nowhere (provider.SentHeaders)
+	conv := provider.Conversation{Session: sessionOf(in), Subagent: subOf(in)}
+	if conv.Session == "" && (isMistral(p) || p.NamesConversation(ctx)) {
+		conv.Session = conversationID(in, body)
+	}
 	if p.AsksThread(ctx) {
 		conv.Thread = threadOf(in, body)
 	}
@@ -9140,8 +9310,8 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// nor a system turn in Messages (xai_body.go, #3392)
 	body = xaiBody(p, proto, body)
 	// DeepSeek's own Anthropic API runs web_search_20250305 as a plain search
-	// without reading pages; swap in its own web tools when SearchFetch is on
-	// and thinking / tool constraints allow (search_deepseek.go)
+	// without reading pages; swap in its own web tools when NativeFetch is on,
+	// thinking is enabled, and the request has no client tools (search_deepseek.go)
 	preDeepSeek := body
 	deepseekSwapped := false
 	if s.fits(p.ID, deepseekWebToolsRefused(model), proto) && (upstream == model || s.fits(p.ID, deepseekWebToolsRefused(upstream), proto)) {
@@ -10999,7 +11169,7 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 		// Drop client-replayed srvtoolu_ card pairs before sending to
 		// DeepSeek's Anthropic API (search_deepseek.go)
 		body = deepseekReplayedCardsOut(p, to, body)
-		// DeepSeek's own Anthropic API web tools when SearchFetch is on
+		// DeepSeek's own Anthropic API web tools when NativeFetch is on
 		// (search_deepseek.go), sharing the passthrough rule after thinking
 		// adjustments; skip if the client scoped web_search by domain
 		deepseekSwapped := false
@@ -12081,13 +12251,20 @@ func parseTranslated(p provider.Provider, from, to provider.Protocol, body []byt
 		// was refused 409 (#7264)
 		body = withoutSearchCalls(body)
 	}
+	keepServer := from == provider.Anthropic && isDeepSeekOwnAnthropic(p, to)
+	if keepServer {
+		body = deepseekReplayedCardsOut(p, to, body)
+		if hasDeferredTools(body) {
+			body = withoutDeferredTools(body)
+		}
+	}
 	if from == provider.Anthropic && to == provider.Anthropic && bodyHasBytes(body, cacheControlField) {
-		if req, err := readAdvised(body, true, false, advised); err == nil {
+		if req, err := readAnthropicOpts(body, true, false, advised, keepServer); err == nil {
 			return afterParse(from, body, req)
 		}
 	}
-	if advised && from == provider.Anthropic {
-		req, err := readAdvised(body, false, false, true)
+	if (advised || keepServer) && from == provider.Anthropic {
+		req, err := readAnthropicOpts(body, false, false, advised, keepServer)
 		if err != nil {
 			return nil, err
 		}
@@ -12118,22 +12295,36 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 	if request.Advisor != "" {
 		request.Advisor = advisorNamed(r, request.Advisor)
 	}
-	if request.WebSearch {
+	upstream := provider.UpstreamNameIn(wiresOf(r.Context()), p.ID, model)
+	if request.WebSearch && !magpieSearches(r.Context(), p) {
 		// an API on which the provider searches by itself comes first;
 		// without one, its model is given magpie's search. A searcher
 		// asked for another model goes there too: on its first API
 		// (DeepSeek's Chat) it had no search tool and answered from
-		// nothing (#669)
-		for _, t := range s.usable(p, model) {
-			if searchesFor(p, t, model, request) && !magpieSearches(r.Context(), p) {
-				if from == provider.Responses && (to == provider.Responses) != (t == provider.Responses) {
-					request, err = parseTranslated(p, from, t, body, advised)
-					if err != nil {
-						return writeError(w, from, 400, err.Error()), err.Error()
-					}
+		// nothing (#669). When DeepSeek's NativeFetch is on, prefer its
+		// Anthropic API if usable so both native web tools and DeepSeek
+		// Fetch API apply.
+		usable := s.usable(p, model)
+		if p.NativeFetch && slices.Contains(usable, provider.Anthropic) && deepseekWebToolsModel(p, provider.Anthropic, upstream) {
+			if from == provider.Responses && to == provider.Responses {
+				request, err = parseTranslated(p, from, provider.Anthropic, body, advised)
+				if err != nil {
+					return writeError(w, from, 400, err.Error()), err.Error()
 				}
-				to = t
-				break
+			}
+			to = provider.Anthropic
+		} else {
+			for _, t := range usable {
+				if searchesFor(p, t, model, request) {
+					if from == provider.Responses && (to == provider.Responses) != (t == provider.Responses) {
+						request, err = parseTranslated(p, from, t, body, advised)
+						if err != nil {
+							return writeError(w, from, 400, err.Error()), err.Error()
+						}
+					}
+					to = t
+					break
+				}
 			}
 		}
 	}
@@ -12165,7 +12356,14 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 		request.openCodeOut = p.OpenCodeOutput(model)
 	}
 	search := request.WebSearch && !searching(r.Context()) && canSearchFor(p) && (!searchesFor(p, to, model, request) || magpieSearches(r.Context(), p))
-	if search || request.Advisor != "" {
+	var fetchFn fetchRoundFunc
+	if s.deepseekFetches(r.Context(), p, from, to, model, upstream, request, body, search) {
+		who := access.Caller(r.Context())
+		fetchFn = func(ctx context.Context, a fetchArgs) (string, error) {
+			return s.runDeepSeekFetch(ctx, p, who, a)
+		}
+	}
+	if search || fetchFn != nil || request.Advisor != "" {
 		ask := antigravityRound(w, p, s.askTranslated(p, to, model, r.Header, w.Header()))
 		if zen != nil {
 			ask = zenRound(zen.z, ask)
@@ -12174,7 +12372,7 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 			// a Kimi Code plan's own searches stay on it
 			r = r.WithContext(searchingOn(r.Context(), p))
 		}
-		return s.searchReply(w, r, from, p, request, u, ask, search)
+		return s.searchReplyWith(w, r, from, p, request, u, ask, search, fetchFn)
 	}
 	if msg := unportableVideo(to, request); msg != "" {
 		// told, not left out for the model to answer the words alone (#6135)
@@ -12514,6 +12712,8 @@ func shownTo(from provider.Protocol, ev Event) bool {
 		return from != provider.Chat && from != provider.Responses && from != provider.Gemini
 	case KImage:
 		return from == provider.Gemini
+	case KServerBlock:
+		return false
 	}
 	return true
 }
@@ -12651,6 +12851,11 @@ func buildFor(p provider.Provider, proto provider.Protocol, r *Request, model st
 	if proto == provider.Anthropic && p.IsPlugin() && anyPart(r, isAudio) && takesAudio(p.ID, model) {
 		c := *r
 		c.audioOn = true
+		r = &c
+	}
+	if proto == provider.Anthropic && !r.serverBlocks && isDeepSeekOwnAnthropic(p, proto) && anyPart(r, isServerBlock) {
+		c := *r
+		c.serverBlocks = true
 		r = &c
 	}
 	if proto == provider.Chat && r.signer != p.ID {
@@ -13322,14 +13527,6 @@ func nativeSessionOf(in http.Header) string {
 	return ""
 }
 
-// conversationID is a stable id for the conversation a request belongs to.
-// It is the agent's own session id when it sends one; otherwise it is derived
-// from how the conversation opens, which every later turn repeats: its first
-// user message, or, when the agent wrote that one alone, the user messages
-// from it through the first that holds anything of the user's own
-// (conversationOpening). One message is hashed as the request has it, as
-// it always was; several are hashed as writeOpening reads them, so the
-// cache mark an agent moves on from turn to turn doesn't move the id.
 // affinityID is the conversation a turn's account is kept for: an agent's
 // own session (conversationID), else the caller's X-Magpie-Session, else
 // the conversation's hash. Two callers that send the same opening with
@@ -13337,6 +13534,12 @@ func nativeSessionOf(in http.Header) string {
 // own key and never goes upstream: conversationID, which a vendor or a
 // plugin is sent (Kilo, ConversationHeader), doesn't read X-Magpie-Session.
 func affinityID(in http.Header, body []byte) string {
+	return affinityIDOf(in, func() string { return conversationID(in, body) })
+}
+
+// affinityIDOf is affinityID with conv the request's conversationID,
+// asked only when no session is named.
+func affinityIDOf(in http.Header, conv func() string) string {
 	for _, h := range sessionHeaders {
 		if v := sessionIn(in, h); v != "" {
 			return v
@@ -13345,9 +13548,21 @@ func affinityID(in http.Header, body []byte) string {
 	if v := strings.TrimSpace(in.Get(SessionHeader)); v != "" {
 		return v
 	}
-	return conversationID(in, body)
+	return conv()
 }
 
+// conversationHashed, when set (tests), is told of each body
+// conversationID derives an id from.
+var conversationHashed atomic.Pointer[func(body []byte)]
+
+// conversationID is a stable id for the conversation a request belongs to.
+// It is the agent's own session id when it sends one; otherwise it is derived
+// from how the conversation opens, which every later turn repeats: its first
+// user message, or, when the agent wrote that one alone, the user messages
+// from it through the first that holds anything of the user's own
+// (conversationOpening). One message is hashed as the request has it, as
+// it always was; several are hashed as writeOpening reads them, so the
+// cache mark an agent moves on from turn to turn doesn't move the id.
 func conversationID(in http.Header, body []byte) string {
 	for _, h := range sessionHeaders {
 		if v := sessionIn(in, h); v != "" {
@@ -13373,6 +13588,9 @@ func conversationID(in http.Header, body []byte) string {
 		list, geminiContents = m.Contents, true
 	case hasElements(m.Input):
 		list = m.Input
+	}
+	if f := conversationHashed.Load(); f != nil {
+		(*f)(body)
 	}
 	opening, first := conversationOpening(list, geminiContents)
 	if opening == nil {

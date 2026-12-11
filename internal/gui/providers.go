@@ -291,6 +291,12 @@ type providerJSON struct {
 	// it is DeepSeek's own API, so the editor offers it
 	ImageFilesOff   bool `json:"imageFilesOff"`
 	TakesImageFiles bool `json:"takesImageFiles,omitempty"`
+	// DeepSeek's own Anthropic API reads pages in search turns using
+	// DeepSeek's native web tools and Fetch API (provider.NativeFetch);
+	// TakesNativeFetch: it is DeepSeek's own Anthropic API, so the editor
+	// offers it
+	NativeFetch      bool `json:"nativeFetch"`
+	TakesNativeFetch bool `json:"takesNativeFetch,omitempty"`
 	// Volcengine Ark's pay as you go asked at its Flex tier
 	// (provider.Flex, 在线推理（低优）); TakesFlex: a key of it is asked
 	// there, so the editor offers it
@@ -335,12 +341,13 @@ type providerJSON struct {
 	// its name in lower case or its key's id (#474); the others serve all
 	AccountModels map[string][]string `json:"accountModels,omitempty"`
 	// the usage cap each account the user capped is held at, in percent
-	// of its windows, by its name in lower case (provider.AccountCaps)
-	AccountCaps map[string]int `json:"accountCaps,omitempty"`
+	// of its windows, one decimal place at most, by its name in lower case
+	// (provider.AccountCaps, Provider.CapShares)
+	AccountCaps map[string]float64 `json:"accountCaps,omitempty"`
 	// the share of a window each account is held at where the user set
 	// one for that window apart, by the account and then the window's
 	// capId (provider.AccountWindowCaps); 100 is none on that window
-	AccountWindowCaps map[string]map[string]int `json:"accountWindowCaps,omitempty"`
+	AccountWindowCaps map[string]map[string]float64 `json:"accountWindowCaps,omitempty"`
 	// AccountWindowAmounts: a window capped at a fixed amount of its own
 	// unit in place of a share (provider.AccountWindowAmounts)
 	AccountWindowAmounts map[string]map[string]float64 `json:"accountWindowAmounts,omitempty"`
@@ -368,6 +375,10 @@ type providerJSON struct {
 	// Balance URL, and its field (provider.BalanceFound)
 	BalanceFound      string `json:"balanceFound,omitempty"`
 	BalanceFoundField string `json:"balanceFoundField,omitempty"`
+	// BalanceQuery: a relay's or partner's preset, whose editor has the
+	// Balance URL and field under Advanced, as a custom provider's does,
+	// to name a query or put right the one found (#9603)
+	BalanceQuery bool `json:"balanceQuery,omitempty"`
 	// whether magpie looks for a balance query for it at all (the switch
 	// aside), and whether it looked and found none
 	BalanceProbe      bool `json:"balanceProbe,omitempty"`
@@ -509,8 +520,8 @@ type providerJSON struct {
 	// RestartApp: magpie restarts the Codex app's app-server for an
 	// account change it makes by itself (provider.Provider.RestartApp)
 	RestartApp bool `json:"restartApp,omitempty"`
-	// AutoSwitch: under SwitchOnly, magpie moves Codex's sign-in or signs
-	// agy in to the next account with room by itself
+	// AutoSwitch: under SwitchOnly, magpie moves Codex's or Claude Code's
+	// sign-in, or signs agy in, to the next account with room by itself
 	// (provider.Provider.AutoSwitchOn)
 	AutoSwitch bool `json:"autoSwitch"`
 	// AgyWait: the switch AutoSwitch waits to make until agy and the
@@ -634,6 +645,9 @@ type providerJSON struct {
 	TranscribeIDs []string          `json:"transcribeIds,omitempty"`
 	SpeechIDs     []string          `json:"speechIds,omitempty"`
 	AudioNames    map[string]string `json:"audioNames,omitempty"`
+	// those of the four kinds unticked in its editor
+	// (provider.HiddenAPIModels)
+	HiddenAPIModels []string `json:"hiddenApiModels,omitempty"`
 	// whether it has any of those four kinds: the core's one test for
 	// drawing their rows (retrievalRows), which costs it no room
 	APIModels bool `json:"apiModels,omitempty"`
@@ -1096,9 +1110,10 @@ type providersJSON struct {
 	// to nobody new, for the page to say the risk and what to use instead
 	Withdrawn []withdrawnJSON `json:"withdrawn,omitempty"`
 	// AgyMove are the withdrawn Antigravity plugin's accounts (by email)
-	// that Antigravity (local agy CLI) can take as they are, which it
-	// doesn't have yet (provider.MoveToAgy), and AgyMoved what moving
-	// them did, account by account
+	// that the user's own Antigravity (local agy CLI) can take as they
+	// are, which it doesn't have yet (provider.MoveToAgy; none without
+	// agy-cli installed), and AgyMoved what moving them did, account by
+	// account
 	AgyMove  []string                   `json:"agyMove,omitempty"`
 	AgyMoved []provider.ImportedAccount `json:"agyMoved,omitempty"`
 	// Moved is the agents the change moved off models it stopped serving
@@ -1111,6 +1126,10 @@ type providersJSON struct {
 	// Placed names the region of its preset a provider saved was moved to,
 	// its key refused where it was and taken there (MoveToKeyPlace).
 	Placed string `json:"placed,omitempty"`
+	// Unreached is a Remote magpie just saved that this computer couldn't
+	// connect to, and how (provider.RemoteReachOf), for the page to say
+	// what to check on its computer.
+	Unreached *provider.RemoteReach `json:"unreached,omitempty"`
 	// Added and Had: of the keys pasted at once (keys/import), how many
 	// were new and how many the provider had already.
 	Added int `json:"added,omitempty"`
@@ -1244,11 +1263,12 @@ func providerInfo(p provider.Provider, agents []agentUse) providerJSON {
 // the newest of each family, as each read builds it whole.
 func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUse, desktop map[string]string) providerJSON {
 	avail := ls.Available
+	accountCaps, windowCaps := p.CapShares()
 	out := providerJSON{
 		ID: p.ID, Name: p.Name, Icon: p.Icon, IconFrom: p.IconFrom, Preset: p.Preset, Host: p.Host(),
 		Chat: p.Chat, Responses: p.Responses, Anthropic: p.Anthropic, Gemini: p.Gemini, Decide: p.Decide, BaseAPI: p.BaseAPI, ModelTest: p.ModelTest(), TestsAs: p.TestClients(), TestPicks: p.TestPicks(), DecideTest: p.AsksDecideModels(), MarksKinds: p.MarksKinds(),
 		Catalog: p.Catalog, Website: p.Website, KeysURL: p.KeysURL,
-		Proxy: p.Proxy, AccountProxies: p.AccountProxies, AccountModels: p.AccountModels, AccountCaps: p.AccountCaps, AccountWindowCaps: p.AccountWindowCaps, AccountWindowAmounts: p.AccountWindowAmounts, AccountNames: p.AccountNames, Headers: p.Headers, ExtraBody: p.ExtraBody, ReplyHeaders: p.ReplyHeaders, PassHeaders: p.PassHeaders, Searches: p.Searches, Cline: p.ClinePinnable(), PinUpstream: p.PinUpstream, Unredacted: p.Unredacted, CountFree: p.CountFree, Billing: p.Billing, BillingKind: p.BillingKind(), InsecureTLS: p.InsecureTLS, TakesInsecureTLS: p.TakesInsecureTLS(), HTTP1: p.HTTP1, TakesHTTP1: p.TakesHTTP1(), ClientCert: tilde(p.ClientCert), ClientKey: tilde(p.ClientKey), ServerCA: tilde(p.ServerCA), TakesClientCert: p.TakesClientCert(), ServerPin: p.ServerPin, TakesServerPin: p.TakesServerPin(), Resolve: p.Resolve, TakesResolve: p.TakesResolve(), Addresses: p.Addresses, TakesAddresses: p.TakesAddresses(), Socket: p.Socket, TakesSocket: p.TakesSocket(), LimitRestOff: p.LimitRestOff, TakesLimitRestOff: p.TakesLimitRestOff(), UpstreamProviders: p.UpstreamProviders, ImageFilesOff: p.ImageFilesOff, TakesImageFiles: p.TakesImageFiles(), Flex: p.Flex, TakesFlex: p.TakesFlex(), TakesCheckin: provider.RelayCheckinTakes(p), NativeCompaction: p.NativeCompaction, CarriesCompaction: p.CarriesCompaction(), PassUserAgent: !p.MagpieUserAgent, OwnClient: p.OwnClient(), PassErrors: p.PassErrors, TakesPassErrors: p.TakesPassErrors(), StreamOff: p.StreamOff, AuthHeader: p.AuthHeader, BothAuth: p.BothAuth(), BalanceURL: p.BalanceURL, BalancePath: p.BalancePath, BalanceMethod: p.BalanceMethod, QuotaGroups: p.QuotaGroups, NoBalanceProbe: p.NoBalanceProbe, ModelsURL: p.ModelsURL, MediaURL: p.MediaURL, MediaAPI: p.MediaAPI, ListOff: p.ListsOff(), TakesListOff: p.Account == nil && !p.IsPlugin() && !p.DecideOnly(), TakesModelHeaders: p.Account == nil, PicksUpstream: p.PicksUpstream(), DecideAPIKind: p.DecideAPIKind(),
+		Proxy: p.Proxy, AccountProxies: p.AccountProxies, AccountModels: p.AccountModels, AccountCaps: accountCaps, AccountWindowCaps: windowCaps, AccountWindowAmounts: p.AccountWindowAmounts, AccountNames: p.AccountNames, Headers: p.Headers, ExtraBody: p.ExtraBody, ReplyHeaders: p.ReplyHeaders, PassHeaders: p.PassHeaders, Searches: p.Searches, Cline: p.ClinePinnable(), PinUpstream: p.PinUpstream, Unredacted: p.Unredacted, CountFree: p.CountFree, Billing: p.Billing, BillingKind: p.BillingKind(), InsecureTLS: p.InsecureTLS, TakesInsecureTLS: p.TakesInsecureTLS(), HTTP1: p.HTTP1, TakesHTTP1: p.TakesHTTP1(), ClientCert: tilde(p.ClientCert), ClientKey: tilde(p.ClientKey), ServerCA: tilde(p.ServerCA), TakesClientCert: p.TakesClientCert(), ServerPin: p.ServerPin, TakesServerPin: p.TakesServerPin(), Resolve: p.Resolve, TakesResolve: p.TakesResolve(), Addresses: p.Addresses, TakesAddresses: p.TakesAddresses(), Socket: p.Socket, TakesSocket: p.TakesSocket(), LimitRestOff: p.LimitRestOff, TakesLimitRestOff: p.TakesLimitRestOff(), UpstreamProviders: p.UpstreamProviders, ImageFilesOff: p.ImageFilesOff, TakesImageFiles: p.TakesImageFiles(), NativeFetch: p.NativeFetch, TakesNativeFetch: p.TakesNativeFetch(), Flex: p.Flex, TakesFlex: p.TakesFlex(), TakesCheckin: provider.RelayCheckinTakes(p), NativeCompaction: p.NativeCompaction, CarriesCompaction: p.CarriesCompaction(), PassUserAgent: !p.MagpieUserAgent, OwnClient: p.OwnClient(), PassErrors: p.PassErrors, TakesPassErrors: p.TakesPassErrors(), StreamOff: p.StreamOff, AuthHeader: p.AuthHeader, BothAuth: p.BothAuth(), BalanceURL: p.BalanceURL, BalancePath: p.BalancePath, BalanceMethod: p.BalanceMethod, QuotaGroups: p.QuotaGroups, NoBalanceProbe: p.NoBalanceProbe, ModelsURL: p.ModelsURL, MediaURL: p.MediaURL, MediaAPI: p.MediaAPI, ListOff: p.ListsOff(), TakesListOff: p.Account == nil && !p.IsPlugin() && !p.DecideOnly(), TakesModelHeaders: p.Account == nil, PicksUpstream: p.PicksUpstream(), DecideAPIKind: p.DecideAPIKind(),
 		Ready: p.Ready(), Chosen: p.PicksOf(avail), Agents: make([]providerAgent, 0, len(agents)),
 		Fallback: p.Fallback, Routing: p.Routing, Sink: p.Sink, UseFirst: p.UseFirst, NoStandIn: p.NoStandIn, Affinity: p.Affinity, KeepLogin: p.KeepLogin, KeepLoginAs: p.KeepLoginAs, SwitchOnly: p.SwitchOnly, RestartApp: p.RestartApp, AutoSwitch: p.AutoSwitchOn(), Self: p.SelfAnswered(), KeepSelf: p.KeepSelf, ThisDevice: p.OnThisDevice(), CapStop: p.CapStop, CapCareful: p.CapCareful, Unlisted: p.Unlisted, NoModels: p.ServesNone(), BestInFamily: p.BestInFamily && len(p.Models) == 0 && !p.NoModels, FreeOnly: p.FreeOnly && len(p.Models) == 0 && !p.NoModels, Off: p.Off, Contexts: p.Contexts,
 		MaxConcurrency: p.MaxConcurrency, PluginConcurrency: p.PluginConcurrency(), MaxAccounts: p.MaxAccounts, PluginAccounts: p.PluginAtOnce(), PriceRate: p.PriceRate, KeyPriceRates: p.KeyPriceRates, TopUpRate: p.TopUpRate, RateReadHours: p.RateReadHours, KeyGroupRates: keyGroupRatesOf(p), KeyRateFactors: p.KeyRateFactors, EndpointPriceRates: p.EndpointPriceRates, RateEndpoints: rateEndpointsOf(p), AgentAccounts: p.AgentAccounts,
@@ -1282,6 +1302,7 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 			}
 		}
 	}
+	out.BalanceQuery = provider.TakesBalanceQuery(p)
 	if p.BalanceURL == "" {
 		out.BalanceFound, out.BalanceFoundField, _ = provider.BalanceFound(p)
 		out.BalanceProbe, out.BalanceUndetected = provider.BalanceProbeState(p)
@@ -1744,6 +1765,13 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 		}
 	}
 	out.APIModels = len(out.EmbedIDs)+len(out.RerankIDs)+len(out.TranscribeIDs)+len(out.SpeechIDs) > 0
+	for _, ids := range [][]string{out.EmbedIDs, out.RerankIDs, out.TranscribeIDs, out.SpeechIDs} {
+		for _, id := range ids {
+			if p.APIModelHidden(id) {
+				out.HiddenAPIModels = append(out.HiddenAPIModels, id)
+			}
+		}
+	}
 	if len(out.Models) == 0 {
 		// a vendor of embedding and rerank models alone (heatonz)
 		out.Retrieval = len(out.EmbedIDs) + len(out.RerankIDs)
@@ -1932,8 +1960,9 @@ func providersState() providersJSON {
 	}
 	s.AgyMove = provider.AgyMoveUsers()
 	for _, c := range provider.MoveCandidates() {
-		// Antigravity's plugin is retired too: its accounts go to agy-cli,
-		// on AgyMove's line
+		// Antigravity's plugin is retired too: its accounts go to the
+		// user's agy-cli (the one that can take them, auth.import), on
+		// AgyMove's line
 		if c.ID == "antigravity" && len(s.AgyMove) > 0 {
 			continue
 		}
@@ -2397,6 +2426,11 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// agent's images inline (#5407); a save that leaves it out
 			// keeps it, as `magpie provider set <id> image-files=off` set it
 			ImageFilesOff *bool `json:"imageFilesOff"`
+			// NativeFetch is whether DeepSeek's own Anthropic API reads pages
+			// in search turns using DeepSeek's native web tools and Fetch API;
+			// a save that leaves it out keeps it, as `magpie provider set <id>
+			// native-fetch=on` set it
+			NativeFetch *bool `json:"nativeFetch"`
 			// Flex is whether Ark's pay as you go is asked at its Flex
 			// tier; a save that leaves it out keeps it, as `magpie
 			// provider set <id> flex=on` set it
@@ -2460,6 +2494,10 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// ClearBalanceToken drops the saved balance token, which a
 			// blank one in the form otherwise keeps
 			ClearBalanceToken bool `json:"clearBalanceToken"`
+			// PresetBalance: a preset's editor drew its Balance URL and
+			// field, so they are saved as sent, an emptied one cleared;
+			// a save without it keeps what the CLI set
+			PresetBalance bool `json:"presetBalance"`
 			// AccessKeyID is a Volcengine access key's ID or a Tencent
 			// Cloud SecretId, "" for none; a save that leaves it out keeps
 			// it. Its Secret (SecretAccessKey, a Tencent SecretKey) is kept
@@ -2572,12 +2610,13 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// AllKeys, for key: every key the provider holds, one a line,
 			// for Copy all keys (provider.AllKeys)
 			AllKeys bool `json:"allKeys"`
-			// Cap, for accountcap: the share (1–99) of its windows the
-			// account is used to at most, 0 for no cap; for windowcap, the
-			// share of Window alone (1–99, 100 for none on it), 0 to have
-			// it follow the account's cap
-			Cap    int    `json:"cap"`
-			Window string `json:"window"`
+			// Cap, for accountcap: the share (0.1–99.9, one decimal place
+			// at most) of its windows the account is used to at most, 0
+			// for no cap; for windowcap, the share of Window alone
+			// (0.1–99.9, 100 for none on it), 0 to have it follow the
+			// account's cap
+			Cap    float64 `json:"cap"`
+			Window string  `json:"window"`
 			// Windows, for windowcap, in place of Window: a family's
 			// windows, which the GUI shows as one meter
 			Windows []string `json:"windows"`
@@ -2674,6 +2713,8 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		var moved []agent.Move
 		var agyMoved []provider.ImportedAccount
 		var placed string // the name of the region a saved provider was moved to, its key being that place's
+		// a Remote magpie saved that this computer couldn't connect to
+		var unreached *provider.RemoteReach
 		switch r.PathValue("action") {
 		case "show":
 			// a signed-in account the user removed, back with its picks
@@ -2795,8 +2836,14 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				// back to Smart (fflake33 on Discord)
 				pr.Routing, pr.Affinity, pr.Sink = in.Routing, in.Affinity, in.Sink
 				pr.Unlisted = in.Unlisted
-				pr.HiddenDrawers = in.HiddenDrawers
-				pr.HiddenVideomakers = in.HiddenVideomakers
+				// the models unticked in its editor; a body that leaves a
+				// kind out (its editor drew without modelorder.js, whose
+				// mediaHidden sends them) keeps it, and [] clears it
+				for _, h := range []struct{ to, in *[]string }{{&pr.HiddenDrawers, &in.HiddenDrawers}, {&pr.HiddenVideomakers, &in.HiddenVideomakers}, {&pr.HiddenAPIModels, &in.HiddenAPIModels}} {
+					if *h.in != nil {
+						*h.to = *h.in
+					}
+				}
 				pr.AccountProxies = in.AccountProxies
 				if in.Name != "" {
 					pr.Name = in.Name
@@ -2999,6 +3046,9 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				if req.ImageFilesOff != nil {
 					in.ImageFilesOff = *req.ImageFilesOff
 				}
+				if req.NativeFetch != nil {
+					in.NativeFetch = *req.NativeFetch
+				}
 				if req.Flex != nil {
 					in.Flex = *req.Flex
 				}
@@ -3072,6 +3122,13 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 					in.ImageFilesOff = *req.ImageFilesOff
 				} else if old != nil {
 					in.ImageFilesOff = old.ImageFilesOff
+				}
+				// DeepSeek's native web fetch, set here or with `magpie
+				// provider set <id> native-fetch=on`
+				if req.NativeFetch != nil {
+					in.NativeFetch = *req.NativeFetch
+				} else if old != nil {
+					in.NativeFetch = old.NativeFetch
 				}
 				// Ark's Flex, set here or with `magpie provider set <id>
 				// flex=on`
@@ -3193,6 +3250,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				// their weights, with accountweight
 				if old != nil {
 					in.AccountCaps, in.AccountWindowCaps, in.AccountWindowAmounts = old.AccountCaps, old.AccountWindowCaps, old.AccountWindowAmounts
+					in.AccountCapsPermille, in.AccountWindowCapsPermille = old.AccountCapsPermille, old.AccountWindowCapsPermille
 					in.AccountConcurrency = old.AccountConcurrency
 					in.AccountWeights = old.AccountWeights
 					in.AccountNames = old.AccountNames     // with accountname
@@ -3210,6 +3268,9 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				}
 				if in.HiddenVideomakers == nil && old != nil {
 					in.HiddenVideomakers = old.HiddenVideomakers
+				}
+				if in.HiddenAPIModels == nil && old != nil {
+					in.HiddenAPIModels = old.HiddenAPIModels
 				}
 				// a Zhipu key's team likewise: {} clears it
 				if in.ZhipuTeam == nil && old != nil {
@@ -3320,9 +3381,11 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 					in.Website = cmp.Or(in.Website, old.Website)
 					in.KeysURL = cmp.Or(in.KeysURL, old.KeysURL)
 					if provider.Preset(in.Preset) != nil {
-						in.BalanceURL = cmp.Or(in.BalanceURL, old.BalanceURL)
-						in.BalancePath = cmp.Or(in.BalancePath, old.BalancePath)
-						in.BalanceMethod = cmp.Or(in.BalanceMethod, old.BalanceMethod)
+						if !req.PresetBalance || !provider.TakesBalanceQuery(*old) {
+							in.BalanceURL = cmp.Or(in.BalanceURL, old.BalanceURL)
+							in.BalancePath = cmp.Or(in.BalancePath, old.BalancePath)
+							in.BalanceMethod = cmp.Or(in.BalanceMethod, old.BalanceMethod)
+						}
 						in.ModelsURL = cmp.Or(in.ModelsURL, old.ModelsURL)
 					}
 					if req.MediaURL == nil {
@@ -3440,6 +3503,11 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				wg.Go(func() { provider.PrefillNewKeys(ctx, had, in.ID) })
 				if old == nil || old.Key != p.Key {
 					if _, err := p.Fetch(ctx); err != nil {
+						// a Remote magpie this computer couldn't connect
+						// to is saved all the same, and the page says
+						// what to check on its computer (remote_reach.go;
+						// EKvan on Discord)
+						unreached = provider.RemoteReachOf(*p, err)
 						// a key its vendor's other place keeps (Sidrune AI's
 						// China key at Global): the provider moves there
 						if q, at := provider.MoveToKeyPlace(ctx, *p, err); at != "" {
@@ -3692,8 +3760,9 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				return
 			}
 		case "autoswitch":
-			// Codex moved to the next account by itself, or left to the
-			// manual pick (#8542); agy keeps its off-by-default switch (#1908)
+			// Codex or Claude Code moved to the next account by itself, or
+			// left to the manual pick (#8542); agy keeps its off-by-default
+			// switch (#1908)
 			if err := provider.SetAutoSwitch(in.ID, in.AutoSwitch); err != nil {
 				fail(rw, err)
 				return
@@ -4013,7 +4082,8 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			before, had := p.ListedIDs()
 			ms, dropped, err := ask.Refetch(ctx)
 			if err != nil {
-				fail(rw, err)
+				// a Remote magpie not connected to: what to check there
+				fail(rw, provider.WithRemoteReachHint(ask, err))
 				return
 			}
 			// the picks the vendor's list no longer has are gone from
@@ -4052,6 +4122,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		st.Moved = moved
 		st.AgyMoved = agyMoved
 		st.Placed = placed
+		st.Unreached = unreached
 		writeJSON(rw, st)
 		// the tray panel's account switch draws the kept list: a change
 		// made here is in it at once
@@ -4317,12 +4388,17 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// LinkOnly keeps this sign-in to its link: the page is not opened
 			// here, to be copied to a browser on another computer
 			LinkOnly bool
+			// Away: the page is magpie web on another computer, which
+			// opens the page itself (remotePage in app.js). Either way the
+			// browser isn't this computer's: Claude's sign-in gives its
+			// code page, which that computer can show (YaCo on Discord)
+			Away bool
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			fail(rw, err)
 			return
 		}
-		st, err := provider.StartSignInWith(in.Agent, provider.SignInOptions{Site: in.Site, Proxy: in.Proxy, User: in.User})
+		st, err := provider.StartSignInWith(in.Agent, provider.SignInOptions{Site: in.Site, Proxy: in.Proxy, User: in.User, Away: in.LinkOnly || in.Away})
 		if err != nil {
 			fail(rw, err)
 			return
@@ -5037,13 +5113,17 @@ func fetchedCount(p provider.Provider, ids int) int {
 }
 
 // withdrawnJSON is a withdrawn plugin the page names. Beside is set when
-// the plugin to use instead is on and signed in with every account the
-// withdrawn one has: nothing is left to move, so the page offers to turn
-// the withdrawn one off rather than to use what is in use already (a
-// user signed in to agy-cli was still told to use it).
+// agy-cli, where its accounts move (provider.MoveToAgy), is on and signed
+// in with every account the withdrawn one has: nothing is left to move,
+// so the page offers to turn the withdrawn one off rather than to use
+// another plugin (a user signed in to agy-cli was still told to use it).
+// Holder names agy-cli then: Instead is agy-tui, the plugin new sign-ins
+// are pointed to (the owner, 12-11: 只建议用 agy-tui), which doesn't hold
+// the moved accounts.
 type withdrawnJSON struct {
 	plugin.Withdrawal
-	Beside bool `json:"beside,omitempty"`
+	Beside bool   `json:"beside,omitempty"`
+	Holder string `json:"holder,omitempty"`
 }
 
 // withdrawnLines are the withdrawn plugins still on. One turned off
@@ -5055,9 +5135,13 @@ func withdrawnLines() []withdrawnJSON {
 		if w.Off {
 			continue
 		}
-		// the plugin to use instead (w.Package), on
-		insteadOn := slices.ContainsFunc(list, func(e plugin.Entry) bool { return !e.Off && plugin.PackageName(e.Spec) == w.Package })
-		out = append(out, withdrawnJSON{Withdrawal: w, Beside: insteadOn && w.ID == "antigravity" && provider.AgyHasEvery()})
+		line := withdrawnJSON{Withdrawal: w}
+		// agy-cli, which the accounts were moved to, on
+		agyOn := slices.ContainsFunc(list, func(e plugin.Entry) bool { return !e.Off && plugin.PackageName(e.Spec) == provider.AgyCLIPackage })
+		if agyOn && w.ID == "antigravity" && provider.AgyHasEvery() {
+			line.Beside, line.Holder = true, "Antigravity (local agy CLI)"
+		}
+		out = append(out, line)
 	}
 	return out
 }

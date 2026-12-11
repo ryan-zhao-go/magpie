@@ -399,6 +399,13 @@ type subscriptionRun struct {
 	askerSession adviseFor
 	adviceSaid   []string
 	advised      int
+	// sideCtx is what the run's own calls for a turn (advisor, web search,
+	// web_fetch) end with besides their own limits: sideStop ends it as
+	// the turn is taken back (letGo) or the run ends, since Claude Code
+	// waits for them no longer while its helper's call to mcpCall stays
+	// open. Made again for the next turn (sideCalls). Under mu.
+	sideCtx  context.Context
+	sideStop context.CancelFunc
 	// answerName is the interactive mode's answer tool for a request with
 	// a JSON schema (claude_tui_schema.go), its calls checked against
 	// answerSchema, and answerArgs the input of the one that fit, until the
@@ -1085,6 +1092,16 @@ func (b *subscriptionBridge) untrustedHere(req *Request, binary claudeCLI, confi
 
 // startRun is start's Claude Code, from the saved session from when set.
 func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, configDir, owner string, from *savedSession) (*subscriptionRun, <-chan Event, error) {
+	if from != nil && from.unpasted {
+		// a branch of a claude -p run started for a message the
+		// interactive mode didn't take goes on as -p, as the run's next
+		// turns do (resume): a new interactive run was told the whole
+		// conversation and pasted that message again (#7616). Marked
+		// before the folder is chosen: -p asks nothing about the
+		// caller's folder (untrustedHere), so the branch runs where the
+		// -p run did and keeps its session.
+		asUnpasted(req)
+	}
 	binary, err := claudeBinary()
 	if err != nil {
 		return nil, nil, err
@@ -2215,9 +2232,13 @@ func (b *subscriptionBridge) resume(req *Request, owner string) (*subscriptionRu
 		// prompt suggestion after (bbfatx on X).
 		req.branch = run.branchAt(at, atMsg, owner, since)
 	}
-	if run.tui && (back != "" || urlImages(since) > 0) {
+	if run.tui && (back != "" || urlImages(since) > 0 || req.unpasted && countImages(since) > 0) {
 		// the interactive mode can't be taken back, nor pasted an image
-		// it has no bytes of
+		// it has no bytes of, nor one of a turn that runs as -p for
+		// images (asUnpasted): this machine's didn't take one within
+		// unpastedFor, and there the turn failed, never asked again as
+		// -p, as it is marked unpasted (redoable) (#6814). A turn of
+		// text alone goes on.
 		run.abortFor("the interactive Claude Code can't go on with this turn")
 		return nil, nil
 	}
@@ -2955,6 +2976,10 @@ type savedSession struct {
 	// lean: its run had leanSystem as its system prompt; a branch is cut
 	// only for a request asked the same way, as of a live run
 	lean bool
+	// unpasted: a branch (branch, retryBranch) of a claude -p run started
+	// for a message the interactive mode didn't take (keepsPrint): its
+	// run is -p too, as that run's next turns are (#7616)
+	unpasted bool
 
 	mu   sync.Mutex
 	gone bool // taken by a run, or discarded
@@ -3311,7 +3336,9 @@ func (r *subscriptionRun) noteLines(uuid, model, msg string, ids []string) {
 // isn't the one it answered, or the run can't be resumed so: a client's
 // own cache marks, Claude Code in WSL (no session on disk), a session
 // taken back since (rewound), or, with the interactive mode on, a -p
-// run's session, as its branch is -p too.
+// run's session, as its branch is -p too, unless the run is -p for a
+// message the interactive mode didn't take (keepsPrint), whose branch is
+// -p as its next turns are (#7616).
 func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, string) {
 	if req.clientCache != nil {
 		return nil, "the client marks its own cache"
@@ -3419,7 +3446,8 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 		at, seq, said, unread := find(run.lines)
 		sid, sessions, prefix := run.sessionID, slices.Clone(run.sessions), run.cachePrefix
 		// a run that ended is closed, its session kept as it left it
-		usable := (gone || !run.closed) && !run.rewound && run.lean == req.leanPrompt && !run.clientMarks && (run.tui || !wantTUI(req))
+		usable := (gone || !run.closed) && !run.rewound && run.lean == req.leanPrompt && !run.clientMarks && (run.tui || run.keepsPrint() || !wantTUI(req))
+		unpasted := run.keepsPrint()
 		run.mu.Unlock()
 		if at == "" && len(unread) == 0 {
 			continue
@@ -3435,7 +3463,7 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 			if pending && found != nil && seq <= foundSeq {
 				continue
 			}
-			found, foundSeq = &savedSession{session: sid, sessions: sessions, owner: owner, at: time.Now(), since: msgs[i:], cut: at, cutCalls: unread, cutBefore: pending, tui: run.tui, appended: run.appended, cachePrefix: prefix, gone: true}, seq
+			found, foundSeq = &savedSession{session: sid, sessions: sessions, owner: owner, at: time.Now(), since: msgs[i:], cut: at, cutCalls: unread, cutBefore: pending, tui: run.tui, appended: run.appended, cachePrefix: prefix, gone: true, unpasted: unpasted}, seq
 			foundEnded = nil
 			if gone {
 				foundEnded = run
@@ -3547,8 +3575,9 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 		// the very turn, not one that goes on from it (follows): a turn
 		// whose reply the client has is no retry of it
 		busy := (gone || !run.closed) && run.rewinding == nil && !run.rewound && run.lean == req.leanPrompt &&
-			!run.clientMarks && (run.tui || !wantTUI(req)) && run.told == want
+			!run.clientMarks && (run.tui || run.keepsPrint() || !wantTUI(req)) && run.told == want
 		sid, sessions, backLine, backMsg, appended, tui, prefix := run.sessionID, slices.Clone(run.sessions), run.backLine, run.backMsg, run.appended, run.tui, run.cachePrefix
+		unpasted := run.keepsPrint()
 		backKey := run.backKey
 		started := run.started
 		run.mu.Unlock()
@@ -3569,7 +3598,7 @@ func (b *subscriptionBridge) retryBranch(req *Request, owner string) *savedSessi
 		// the turn as the run took it: past Claude Code's local reply,
 		// a cancelled user message is in it (#3808)
 		key, since := turnFrom(req, owner, backKey)
-		found, at = &savedSession{session: cut, sessions: sessions, owner: owner, key: key, at: time.Now(), since: since, tui: tui, appended: appended, cachePrefix: prefix}, started
+		found, at = &savedSession{session: cut, sessions: sessions, owner: owner, key: key, at: time.Now(), since: since, tui: tui, appended: appended, cachePrefix: prefix, unpasted: unpasted}, started
 		foundEnded = nil
 		foundShelved = nil
 		if gone {
@@ -4094,6 +4123,8 @@ func (r *subscriptionRun) letGo() {
 		r.abortFor("the client went away during a turn it can't take back")
 		return
 	}
+	// what the turn asked of magpie itself is for no one now
+	r.endSideCalls()
 	defer func() {
 		r.mu.Lock()
 		r.rewinding = nil
@@ -4648,6 +4679,13 @@ func cleanClaudeEnvTTL(env []string, ttl string) []string {
 		"CLAUDECODE": true, "CLAUDE_CODE_ENTRYPOINT": true, "CLAUDE_CODE_SSE_PORT": true,
 		"CLAUDE_CODE_OAUTH_TOKEN": true, "CLAUDE_CODE_PROMPT_CACHE_TTL": true, "FORCE_PROMPT_CACHING_5M": true,
 		"CLAUDE_CODE_EXTRA_BODY": true, "ANTHROPIC_BETAS": true, "CLAUDE_CODE_DISABLE_ARTIFACT": true,
+		// a bridge run talks only to magpie's own --strict-mcp-config helper
+		// (client tools, advisor, web_search, web_fetch); a shell-level
+		// MCP_TOOL_TIMEOUT set for the user's own MCP servers would cut off
+		// bridge calls before magpie's own timeouts (#7559). Unlike
+		// claudeToolWaitVars, a value the user set goes too: it is for
+		// their own Claude Code's servers, which these runs never load.
+		"MCP_TOOL_TIMEOUT": true,
 	}
 	// magpie's routing names, never Anthropic's (claudeModelEnv)
 	for _, k := range claudeModelEnv {
@@ -4845,6 +4883,35 @@ func (r *subscriptionRun) adviseOn(ctx context.Context, req *Request, advice fun
 	r.askerSession, _ = ctx.Value(adviseForKey{}).(adviseFor)
 	if req.Advisor != "" {
 		r.advice, r.adviceReq = advice, req
+	}
+}
+
+// sideCalls is the context the turn's advisor, web search and web_fetch
+// calls end with when the turn is taken back or the run ends
+// (endSideCalls).
+func (r *subscriptionRun) sideCalls() context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sideCtx == nil {
+		r.sideCtx, r.sideStop = context.WithCancel(context.Background())
+		if r.closed {
+			r.sideStop() // the run has ended: nothing waits for the call
+		}
+	}
+	return r.sideCtx
+}
+
+// endSideCalls ends the calls sideCalls gave a context to. A call is
+// bounded by sideDeadline for minutes (#7559), and a turn taken back
+// leaves Claude Code's MCP helper waiting on it all the same: the
+// advisor went on spending the client's key for no one.
+func (r *subscriptionRun) endSideCalls() {
+	r.mu.Lock()
+	stop := r.sideStop
+	r.sideCtx, r.sideStop = nil, nil
+	r.mu.Unlock()
+	if stop != nil {
+		stop()
 	}
 }
 
@@ -6877,7 +6944,8 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 	}
 	var fresh, loose []Part
 	for _, m := range req.Messages[i:] {
-		captions := withImages(m)
+		captions := toolsImages(m)
+		theirs := m.Role == "user" && !captions
 		for _, p := range m.Parts {
 			switch {
 			case p.Kind == ToolResult:
@@ -6886,15 +6954,17 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 			case p.Kind == Text && len(fresh) > 0 && captions:
 				// the words of a message of the results' images, which go
 				// with the result before them: pi-ai's "Attached image(s)
-				// from tool result:" over Chat. The user's own words, in a
-				// message with no images, are not the tool's: continueWith
-				// tells them as a message of the user's (saidWithResults,
-				// #872, #1878).
+				// from tool result:" over Chat. The user's own words are
+				// not the tool's: continueWith tells them as a message of
+				// the user's (saidWithResults, #872, #1878).
 				last := &fresh[len(fresh)-1]
 				if last.Text != "" && p.Text != "" {
 					last.Text += "\n\n"
 				}
 				last.Text += p.Text
+			case p.Kind == Image && len(fresh) > 0 && theirs:
+				// the user's own, with their words: continueWith writes it
+				// in their message (imagesWithResults)
 			case p.Kind == Image && len(fresh) > 0:
 				last := &fresh[len(fresh)-1]
 				last.Images = append(last.Images, p)
@@ -7096,8 +7166,9 @@ func (r *subscriptionRun) untold(tools []Tool) (int, string) {
 // saidWithResults is the user's words after tool results in the messages
 // since the last reply: a message the user sent while a tool ran (#872),
 // or what a request forked from the conversation asks (Claude Code's
-// AgentSummary, #1878). The words of a message with images go with the
-// results (match), as before. "" when there are no results, or no words.
+// AgentSummary, #1878). pi-ai's heading for a tool's images goes with the
+// results (match, toolsImages); the user's own images go with their words
+// (imagesWithResults). "" when there are no results, or no words.
 //
 // What the client's agent put in beside the results is not the user's
 // (#2060): Claude Code's hooks' notices ("PreToolUse:Read hook additional
@@ -7117,7 +7188,7 @@ func saidWithResults(msgs []Message) string {
 	var said []string
 	results := false
 	for _, m := range msgs[i:] {
-		captions := withImages(m)
+		captions := toolsImages(m)
 		for _, p := range m.Parts {
 			// a background task's notification goes with the results
 			// (withTaskNotices), not as the user's
@@ -7174,7 +7245,7 @@ func withTaskNotices(results []Part, msgs []Message) []Part {
 	var notices []string
 	seen := false
 	for _, m := range msgs[i:] {
-		if withImages(m) {
+		if toolsImages(m) {
 			continue
 		}
 		for _, p := range m.Parts {
@@ -7243,7 +7314,7 @@ func withSkillBodies(results []Part, msgs []Message) []Part {
 	var out []Part
 	seen := false
 	for _, m := range msgs[i:] {
-		if withImages(m) {
+		if toolsImages(m) {
 			continue
 		}
 		var last string
@@ -7355,6 +7426,60 @@ func withImages(m Message) bool {
 	return slices.ContainsFunc(m.Parts, func(p Part) bool { return p.Kind == Image })
 }
 
+// piToolImages heads the user message pi-ai sends a tool's images in over
+// Chat, whose tool messages hold text only: after the tool messages, the
+// words and then every image of their results.
+const piToolImages = "Attached image(s) from tool result:"
+
+// toolsImages says m, after tool results, holds images of theirs: it has
+// images, and no words but pi-ai's heading for them (piToolImages). An
+// image with no words is the tool's too: Gemini's inlineData beside its
+// functionResponse, Codex's view_image as a message of its own. A message
+// with words of its own and an image is the user's, as their words alone
+// are (saidWithResults): iwinux on Discord stopped a call, then sent
+// words and a screenshot, and read as the result's caption the words were
+// run into the call's error and the screenshot went with it, an MCP error
+// answer, whose images Claude Code drops.
+func toolsImages(m Message) bool {
+	if !withImages(m) {
+		return false
+	}
+	for _, p := range m.Parts {
+		if t := strings.TrimSpace(p.Text); p.Kind == Text && t != "" && t != piToolImages {
+			return false
+		}
+	}
+	return true
+}
+
+// imagesWithResults is the user's images after tool results in the
+// messages since the last reply, those of a message of the user's words
+// (not toolsImages): continueWith writes them with the words
+// (saidWithResults), as the user's message.
+func imagesWithResults(msgs []Message) []Part {
+	i := len(msgs)
+	for i > 0 && msgs[i-1].Role != "assistant" {
+		i--
+	}
+	var images []Part
+	results := false
+	for _, m := range msgs[i:] {
+		if m.Role != "user" {
+			continue
+		}
+		theirs := !toolsImages(m)
+		for _, p := range m.Parts {
+			switch {
+			case p.Kind == ToolResult:
+				results = true
+			case p.Kind == Image && results && theirs:
+				images = append(images, p)
+			}
+		}
+	}
+	return images
+}
+
 // queuedWait is how long continueWith waits for Claude Code to say it
 // queued the user's words before it hands over the results. One that never
 // says (a version without command_lifecycle) still has them on its input,
@@ -7372,13 +7497,14 @@ var queuedWait = 2 * time.Second
 // user sent ("The user sent a new message while you were working"), in the
 // turn it is in. Handed over as part of the MCP result, the words were the
 // tool's output to the model, which went on with the task instead of
-// doing what they asked (#1878).
-func (r *subscriptionRun) continueWith(results []Part, said string, tools []bridgeTool) (<-chan Event, error) {
+// doing what they asked (#1878). images, the user's images sent with
+// their words (imagesWithResults), go in that message after the words.
+func (r *subscriptionRun) continueWith(results []Part, said string, images []Part, tools []bridgeTool) (<-chan Event, error) {
 	if r.timer != nil {
 		r.endIn(runTimeout)
 	}
-	if said != "" {
-		if err := r.queue(said); err != nil {
+	if said != "" || len(images) > 0 {
+		if err := r.queue(said, images); err != nil {
 			return nil, err
 		}
 	}
@@ -7434,9 +7560,10 @@ func (r *subscriptionRun) continueWith(results []Part, said string, tools []brid
 	return ch, nil
 }
 
-// queue writes said to Claude Code's input as a user message and waits,
-// at most queuedWait, for Claude Code to say it queued it.
-func (r *subscriptionRun) queue(said string) error {
+// queue writes said, and images after it, to Claude Code's input as a
+// user message and waits, at most queuedWait, for Claude Code to say it
+// queued it.
+func (r *subscriptionRun) queue(said string, images []Part) error {
 	id := newUUID()
 	got := make(chan struct{})
 	r.mu.Lock()
@@ -7451,7 +7578,20 @@ func (r *subscriptionRun) queue(said string) error {
 		delete(r.queued, id)
 		r.mu.Unlock()
 	}()
-	line, _ := json.Marshal(map[string]any{"type": "user", "uuid": id, "message": map[string]any{"role": "user", "content": []map[string]any{{"type": "text", "text": said}}}})
+	var content []map[string]any
+	if said != "" {
+		content = append(content, map[string]any{"type": "text", "text": said})
+	}
+	for _, im := range images {
+		switch {
+		case im.Data != "":
+			mediaType, data := claudeImage(imageMediaType(im), im.Data)
+			content = append(content, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": mediaType, "data": data}})
+		case im.URL != "":
+			content = append(content, map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": im.URL}})
+		}
+	}
+	line, _ := json.Marshal(map[string]any{"type": "user", "uuid": id, "message": map[string]any{"role": "user", "content": content}})
 	if err := r.tell(line); err != nil {
 		return err
 	}
@@ -7468,8 +7608,18 @@ func (r *subscriptionRun) queue(said string) error {
 // the images the tool returned as MCP image content, which Claude Code hands
 // its model as image blocks. MCP carries an image's bytes only, so one known
 // by its URL alone is named in text.
+//
+// Claude Code keeps only the text of an answer that is an error (2.1.316
+// throws it as McpToolCallError, its text items joined), so a failed
+// tool's result with images is answered as no error, its text saying the
+// tool failed: as an error, the model never saw the images.
 func mcpResult(p Part) mcpToolResult {
-	content := []map[string]any{{"type": "text", "text": p.Text}}
+	text := p.Text
+	failed := p.IsError
+	if failed && len(p.Images) > 0 {
+		text, failed = "[the tool call ended in an error]\n"+text, false
+	}
+	content := []map[string]any{{"type": "text", "text": text}}
 	for _, im := range p.Images {
 		switch {
 		case im.Data != "":
@@ -7479,7 +7629,7 @@ func mcpResult(p Part) mcpToolResult {
 			content = append(content, map[string]any{"type": "text", "text": "[image: " + im.URL + "]"})
 		}
 	}
-	return mcpToolResult{Content: content, IsError: p.IsError}
+	return mcpToolResult{Content: content, IsError: failed}
 }
 
 // imageMediaType is an inline image's type, read from its bytes when the
@@ -7500,6 +7650,23 @@ func callIDs(parts []Part) string {
 	}
 	return strings.Join(ids, ", ")
 }
+
+// bridgeAdvisorTimeout is how long an advisor model's provider has to
+// answer a bridge run's advisor call from when each try goes out, and
+// bridgeAdvisorWaitMost how long the whole consultation may take, waits
+// for a slot, a rest or an interactive Claude Code start included
+// (sideDeadline). Claude Code's MCP client has no 60s default cutoff
+// (claudeToolWaitVars, cleanClaudeEnvTTL), and reasoning or interactive
+// advisor models routinely take past a minute. The whole stays within
+// the ~10 minutes Claude Code waits on a stream that carries only
+// keepBridgeHeard's pings.
+var bridgeAdvisorTimeout, bridgeAdvisorWaitMost = 5 * time.Minute, 10 * time.Minute
+
+// bridgeSearchTimeout bounds a bridge run's magpie web_search call:
+// modelSearch sets its own sideDeadline (searchTimeout per try,
+// searchWaitMost total), so this matches searchWaitMost instead of
+// cutting slower searchers off at 55s.
+var bridgeSearchTimeout = searchWaitMost
 
 func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
@@ -7549,11 +7716,12 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 		q, n, who, in := run.adviceReq, run.advised, run.asker, run.askerSession
 		said := []Part{{Kind: Text, Text: strings.Join(run.adviceSaid, "")}}
 		run.mu.Unlock()
-		// within the minute its MCP client waits for a call; asked as the
-		// client's request, held to its key, not as this call from the
-		// run's own Claude Code, which carries none
-		ctx, cancel := context.WithTimeout(context.WithValue(access.WithIdentity(r.Context(), who), adviseForKey{}, in), 55*time.Second)
+		// asked as the client's request, held to its key, not as this call
+		// from the run's own Claude Code, which carries none
+		base := context.WithValue(access.WithIdentity(r.Context(), who), adviseForKey{}, in)
+		ctx, cancel := sideDeadline(base, "advisor", bridgeAdvisorTimeout, bridgeAdvisorWaitMost)
 		defer cancel()
+		defer context.AfterFunc(run.sideCalls(), cancel)()
 		res, ev := advice(ctx, q, said, Part{Kind: ToolCall, ID: call.ToolCallID, Name: advisorTool}, n)
 		run.emit(ev)
 		writeJSON(w, 200, mcpToolResult{Content: []map[string]any{{"type": "text", "text": res.Text}}, IsError: res.IsError})
@@ -7564,10 +7732,11 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 			Query string `json:"query"`
 		}
 		_ = json.Unmarshal(call.Arguments, &a)
-		// within the minute its MCP client waits for a call; asked as the
-		// client's request, its key's limits holding the searcher's spend
-		ctx, cancel := context.WithTimeout(access.WithIdentity(r.Context(), asker), 55*time.Second)
+		// asked as the client's request, its key's limits holding the
+		// searcher's spend; modelSearch sets its own sideDeadline too
+		ctx, cancel := sideDeadline(access.WithIdentity(r.Context(), asker), "search", searchTimeout, bridgeSearchTimeout)
 		defer cancel()
+		defer context.AfterFunc(run.sideCalls(), cancel)()
 		found, hits, err := search(ctx, a.Query)
 		if err != nil {
 			writeJSON(w, 200, mcpToolResult{Content: []map[string]any{{"type": "text", "text": "search failed: " + err.Error()}}, IsError: true})
@@ -7584,10 +7753,10 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 		}
 		var a fetchArgs
 		_ = json.Unmarshal(call.Arguments, &a)
-		// within the minute Claude Code's MCP client waits for a call
-		// (readPage uses at most 20s for PageReader + 30s for fetchPage = 50s)
+		// readPage uses at most 20s for PageReader + 30s for fetchPage = 50s
 		ctx, cancel := context.WithTimeout(access.WithIdentity(r.Context(), asker), 55*time.Second)
 		defer cancel()
+		defer context.AfterFunc(run.sideCalls(), cancel)()
 		got, err := fetch(ctx, asker, fetchFor, a)
 		// the client is shown the page read, as Anthropic's web_fetch
 		// shows it, or that it couldn't be (search_fetch_card.go)
@@ -7719,6 +7888,7 @@ func (r *subscriptionRun) finish() {
 	for _, waiter := range controls {
 		close(waiter)
 	}
+	r.endSideCalls()
 	if ch != nil {
 		r.closeSegment(ch)
 	}
@@ -8717,7 +8887,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 			bindFetch(run)
 			run.mu.Unlock()
 			run.adviseOn(withAdviseFor(r.Context(), r.Header), req, s.adviceRound)
-			events, err = run.continueWith(withTaskNotices(withSkillBodies(results, req.Messages), req.Messages), saidWithResults(req.Messages), more)
+			events, err = run.continueWith(withTaskNotices(withSkillBodies(results, req.Messages), req.Messages), saidWithResults(req.Messages), imagesWithResults(req.Messages), more)
 		}
 		if err != nil {
 			// it ended while it waited, or can't take the results: a new

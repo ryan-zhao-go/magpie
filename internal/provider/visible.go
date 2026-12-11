@@ -72,9 +72,61 @@ func described() bool { return Described != nil && Described() }
 // catalog was ~140 MB of what twenty polls allocated. Each caller gets
 // its own copy of the lists.
 func CatalogFor(agent string) (shown, hidden []Entry) {
+	catalogsCopied.Add(1)
 	c := catalogKept(agent)
 	return slices.Clone(c.shown), slices.Clone(c.hidden)
 }
+
+// ShownEntry is the model id as CatalogFor's shown list for agent has it,
+// found without that list: Pi's thinking levels for the one model its row
+// has picked (agent.piOffered) built the list, each of its entries copied,
+// once a minute for each agent like Pi.
+func ShownEntry(agent, id string) (Entry, bool) {
+	e, ok := catalogEntry(agent, id)
+	if !ok {
+		return Entry{}, false
+	}
+	// as ListedFor and catalogFor leave it out
+	if names, ok := VisibleTo(agent); ok && !Shows(names, e) || ModelOff(agent)(e.ID) {
+		return Entry{}, false
+	}
+	st := heldSettings()
+	return withFullWindows(st, agent, withAgentWindows(st, agent, []Entry{e}))[0], true
+}
+
+// catalogEntry is the entry id of catalogOf(agent), found without a copy
+// of the catalog (catalogKeeping).
+func catalogEntry(agent, id string) (Entry, bool) {
+	entries := providerEntries()
+	for _, e := range groupEntries(entries) {
+		if e.ID == id {
+			return e, true
+		}
+	}
+	var keep func(Entry) bool
+	if strings.EqualFold(agent, "codex") {
+		keep = CodexOwn
+	}
+	var kept map[string][]string
+	for _, e := range entries {
+		if e.ID != id {
+			continue
+		}
+		if kept == nil {
+			// what the groups that list alone keep out, asked only once
+			// the model is found
+			kept = unlistedByGroups(entries)
+		}
+		if !e.Provider.Unlisted && len(kept[e.ID]) == 0 || keep != nil && keep(e) {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+// catalogsCopied counts the copies CatalogFor gave its callers, for a test
+// that counts them.
+var catalogsCopied atomic.Int64
 
 // catalogKept is CatalogFor's lists as kept, only for reading.
 func catalogKept(agent string) catalogLists {
@@ -102,6 +154,8 @@ func catalogFor(agent string) (shown, hidden []Entry) {
 	}
 	// the windows the user set for this agent alone (settings.AgentContexts)
 	shown = withAgentWindows(heldSettings(), agent, shown)
+	// and, under Full window, the most each model takes
+	shown = withFullWindows(heldSettings(), agent, shown)
 	return shown, hidden
 }
 

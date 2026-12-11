@@ -294,9 +294,11 @@ func ForgetKeptCardsForTest() {
 // remoteMagpies are the remote magpies this magpie uses.
 func remoteMagpies() []Provider {
 	var out []Provider
-	for _, p := range All() {
+	// read from sharedAll, the ones asked copied: most magpies have none,
+	// and All copied every provider for each poll of the cards
+	for _, p := range sharedAll() {
 		if p.IsRemoteMagpie() && !p.Hidden && !p.Off && !p.SelfLeftOut() && p.Key != "" && p.Anthropic != "" {
-			out = append(out, p)
+			out = append(out, p.clone())
 		}
 	}
 	return out
@@ -630,7 +632,7 @@ func remoteBodyTagged(ctx context.Context, p Provider, method, path string, wait
 	p.signRemote(req, p.Key)
 	res, err := p.Do(http.DefaultClient, req)
 	if err != nil {
-		return nil, "", fmt.Errorf("%s %s: %w", errRemoteUnreachable, remoteName(p), err)
+		return nil, "", fmt.Errorf("%s %s: %w", errRemoteUnreachable, remoteName(p), WithRemoteReachHint(p, err))
 	}
 	defer res.Body.Close()
 	if tag != "" && res.StatusCode == http.StatusNotModified {

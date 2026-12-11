@@ -295,7 +295,7 @@ func consultFor(q *Request, said []Part, ask string, maxTokens int) *Request {
 	c.System, _ = advisorCut(q.System)
 	var msgs []Message
 	keep := func(m Message) Message {
-		m.Parts = slices.DeleteFunc(slices.Clone(m.Parts), func(p Part) bool { return p.Kind == Thinking })
+		m.Parts = slices.DeleteFunc(slices.Clone(m.Parts), func(p Part) bool { return p.Kind == Thinking || p.Kind == ServerBlock })
 		for i, p := range m.Parts {
 			if p.Kind == Text {
 				m.Parts[i].Text, _ = advisorCut(p.Text)
@@ -405,7 +405,7 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 		what := fmt.Sprintf("%d %s", w.Code, msg)
 		switch {
 		case ctx.Err() != nil:
-			what = ctx.Err().Error() + ", the ask cut short (" + what + ")"
+			what = context.Cause(ctx).Error() + ", the ask cut short (" + what + ")"
 		case err != nil:
 			what = "its reply didn't parse (" + what + ")"
 		}

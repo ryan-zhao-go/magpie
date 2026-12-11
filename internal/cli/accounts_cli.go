@@ -27,7 +27,7 @@ import (
 // `magpie accounts project <gemini|antigravity> <email> <project>`,
 // `magpie accounts alias <agent> <email> [<name>|--clear]`
 // `magpie accounts switch-only <codex|claude|agy-cli> [on|off]`
-// `magpie accounts auto-switch agy-cli [on|off]`
+// `magpie accounts auto-switch <codex|claude|agy-cli> [on|off]`
 // `magpie accounts signin <workbuddy|workbuddy-ai> [switch|forget <name>]`
 // — the subscriptions magpie remembers, how much of each one's allowance is
 // used, and switching the agent between them.
@@ -35,7 +35,7 @@ func accountsCmd(args []string) error {
 	if len(args) > 1 && args[1] == "discovery" {
 		return accountsDiscoveryCmd(args[2:])
 	}
-	const usage = "usage: magpie accounts [claude|codex|grok|copilot|gemini|antigravity|zed|factory|mimo|<plugin>] [--json] | magpie accounts add <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> | magpie accounts add copilot [--host <name>.ghe.com] | magpie accounts import <codex|claude|antigravity|factory|<plugin>> <file>... [--yes] | magpie accounts import codex <file>... --access-only [--yes] | magpie accounts access-only codex <email> [on|off] | magpie accounts refresh [--json] | magpie accounts checkin [--json] | magpie accounts switch|forget <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> <email> | magpie accounts switch <claude|codex> next | magpie accounts switch|forget copilot <login>[@<name>.ghe.com] [--host <name>.ghe.com] | magpie accounts project <gemini|antigravity> <email> <gcp-project-id> | magpie accounts alias <agent|<plugin>> <email> [<name>|--clear] | magpie accounts switch-only <codex|claude|agy-cli> [on|off] | magpie accounts auto-switch agy-cli [on|off] | magpie accounts signin <workbuddy|workbuddy-ai> [switch|forget <name>]"
+	const usage = "usage: magpie accounts [claude|codex|grok|copilot|gemini|antigravity|zed|factory|mimo|<plugin>] [--json] | magpie accounts add <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> | magpie accounts add copilot [--host <name>.ghe.com] | magpie accounts import <codex|claude|antigravity|factory|<plugin>> <file>... [--yes] | magpie accounts import codex <file>... --access-only [--yes] | magpie accounts access-only codex <email> [on|off] | magpie accounts refresh [--json] | magpie accounts checkin [--json] | magpie accounts switch|forget <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> <email> | magpie accounts switch <claude|codex> next | magpie accounts switch|forget copilot <login>[@<name>.ghe.com] [--host <name>.ghe.com] | magpie accounts project <gemini|antigravity> <email> <gcp-project-id> | magpie accounts alias <agent|<plugin>> <email> [<name>|--clear] | magpie accounts switch-only <codex|claude|agy-cli> [on|off] | magpie accounts auto-switch <codex|claude|agy-cli> [on|off] | magpie accounts signin <workbuddy|workbuddy-ai> [switch|forget <name>]"
 	agentID := func(s string) (string, error) {
 		switch strings.ToLower(s) {
 		case "claude", "cc":
@@ -590,7 +590,7 @@ func untilShort(d time.Duration) string {
 // signInRisks are what is said before a sign-in to a subscription whose
 // vendor may suspend an account used from another agent, as the window's
 // risk step says it.
-var signInRisks = map[string]string{"antigravity": provider.AntigravityRisk, "agy-cli": provider.AntigravityRisk,
+var signInRisks = map[string]string{"antigravity": provider.AntigravityRisk, "agy-cli": provider.AntigravityRisk, "agy-tui": provider.AntigravityRisk,
 	"claude": provider.ClaudeRisk, "workbuddy": provider.WorkBuddyRisk, "workbuddy-ai": provider.WorkBuddyRisk}
 
 // askRisk says id's risk, if it has one, and asks before signing in.
@@ -609,15 +609,15 @@ func askRisk(id string) error {
 	return nil
 }
 
-// agyCLI adds agy-cli's plugin and signs in to it; tests stand in for it.
-var agyCLI = struct {
+// agyTUI adds agy-tui's plugin and signs in to it; tests stand in for it.
+var agyTUI = struct {
 	installed func() bool
 	add       func(ctx context.Context) error
 	login     func(ctx context.Context, id, method string) error
 }{
 	installed: func() bool {
 		for _, e := range plugin.Load().Plugins {
-			if plugin.Name(e.Spec) == provider.AgyCLIPackage {
+			if plugin.Name(e.Spec) == provider.AgyTUIPackage {
 				return true
 			}
 		}
@@ -627,7 +627,7 @@ var agyCLI = struct {
 		if !plugin.HasBun() {
 			fmt.Println(muted.Render("Downloading Bun " + plugin.BunInUse() + ", which plugins run on…"))
 		}
-		if _, err := provider.AddPlugin(ctx, provider.AgyCLIPackage); err != nil {
+		if _, err := provider.AddPlugin(ctx, provider.AgyTUIPackage); err != nil {
 			return err
 		}
 		provider.HandOver(ctx, false)
@@ -636,19 +636,20 @@ var agyCLI = struct {
 	login: pluginLogin,
 }
 
-// addAntigravity signs in to Antigravity through agy-cli's plugin, the one
-// that serves it now that the built-in and the plugin before agy-cli are
-// withdrawn, adding the plugin first when it isn't here (#7828: the
+// addAntigravity signs in to Antigravity through agy-tui's plugin, the
+// only one magpie suggests for it now that the built-in and the plugin
+// before are withdrawn and agy-cli isn't on npm (the owner, 12-11: 只建议
+// 用 agy-tui), adding the plugin first when it isn't here (#7828: the
 // account card sent a personal Google account here, and the sign-in looked
-// for a plugin of the old id).
+// for a plugin of the old id). agy-cli's accounts are left as they are.
 func addAntigravity(ctx context.Context) error {
-	if !agyCLI.installed() {
-		fmt.Println(muted.Render("Adding " + provider.AgyCLIPackage + ", which Antigravity is signed in to through…"))
-		if err := agyCLI.add(ctx); err != nil {
-			return fmt.Errorf("adding %s: %w", provider.AgyCLIPackage, err)
+	if !agyTUI.installed() {
+		fmt.Println(muted.Render("Adding " + provider.AgyTUIPackage + ", which Antigravity is signed in to through…"))
+		if err := agyTUI.add(ctx); err != nil {
+			return fmt.Errorf("adding %s: %w", provider.AgyTUIPackage, err)
 		}
 	}
-	return agyCLI.login(ctx, provider.AgyCLIID, "")
+	return agyTUI.login(ctx, provider.AgyTUIID, "")
 }
 
 // addAccount signs in to one more subscription in the browser, the way the
@@ -1398,25 +1399,35 @@ func switchOnlyCmd(args []string) error {
 	return nil
 }
 
-// autoSwitchCmd is `magpie accounts auto-switch agy-cli [on|off]`: with
-// switch-only on, magpie signs agy in to the next Antigravity CLI account
-// with room by itself when the one it is on runs low (#1908). Off, the
-// default, agy's account changes only when the user picks one. With no on
-// or off it says which it is.
+// autoSwitchCmd is `magpie accounts auto-switch <codex|claude|agy-cli>
+// [on|off]`: with switch-only on, magpie signs the agent in to the next
+// account with room by itself when the one it is on runs low. Off, the
+// agent's account changes only when the user picks one. agy's is off by
+// default (#1908); Codex's and Claude Code's are on till turned off
+// (#8542, xiaoyumuxi on Discord). With no on or off it says which it is.
 func autoSwitchCmd(args []string) error {
-	const usage = "usage: magpie accounts auto-switch agy-cli [on|off]"
-	if len(args) < 1 || len(args) > 2 || strings.ToLower(args[0]) != "agy-cli" {
+	const usage = "usage: magpie accounts auto-switch <codex|claude|agy-cli> [on|off]"
+	if len(args) < 1 || len(args) > 2 {
 		return fmt.Errorf("%s", usage)
 	}
+	id := strings.ToLower(args[0])
+	if id != "codex" && id != "claude" && id != "agy-cli" {
+		return fmt.Errorf("%s", usage)
+	}
+	name := map[string]string{"codex": "Codex", "claude": "Claude Code", "agy-cli": "agy"}[id]
 	if len(args) == 1 {
-		p, err := provider.Find("agy-cli")
+		p, err := provider.Find(id)
 		switch {
 		case err != nil:
 			return err
-		case p.AutoSwitch && p.SwitchOnly:
+		case !p.SwitchOnly && id != "agy-cli":
+			fmt.Printf("off · magpie switches %s's sign-in by itself only with switch-only on (magpie accounts switch-only %s on)\n", name, id)
+		case p.AutoSwitchOn() && p.SwitchOnly && id == "agy-cli":
 			fmt.Println("on · when the account agy is on runs low, magpie signs agy in to the next account with room, once agy and the Antigravity app have quit")
+		case p.AutoSwitchOn() && p.SwitchOnly:
+			fmt.Printf("on · when the account %s is on runs low, magpie signs it in to the next account with room\n", name)
 		default:
-			fmt.Println("off · agy's account changes only when you pick one (magpie accounts switch agy-cli <email>)")
+			fmt.Printf("off · %s's account changes only when you pick one (magpie accounts switch %s <email>)\n", name, id)
 		}
 		return nil
 	}
@@ -1428,13 +1439,16 @@ func autoSwitchCmd(args []string) error {
 	default:
 		return fmt.Errorf("%s", usage)
 	}
-	if err := provider.SetAutoSwitch("agy-cli", on); err != nil {
+	if err := provider.SetAutoSwitch(id, on); err != nil {
 		return err
 	}
-	if on {
+	switch {
+	case on && id == "agy-cli":
 		fmt.Println(green.Render("✓"), "when the account agy is on runs low, magpie signs agy in to the next Antigravity CLI account with room; while agy or the Antigravity app runs, it waits until they have quit")
-	} else {
-		fmt.Println(green.Render("✓"), "agy's account changes only when you pick one (magpie accounts switch agy-cli <email>)")
+	case on:
+		fmt.Println(green.Render("✓"), "when the account "+name+" is on runs low, magpie signs it in to the next account with room")
+	default:
+		fmt.Println(green.Render("✓"), name+"'s account changes only when you pick one (magpie accounts switch "+id+" <email>)")
 	}
 	return nil
 }

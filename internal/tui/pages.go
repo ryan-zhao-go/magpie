@@ -541,6 +541,10 @@ func refetchCmd(id string) tea.Cmd {
 		defer cancel()
 		before, had := p.ListedIDs()
 		ms, dropped, err := p.Refetch(ctx)
+		if h := provider.RemoteReachHint(*p, err); h != "" {
+			// a Remote magpie not connected to: what to check there
+			return flashMsg{text: p.Name + ": " + trf("no model list · %s · m asks again", h)}
+		}
 		if err != nil {
 			return flashMsg{text: p.Name + ": " + fetchNote(err)}
 		}
@@ -974,6 +978,11 @@ func addCmd(p provider.Provider) tea.Cmd {
 		if err != nil && saved.DecideOnly() {
 			// a System One API: its list isn't what it is for
 			return flashMsg{text: text, ok: true}
+		}
+		if h := provider.RemoteReachHint(*saved, err); h != "" {
+			// a Remote magpie not connected to: what to check on its
+			// computer, not Go's words cut short (remote_reach.go)
+			return flashMsg{text: text + " · " + h}
 		}
 		if err != nil {
 			return flashMsg{text: text + " · " + fetchNote(err)}
@@ -1864,7 +1873,11 @@ func quotaCell(w provider.QuotaWindow, left bool, now time.Time) string {
 		pct = c + " · " + pct
 	}
 	c := sMuted.Render(w.Name) + " " + fill.Render(strings.Repeat("█", on)) + sFaint.Render(strings.Repeat("░", cells-on)) + " " + sText.Render(pct)
-	if w.Text {
+	if w.Balance != nil {
+		// a wallet tells what is left, never a share (#3950): its used 0
+		// read "0% used" (#9605)
+		c = sMuted.Render(w.Name) + " " + sText.Render(provider.WalletText(*w.Balance, w.Unit, w.BalanceText))
+	} else if w.Text {
 		// a row of text alone: no meter, no share to tell
 		c = sMuted.Render(w.Name) + " " + sText.Render(w.Display)
 	}

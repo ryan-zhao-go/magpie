@@ -565,6 +565,10 @@ const (
 	// asked again with the request's images described (refuseSight), or
 	// with a tool's or an earlier turn's omitted, or the next is asked
 	failSight = "sight"
+	// failToolImages: the model turned away an image in a tool's output
+	// (toolImageRefused), and is asked again with the tool's images in a
+	// user turn after it (refuseToolImages)
+	failToolImages = "toolimages"
 	// failUpdate: the upstream turned away the configuration_update items
 	// a changed effort went as (#617), and the request is sent again
 	// without them
@@ -2158,7 +2162,10 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			d, r.By, r.Failures, guessed = creditBackoff(id, header, body, now)
 		}
 	case failQuota:
-		if c.onCredits() {
+		// a plugin's account refused so again once that moment is over
+		// (creditsRefusedAgain) rests as one with no credits, below
+		again := c.creditsRefusedAgain(now)
+		if c.onCredits() && !again {
 			// a Codex account that holds credits refused as out of its
 			// allowance: at the moment a window is used up ChatGPT may
 			// turn a turn away before it spends the credits, and the next
@@ -2168,6 +2175,12 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			// after a moment instead, and the reading asked for again
 			// below tells whether it still holds them
 			d, r.By = fallbackCooldown, "credits"
+			if t := c.creditsStanding(now); !t.IsZero() {
+				// a plugin's account asked while that moment stands (the
+				// last one left) keeps its end: moved on by each
+				// refusal, it would never be over (creditsRefusedAgain)
+				d = t.Sub(now)
+			}
 			break
 		}
 		// out of quota is out until the quota comes back: when the refusal
@@ -2194,6 +2207,8 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		} else if w := resetsNoted(header, now); w > 0 {
 			d, r.By = w, "resets"
 		} else if t := c.full(now); !t.IsZero() {
+			d, r.By = t.Sub(now), "window"
+		} else if t := c.creditsWindow(again, now); !t.IsZero() {
 			d, r.By = t.Sub(now), "window"
 		} else if w := retryAfter(header, now); w > 0 && (w < longestWait || own <= w) {
 			// a "try again in" cut to the longest wait asked for longer
@@ -2830,21 +2845,33 @@ func restOverload(c candidate, header http.Header, now time.Time) (time.Duration
 	prev, resting := restOf(id)
 	routed.Lock()
 	run := routed.overloads[id]
+	overloadStep(&run, resting && prev.By == "overloaded", now)
+	routed.overloads[id] = run
+	routed.Unlock()
+	return overloadRestFor(run, header, now), "overloaded", run.n
+}
+
+// overloadStep moves run, a model's overloads in a row on one account,
+// on by an overload at now: a new spell after overloadForget, the same
+// step while it still rests for one (resting), one step up otherwise.
+func overloadStep(run *slowRun, resting bool, now time.Time) {
 	if now.Sub(run.at) >= overloadForget {
 		run.n = 0
 	}
-	if !resting || prev.By != "overloaded" || run.n == 0 {
+	if !resting || run.n == 0 {
 		run.n++
 	}
 	run.at = now
-	routed.overloads[id] = run
-	routed.Unlock()
+}
+
+// overloadRestFor is how long run's step rests the model (restOverload).
+func overloadRestFor(run slowRun, header http.Header, now time.Time) time.Duration {
 	d := min(overloadRest()<<min(run.n-1, 10), 20*overloadRest())
 	d = time.Duration(float64(d) * overloadJitter())
 	if w := retryAfter(header, now); w > d {
 		d = min(w, overloadRestMost)
 	}
-	return d, "overloaded", run.n
+	return d
 }
 
 // overloadRest is the first rest of a model its vendor said is
@@ -2989,9 +3016,80 @@ func (c candidate) onCredits() bool {
 // again at once: a Codex account on its credits (onCredits) that the
 // vendor said is out of its allowance. At the moment a window is used
 // up ChatGPT may refuse the turn before it goes on to the credits; the
-// next request is answered on them.
+// next request is answered on them. A plugin's account held past that
+// moment (creditsHeld) is not.
 func creditsAgain(c candidate, status int, body []byte) bool {
-	return status == http.StatusTooManyRequests && failure(status, body) == failQuota && c.onCredits()
+	return status == http.StatusTooManyRequests && failure(status, body) == failQuota && c.onCredits() && !c.creditsHeld(time.Now())
+}
+
+// creditsRefusedAgain: c is a plugin's account on its credits (onCredits)
+// refused out of quota once more after the moment's rest the last such
+// refusal took ("credits") is over, with no answer between (clearRest
+// drops that rest's note). ChatGPT answers the next turn on the credits;
+// a plugin's vendor may keep refusing till the window renews, with
+// credits held: the user turned its auto-deduct off, or the credits
+// don't pay for the model (#9534). Asked every minute, it was refused
+// every minute till then. Read under the rest's id, the model's for a
+// refusal that names it, as for the account's.
+func (c candidate) creditsRefusedAgain(now time.Time) bool {
+	if c.p.Account == nil || !strings.HasPrefix(c.p.Account.UsageAgent(), "plugin:") || !c.onCredits() {
+		return false
+	}
+	restingUntil.Lock()
+	defer restingUntil.Unlock()
+	for _, id := range []string{c.restKey(), c.restID()} {
+		r, ok := restingUntil.note[id]
+		until, had := restingUntil.m[id]
+		if ok && had && r.Why == failQuota && r.By == "credits" && !now.Before(until) {
+			return true
+		}
+	}
+	return false
+}
+
+// creditsStanding is when the moment's rest ("credits") of c, a plugin's
+// account, ends while it still stands; zero otherwise.
+func (c candidate) creditsStanding(now time.Time) time.Time {
+	if c.p.Account == nil || !strings.HasPrefix(c.p.Account.UsageAgent(), "plugin:") {
+		return time.Time{}
+	}
+	restingUntil.Lock()
+	defer restingUntil.Unlock()
+	for _, id := range []string{c.restKey(), c.restID()} {
+		r, ok := restingUntil.note[id]
+		if until, had := restingUntil.m[id]; ok && had && r.Why == failQuota && r.By == "credits" && now.Before(until) {
+			return until
+		}
+	}
+	return time.Time{}
+}
+
+// creditsWindow is, for a plugin's account refused on its credits again
+// (creditsRefusedAgain, again), when the window its last reading has
+// used up for the model renews, read as for an account with no credits:
+// full is zero for one on them. Zero otherwise.
+func (c candidate) creditsWindow(again bool, now time.Time) time.Time {
+	if !again {
+		return time.Time{}
+	}
+	a, _ := c.allowance()
+	return a.Full(c.windowsModel(), provider.SpentShareOf(c.p.Routing), now)
+}
+
+// creditsHeld: c is a plugin's account on its credits resting out of
+// quota for longer than a moment (creditsRefusedAgain's rest): asked all
+// the same, as the last one left, its refusal is not asked again at once
+// (creditsAgain), as the vendor refuses it till then.
+func (c candidate) creditsHeld(now time.Time) bool {
+	if c.p.Account == nil || !strings.HasPrefix(c.p.Account.UsageAgent(), "plugin:") {
+		return false
+	}
+	for _, id := range []string{c.restKey(), c.restID()} {
+		if r, ok := restOf(id); ok && r.Why == failQuota && r.By != "credits" && now.Before(r.Until) {
+			return true
+		}
+	}
+	return false
 }
 
 // spendsCredits is onCredits for the account of p, whose allowance is a:

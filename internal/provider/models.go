@@ -33,22 +33,33 @@ const manyModels = 24
 // from the vendor itself when there is one, over the models.dev catalog (or,
 // for an account, whatever the agent's own sign-in can see).
 func (p Provider) Available() []catalog.Model {
+	availableBuilt.Add(1)
 	if p.DecideOnly() {
 		return p.decideModels()
 	}
 	// by the ids the user lists them by (SetModelID)
 	ms := p.ids().list(p.available())
 	if p.Decides() {
-		// a gateway's Jev among its chat models, with its window and input
-		ms = slices.Clone(ms)
+		// a gateway's Jev among its chat models, with its window and input,
+		// in a copy made only when there is one: the whole list was
+		// copied for each provider that decides, a Jev among it or not
+		cloned := false
+		isDecision := p.decisionTest()
 		for i, m := range ms {
-			if p.isDecision(m) && !p.ChatsToo(m.ID) {
+			if isDecision(m) && !p.ChatsToo(m.ID) {
+				if !cloned {
+					ms, cloned = slices.Clone(ms), true
+				}
 				ms[i] = withDecideFacts([]catalog.Model{m})[0]
 			}
 		}
 	}
 	return ms
 }
+
+// availableBuilt counts the lists Available built, for the test that a
+// minute's looks at the catalog build each provider's once.
+var availableBuilt atomic.Int64
 
 func (p Provider) available() []catalog.Model {
 	// an OpenCode Go key's list with Zen's free models, which OpenCode
@@ -288,7 +299,9 @@ func (p Provider) live() ([]catalog.Model, time.Time, bool) {
 		at time.Time
 		ok bool
 	}
-	l := heldOf("fetched:"+p.ID, func() live { ms, at, ok := catalog.Live(p.ID); return live{ms, at, ok} })
+	// the list read, not a copy: every caller only reads it, as one held
+	// is shared by a request's callers anyway
+	l := heldOf("fetched:"+p.ID, func() live { ms, at, ok := catalog.LiveShared(p.ID); return live{ms, at, ok} })
 	return l.ms, l.at, l.ok
 }
 
@@ -836,7 +849,7 @@ func fetchNewGo(timeout time.Duration) {
 		run(func() { fetchNew(timeout, true) })
 		return
 	}
-	ps := All()
+	ps := sharedAll()
 	due, _ := newDueWaiting(ps, true)
 	relist := pluginListDue(ps)
 	if len(due) == 0 && !relist {
@@ -894,7 +907,7 @@ func fetchNew(timeout time.Duration, patient bool) (missing bool) {
 
 // fetchNewHeld is FetchNew with newFetches held.
 func fetchNewHeld(ctx context.Context, timeout time.Duration, patient bool) (missing bool) {
-	due, skipped := newDueWaiting(All(), patient)
+	due, skipped := newDueWaiting(sharedAll(), patient)
 	if fetchDue(ctx, due, timeout) {
 		missing = true
 	}
@@ -940,7 +953,7 @@ func waitPluginLists(ctx context.Context, timeout time.Duration) bool {
 func PluginListsComing() bool {
 	// first: All may ask Cached, which begins the listing when none is
 	// under way
-	return pluginListDue(All()) && plugin.Relisting()
+	return pluginListDue(sharedAll()) && plugin.Relisting()
 }
 
 // newFetch is a provider FetchNew asks for its list, and whether for its
@@ -954,7 +967,11 @@ type newFetch struct {
 // skipped as they failed less than newFetchRetry ago; newFetches held.
 func newDue(ps []Provider) (due, skipped []newFetch) { return newDueWaiting(ps, false) }
 
-// newDueWaiting is newDue, an account that failed left newFetchWait.
+// newDueWaiting is newDue, an account that failed left newFetchWait. ps
+// may be sharedAll's, only read: a due one is fetched from a copy of its
+// own (clone), and every other is passed over uncopied. All copied every
+// provider, each model list, key and header, for the minute's look that
+// fetches none (~1.3 MB a look on an idle magpie with its accounts).
 func newDueWaiting(ps []Provider, patient bool) (due, skipped []newFetch) {
 	for _, p := range ps {
 		// a list of decision models fetched before magpie kept their
@@ -981,7 +998,7 @@ func newDueWaiting(ps []Provider, patient bool) (due, skipped []newFetch) {
 			skipped = append(skipped, newFetch{p, decide})
 			continue
 		}
-		due = append(due, newFetch{p, decide})
+		due = append(due, newFetch{p.clone(), decide})
 	}
 	return due, skipped
 }
@@ -2474,15 +2491,7 @@ func (p Provider) FreeModel(model string) bool {
 	if p.CountFree {
 		return true
 	}
-	for _, m := range p.Available() {
-		if strings.EqualFold(m.ID, model) {
-			if m.Free {
-				return true
-			}
-			break
-		}
-	}
-	return p.listedAtZero(model)
+	return p.keptFree()[strings.ToLower(model)] || p.listedAtZero(model)
 }
 
 // listedAtZero is FreeModel's word for a model the vendor's list doesn't
@@ -2502,19 +2511,69 @@ func (p Provider) FreeModels() func(model string) bool {
 	var free map[string]bool
 	return func(model string) bool {
 		if free == nil {
-			// the first of an id, as FreeModel's loop finds it
-			ms := p.Available()
-			free = make(map[string]bool, len(ms))
-			for _, m := range ms {
-				id := strings.ToLower(m.ID)
-				if _, ok := free[id]; !ok {
-					free[id] = m.Free
-				}
-			}
+			free = p.keptFree()
 		}
 		return free[strings.ToLower(model)] || p.listedAtZero(model)
 	}
 }
+
+// keptAvailable is Available, kept across requests with the catalog
+// (keptOf) for p as All gives it. The catalog's entries, the providers
+// each model is listed by (listedBy), each model's free word (keptFree)
+// and AutoVision's pick (KeptExposed) are each kept for the minute, but
+// each built every provider's whole list again for itself: four builds
+// of every list a minute, ~60 MB of a live magpie's 452 MB in 5 minutes.
+// What it gives is shared, so read only; a provider All doesn't give (an
+// editor's draft) asks Available.
+func (p Provider) keptAvailable() []catalog.Model {
+	return keptOf(p.keptKey("available"), func() []catalog.Model {
+		return slices.Clip(p.Available())
+	})
+}
+
+// KeptExposed is Exposed of keptAvailable, for a provider All gave: what
+// it gives is shared, so read only.
+func (p Provider) KeptExposed() []catalog.Model {
+	if p.ServesNone() || p.waitsForPicks() {
+		return nil
+	}
+	return slices.Clip(p.ExposedOf(p.keptAvailable()))
+}
+
+// keptKey is the key of what kind is kept of p (keptOf): its id, key and
+// address, and an account's by who is signed in where.
+func (p Provider) keptKey(kind string) string {
+	key := kind + "\x00" + p.ID + "\x00" + p.Key + "\x00" + p.Chat + "\x00" + p.Responses + "\x00" + p.Anthropic + "\x00" + p.Gemini
+	if a := p.Account; a != nil {
+		key += "\x00" + a.Agent + "\x00" + a.User + "\x00" + a.Plan + "\x00" + a.Home + "\x00" + a.pluginKey
+	}
+	return key
+}
+
+// keptFree is each of p's models' free word by its lowercased id, the
+// first of an id as FreeModel's loop finds it, kept across requests with
+// the catalog (keptOf) for p as the catalog gives it: a load of the
+// Routing page built p's whole list for it twice, for its groups and
+// for their savings (/api/groups/savings), and again on the next load.
+// What it gives is shared, so read only.
+func (p Provider) keptFree() map[string]bool {
+	return keptOf(p.keptKey("free"), func() map[string]bool {
+		freeBuilt.Add(1)
+		ms := p.keptAvailable()
+		free := make(map[string]bool, len(ms))
+		for _, m := range ms {
+			id := strings.ToLower(m.ID)
+			if _, ok := free[id]; !ok {
+				free[id] = m.Free
+			}
+		}
+		return free
+	})
+}
+
+// freeBuilt counts the free words keptFree built from a provider's whole
+// list, for a test that counts them.
+var freeBuilt atomic.Int64
 
 // PricedFree says model is listed at $0 on p (ListPrice) on every count
 // and at every size: a free model a catalog prices at 0 there, as
@@ -3461,14 +3520,17 @@ func BaseKeyPriceIn(s settings.Settings, providerID, keyID, model string) (catal
 // BaseCallPriceIn is BaseKeyPriceIn for a call that went out on the API
 // endpoint (EndpointCalled), at that API's own price rate when it has one
 // and the key none the user typed (atCallRate, @iXerol on X). An empty
-// endpoint is BaseKeyPriceIn.
+// endpoint is BaseKeyPriceIn. A key billed at its read rate has its
+// group's peak hours among the windows (#7286), for RateAt to read each
+// record's time against on the relay's clock.
 func BaseCallPriceIn(s settings.Settings, providerID, keyID string, endpoint Protocol, model string) (catalog.Price, bool, []RateWindow) {
 	p, known := byIDOrWas(providerID)
 	if !known {
 		p = Provider{ID: providerID}
 	}
-	pr, ok := priceOf(s, p.atCallRate(keyID, endpoint), known, model, time.Time{})
-	return pr, ok, p.RateWindowsForModel(model)
+	q := p.atCallRate(keyID, endpoint)
+	pr, ok := priceOf(s, q, known, model, time.Time{})
+	return pr, ok, q.pricedWindows(s, model)
 }
 
 // UserBasePriceIn is BasePriceIn without the catalogs' word: the price the
@@ -3500,7 +3562,7 @@ func UserBasePriceIn(s settings.Settings, providerID, model string) (catalog.Pri
 func priceOf(s settings.Settings, p Provider, known bool, model string, at time.Time) (catalog.Price, bool) {
 	pr, ok := tariffOf(s, p, known, model)
 	if ok && !at.IsZero() {
-		if w := p.RateAtModel(model, at); w > 0 && w != 1 {
+		if w := RateAt(p.pricedWindows(s, model), at); w > 0 && w != 1 {
 			pr = pr.Times(w)
 		}
 	}
@@ -4468,11 +4530,12 @@ func entriesOf(of func(Provider) bool, off func(pid, model string) bool) []Entry
 		if !of(p) || p.DecideOnly() { // a dedicated decision API only routes
 			continue
 		}
-		for _, m := range p.Exposed() {
+		isDecision := p.decisionTest()
+		for _, m := range p.KeptExposed() {
 			if off(p.ID, m.ID) { // the user turned it off (#1867)
 				continue
 			}
-			if (!p.isDecision(m) || p.ChatsToo(m.ID)) && !gone[p.ID+"/"+m.ID] {
+			if (!isDecision(m) || p.ChatsToo(m.ID)) && !gone[p.ID+"/"+m.ID] {
 				out = append(out, sharedEntry(&p, m, s))
 			}
 		}
@@ -4690,6 +4753,28 @@ func entryIn(entries []Entry, id string) (Entry, bool) {
 // provider's, served by none while it takes no request (resolveIn).
 // A group's id resolves to its first member.
 func Resolve(id string) (Provider, string, bool) {
+	return ownResolved(resolveRef(id))
+}
+
+// ownResolved is a resolved provider as Resolve and resolveIn give it: one
+// of the user's own providers (All's) a copy of its own, the caller's to
+// change; an entry's as the entry holds it.
+func ownResolved(p *Provider, model string, own, ok bool) (Provider, string, bool) {
+	switch {
+	case !ok:
+		return Provider{}, "", false
+	case own:
+		return p.clone(), model, true
+	}
+	return *p, model, true
+}
+
+// resolveRef is Resolve without its copy, only for reading: own says p is
+// one of the providers the request holds (sharedAll's), which Resolve
+// copies. IsDecider asked it of each member of each group on every load
+// of the Routing page, and the copy of the provider's keys, headers and
+// maps was all it allocated.
+func resolveRef(id string) (p *Provider, model string, own, ok bool) {
 	// Claude Code's mark for a model with a 1M window; it drops it before
 	// asking, but a value in its settings still has it
 	id = ThroughSelf(strings.TrimSuffix(strings.TrimSpace(id), "[1m]"))
@@ -4699,30 +4784,35 @@ func Resolve(id string) (Provider, string, bool) {
 		// poll, every 15s)
 		entries := providerEntries()
 		if e, ok := entryIn(groupEntries(entries), id); ok {
-			return *e.Provider, e.Model, true
+			return e.Provider, e.Model, false, true
 		}
 		if e, ok := entryIn(Catalog(), id); ok {
-			return *e.Provider, e.Model, true
+			return e.Provider, e.Model, false, true
 		}
 		// a group renamed from it (Former) answers for it, as routing does
 		if gid, ok := GroupIDOf(id); ok {
 			if g, ok := routedGroupOf(sharedGroupsIn(entries), gid); ok && g.ID != gid {
 				if e, ok := entryIn(groupEntries(entries), "group/"+g.ID); ok {
-					return *e.Provider, e.Model, true
+					return e.Provider, e.Model, false, true
 				}
 			}
 		}
-		return Provider{}, "", false
+		return nil, "", false, false
 	}
-	return resolveIn(providerEntries(), id)
+	return resolveInRef(providerEntries(), id)
 }
 
 func resolveIn(entries []Entry, id string) (Provider, string, bool) {
+	return ownResolved(resolveInRef(entries, id))
+}
+
+// resolveInRef is resolveIn without its copy (resolveRef's).
+func resolveInRef(entries []Entry, id string) (p *Provider, model string, own, ok bool) {
 	// by index: an Entry, its Provider in it, is large, and a copy of each
 	// one looked past was most of a group's members resolved (membersIn)
 	for i := range entries {
 		if e := &entries[i]; e.ID == id {
-			return *e.Provider, e.Model, true
+			return e.Provider, e.Model, false, true
 		}
 	}
 	if pid, model, ok := strings.Cut(id, "/"); ok {
@@ -4730,7 +4820,7 @@ func resolveIn(entries []Entry, id string) (Provider, string, bool) {
 		// model not listed lands here
 		if p := lookIn(sharedAll(), pid); p != nil {
 			if p.On() && !p.ServesNone() {
-				return p.clone(), model, true
+				return p, model, true, true
 			}
 			// it names one of the user's providers, which takes no
 			// request now: that provider's model, served by none. Read
@@ -4741,28 +4831,29 @@ func resolveIn(entries []Entry, id string) (Provider, string, bool) {
 			// so off it is no other vendor's either; an id whose first
 			// part names no provider of the user's is still looked up
 			// whole below.
-			return Provider{}, "", false
+			return nil, "", false, false
 		}
 	}
 	for i := range entries {
 		if e := &entries[i]; e.Model == id {
-			return *e.Provider, e.Model, true // the first that serves it
+			return e.Provider, e.Model, false, true // the first that serves it
 		}
 	}
 	// not exposed, but some provider lists it
-	var found []Provider
+	var found *Provider
+	n := 0
 	// kept across requests, as the catalog is: built again for each model
 	// value no entry has (an agent's bare "gpt-5.5"), every provider's whole
 	// list was 835 MB of a live magpie's 33 GB in 53 minutes
 	for _, p := range heldOf("listed", func() map[string][]*Provider { return keptOf("listed", listedBy) })[id] {
 		if !p.OnlyDecides(id) {
-			found = append(found, *p)
+			found, n = p, n+1
 		}
 	}
-	if len(found) == 1 {
-		return found[0], id, true
+	if n == 1 {
+		return found, id, false, true
 	}
-	return Provider{}, "", false
+	return nil, "", false, false
 }
 
 // listedBy is the providers on that list each model, in order, each once.
@@ -4775,7 +4866,7 @@ func listedBy() map[string][]*Provider {
 			continue
 		}
 		pp := &p
-		avail := p.Available()
+		avail := p.keptAvailable()
 		for _, m := range avail {
 			if l := out[m.ID]; len(l) == 0 || l[len(l)-1] != pp { // each once
 				out[m.ID] = append(l, pp)

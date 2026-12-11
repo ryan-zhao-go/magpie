@@ -821,7 +821,8 @@ type Settings struct {
 	// VisionEffort is how hard the Image recognition model thinks as it
 	// reads an image (MOMO on Discord): a level of catalog.EffortRank,
 	// fitted to the model's own levels when it is asked, or empty for
-	// magpie's choice, the least the model has (gateway.visionEffort).
+	// magpie's choice, thinking off, or the least the model has where it
+	// can't go without (gateway.askVisionWith).
 	VisionEffort string `json:"visionEffort,omitempty"`
 	// Translate is the model the Plugins page's and the Library's listings
 	// are translated into the window's language with (Timzevk on X): a
@@ -1266,6 +1267,12 @@ type Settings struct {
 	// what OpenAI does with its own models, 272K though they can take
 	// more, and Anthropic with its, 200K unless a [1m] one is picked.
 	FullContext bool `json:"fullContext,omitempty"`
+	// DefaultWindow, with FullContext, tells each model the window its
+	// list gives by default (Entry.Context: GPT-6.2 Astra's 272K), not the
+	// most it takes (Entry.MaxContext, 872K), with no working window over
+	// it either: Long conversations' Default window (Mahiro on Discord,
+	// between Compact at 272K and Full window). See FullWindowChosen.
+	DefaultWindow bool `json:"defaultWindow,omitempty"`
 	// DesktopLongest has Claude Desktop list a model of 1M tokens or more
 	// once, as its 1M entry (its id with Claude Code's "[1m]"), instead of
 	// twice (#1272): Desktop adds a "1M context window" entry beside any
@@ -1470,6 +1477,17 @@ type Settings struct {
 	// name, and routing, keys, caps and budgets go on by it. A pair taken
 	// out counts the client on its own again, the history with it.
 	ClientAgents map[string]string `json:"clientAgents,omitempty"`
+	// ClientLooks are the names and icons the user gave clients magpie
+	// doesn't know, on the Requests page's details (TJHHHH on Discord: an
+	// Edge extension and an app calling the gateway both showed as
+	// "other"): keyed by the client's name as the ledger records it
+	// ("extension-bpoadfkc", "MyNotes", "localhost:5173"), as written. The
+	// Usage, Requests, Sessions and Routing pages draw the client by them;
+	// the ledger, routing, keys and caps go on by the client's own name.
+	// An agent magpie knows is never named by them. Kept on this computer
+	// (KeepOwn): an extension's id and a page's port are this computer's,
+	// and so is the picture an icon points at.
+	ClientLooks map[string]ClientLook `json:"clientLooks,omitempty"`
 	// UsageCleared are the user's clears of the Usage page's figures
 	// (CrazyMouse_TT on X: a local model benchmarked again from nothing),
 	// each the calls up to its time, of one provider's model or of
@@ -2255,10 +2273,12 @@ func (s Settings) Working(n int) int {
 }
 
 // AgentCompact is one agent's Long conversations: Full its FullContext,
-// At its CompactAt (0 is WorkingWindow).
+// Default its DefaultWindow (with Full), At its CompactAt (0 is
+// WorkingWindow).
 type AgentCompact struct {
-	At   int  `json:"at,omitempty"`
-	Full bool `json:"full,omitempty"`
+	At      int  `json:"at,omitempty"`
+	Full    bool `json:"full,omitempty"`
+	Default bool `json:"default,omitempty"`
 }
 
 // CompactAgents are the agents whose configs magpie writes a compaction
@@ -2310,7 +2330,7 @@ func AtPercent(n, p int) int {
 // same 85% of its own and is told the same way.
 func (s Settings) ForAgent(kind string) Settings {
 	if c, ok := s.AgentCompacts[kind]; ok {
-		s.CompactAt, s.FullContext = c.At, c.Full
+		s.CompactAt, s.FullContext, s.DefaultWindow = c.At, c.Full, c.Full && c.Default
 	} else if (kind == "grok" || kind == "kigi") && s.CompactAt == 0 {
 		s.FullContext = true
 	}
@@ -2325,6 +2345,27 @@ func (s Settings) ForAgent(kind string) Settings {
 func (s Settings) GrokOwnCompact() bool {
 	_, own := s.AgentCompacts["grok"]
 	return !own && s.CompactAt == 0 && !s.FullContext
+}
+
+// FullWindowChosen says the user turned Full window on for the agent whose
+// lists go by kind (Agent.ListsFor): its own Long conversations, else the
+// one for every agent. Only the agents Full window speaks to count: Codex,
+// Claude Code and Claude Desktop's Code tab, which runs Claude Code under
+// Claude Code's, Grok Build and Kigi. Grok Build and Kigi running to the
+// whole window by magpie's default (ForAgent) is not the user's choice,
+// and neither is Default window (DefaultWindow): each model's own.
+func (s Settings) FullWindowChosen(kind string) bool {
+	switch kind {
+	case "claude-desktop":
+		kind = "claude"
+	case "codex", "claude", "grok", "kigi":
+	default:
+		return false
+	}
+	if c, own := s.AgentCompacts[kind]; own {
+		return c.Full && !c.Default
+	}
+	return s.FullContext && !s.DefaultWindow
 }
 
 // Compact is where a conversation on a longer window is compacted when
@@ -2348,7 +2389,8 @@ func (s Settings) Compact() int {
 // address Claude Desktop is pointed at (DesktopGateway), what
 // its MCP router says of itself, what this magpie is called (Name), the Dock, whether a plain open shows the window (OpenInTray), gateway mode, whether WSL is
 // looked in, whether agents' sign-ins are read, when allowances are read, the terminal app a session resumes
-// in, the quick panel's shortcut, whether the local masking model is on
+// in, the quick panel's shortcut, the names and icons given to clients
+// (ClientLooks), whether the local masking model is on
 // (it is downloaded on this computer alone), how many Claude Code processes may run (its memory),
 // whether every agent's telemetry is off (in this computer's files),
 // and what the menu bar or tray shows beside magpie's icon (yoooo on
@@ -2391,6 +2433,7 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.ClaudeRunsMost = cur.ClaudeRunsMost
 	s.RequestArchiveLocal, s.RequestArchiveLocalMB = cur.RequestArchiveLocal, cur.RequestArchiveLocalMB
 	s.AgentsHere = cur.AgentsHere
+	s.ClientLooks = cur.ClientLooks // the clients' words and icons are this computer's
 	// the agents' telemetry is in this computer's files, turned off by
 	// this computer's switch
 	s.AgentTelemetryOff = cur.AgentTelemetryOff
@@ -3602,6 +3645,7 @@ func saveOwn(s Settings, recording, reads bool) error {
 	s.UsageCardsHidden = ids(s.UsageCardsHidden)
 	s.UsageWindowsHidden = ids(s.UsageWindowsHidden)
 	s.ClientAgents = clientAgents(s.ClientAgents)
+	s.ClientLooks = clientLooks(s.ClientLooks)
 	s.UsageBound = usageBound(s.UsageBound)
 	s.UsageCleared = usageCleared(s.UsageCleared)
 	s.TrayUsages = ids(s.TrayUsages)
@@ -3951,6 +3995,33 @@ func trayWindows(m map[string][]string) map[string][]string {
 	return out
 }
 
+// ClientLook is a name and an icon the user gave a client (ClientLooks).
+// Icon is a picture magpie keeps ("file:…", provider.StoreIcon), a
+// built-in icon's name, or "" for the generic one.
+type ClientLook struct {
+	Name string `json:"name"`
+	Icon string `json:"icon,omitempty"`
+}
+
+// clientLooks is ClientLooks as kept: the clients' names and the names
+// given trimmed, one with an empty client or name left out.
+func clientLooks(m map[string]ClientLook) map[string]ClientLook {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]ClientLook, len(m))
+	for k, v := range m {
+		k, v.Name, v.Icon = strings.TrimSpace(k), strings.TrimSpace(v.Name), strings.TrimSpace(v.Icon)
+		if k != "" && v.Name != "" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // clientAgents is ClientAgents as kept: the clients' names lower-cased and
 // trimmed, an empty name or agent left out.
 func clientAgents(m map[string]string) map[string]string {
@@ -4107,6 +4178,34 @@ func ClientAgentsNow() map[string]string {
 		// what load makes of a file that doesn't parse (its last good
 		// generation), not none
 		return clientAgents(load().ClientAgents)
+	}
+	return m
+}
+
+// ClientLooksNow is Load().ClientLooks, parsed again only once the file
+// changed: every read of the Usage, Requests and Sessions pages asks.
+func ClientLooksNow() map[string]ClientLook {
+	fileMu.RLock()
+	defer fileMu.RUnlock()
+	m, err := filememo.Read("settings.clientLooks", Path(), func(b []byte) (map[string]ClientLook, error) {
+		if len(bytes.TrimSpace(b)) == 0 {
+			return nil, nil
+		}
+		var s struct {
+			ClientLooks map[string]ClientLook `json:"clientLooks"`
+		}
+		if err := json.Unmarshal(b, &s); err != nil {
+			return nil, err
+		}
+		return clientLooks(s.ClientLooks), nil
+	})
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		// what load makes of a file that doesn't parse (its last good
+		// generation), not none
+		return clientLooks(load().ClientLooks)
 	}
 	return m
 }
