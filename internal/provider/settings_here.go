@@ -26,12 +26,12 @@ var settingFields = []string{
 	"RefreshEvery", "AutoInclude", "Unlisted", "HiddenDrawers", "HiddenVideomakers", "HiddenAPIModels", "Contexts", "Family",
 	"AccountModels", "AccountModelsAll", "AccountModelsSeen",
 	// on or off
-	"Off",
+	"Off", "OffUntil",
 	// routing
 	"Fallback", "Routing", "Sink", "UseFirst", "NoStandIn", "Affinity", "AgentAccounts",
 	// limits and rests
 	"MaxConcurrency", "MaxAccounts", "AccountConcurrency", "AccountWeights", "QueueLimit", "QueueWait",
-	"FirstToken", "MaxRPM", "MaxSessions", "MaxImages", "QuotaRest", "QuotaResetAt", "RestCap", "LimitRestOff",
+	"FirstToken", "MaxRPM", "MaxSessions", "MaxImages", "QuotaRest", "QuotaResetAt", "RestCap", "LimitRestOff", "LimitRestCap", "RetryInPlaceOff",
 	"AccountCaps", "AccountCapsPermille", "AccountWindowCaps", "AccountWindowCapsPermille", "AccountWindowAmounts", "CapStop", "CapCareful", "KeySpendCaps",
 	"Budgets",
 	// prices and balances

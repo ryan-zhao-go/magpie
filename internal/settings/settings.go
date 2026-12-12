@@ -742,6 +742,14 @@ type Settings struct {
 	// chain of its own waited that long before it moved on. The account
 	// rests as long either way. Unset, the wait goes out as it is.
 	RetryAfterCap *int `json:"retryAfterCap,omitempty"`
+	// KeepHeldAfter is how many seconds a streamed request magpie holds
+	// back (a try that may still fail over, a wait for a slot or the
+	// minute) waits before its agent is sent the stream's 200 and kept
+	// alive with comments (#1421, LoneFireBlossom). Unset or 0 is
+	// magpie's 3s; -1 never sends them early, so a failure always
+	// reaches the agent as a status. Past it a failure reaches the agent
+	// as the stream's error.
+	KeepHeldAfter *int `json:"keepHeldAfter,omitempty"`
 	// NoAccountDiscovery leaves every agent's sign-in unread (#1535,
 	// MaxHaiCom): no credential file, Keychain item or agent CLI is asked
 	// who is signed in, and no subscription is offered; API-key providers
@@ -1644,7 +1652,10 @@ type Settings struct {
 	// than by its own id, for an id no rule of magpie's matches up
 	// (kyzhouxu, #583), and a call to it that no list prices is costed at
 	// that model's maker's price (provider.SamePriceIn, #2344). Absent
-	// leaves it to its id.
+	// leaves it to its id. At a "*/<lower-cased model>" key (AnyProvider)
+	// it is the model one from any provider is priced like, from the Usage
+	// page's Set price… (provider.SetPriceLike): its price only, never its
+	// window, levels or groups.
 	ModelSameAs map[string]string `json:"modelSameAs,omitempty"`
 	// UsageAliases are the model ids the user counts as one in Usage and
 	// Sessions, from an id to the name it is counted under
@@ -2916,12 +2927,19 @@ func Save(s Settings) error {
 
 // ProviderGroup is one of the user's groups on the Providers page: a name,
 // the providers in it by id (one provider is in one group at most), and
-// whether it is folded under its heading.
+// whether it is folded under its heading. Match collects the providers in
+// no group whose name or id it finds (a regular expression, any case:
+// KaCli on Discord), one added later too; the page applies it, and a
+// provider put somewhere by hand stays there: in a group, it is a member
+// of that one, and taken out to no group, it is in Out of every group
+// whose Match finds it.
 type ProviderGroup struct {
 	ID      string   `json:"id"`
 	Name    string   `json:"name"`
 	Members []string `json:"members,omitempty"`
 	Folded  bool     `json:"folded,omitempty"`
+	Match   string   `json:"match,omitempty"`
+	Out     []string `json:"out,omitempty"`
 }
 
 // SessionReads is the user's answer to which agents' session files magpie
