@@ -136,12 +136,9 @@ func planVideomaker(p provider.Provider, model string) bool {
 // OfferedDrawers are of its image models: the video models a list offers to
 // pick from and Automatic picks among. A request that names a hidden one
 // still makes its video (bareVideomaker and videosCreate read Videomakers).
+// One disabled in Settings › Models is left out too (offeredOf).
 func OfferedVideomakers(p provider.Provider) []catalog.Model {
-	ms := Videomakers(p)
-	if len(p.HiddenVideomakers) == 0 {
-		return ms
-	}
-	return slices.DeleteFunc(slices.Clone(ms), func(m catalog.Model) bool { return p.VideomakerHidden(m.ID) })
+	return offeredOf(p, Videomakers(p), p.VideomakerHidden)
 }
 
 // customVideomakers are the video models of a provider set up with a base
@@ -1330,8 +1327,12 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	side.end(p, model, call.Status, err, Usage{})
+	var cost *float64 // by the seconds asked, at the resolution (tmr11235 on X)
+	if err == nil {
+		cost = mediaCost(p, model, start, filmUse(model, f))
+	}
 	appendUsage(r, usage.Record{RouteID: side.id(), Operation: "generate_content", Time: start, Agent: call.Agent, Via: call.Via, Provider: p.ID, Host: p.Where(), Model: model, Requested: call.Model, ProviderAccount: accountOf(p),
-		Millis: call.Millis, Status: call.Status, Session: sessionOf(r.Header)})
+		Millis: call.Millis, Status: call.Status, Session: sessionOf(r.Header), OwnCost: cost})
 	if err != nil {
 		call.Error = err.Error()
 		s.record(call)
