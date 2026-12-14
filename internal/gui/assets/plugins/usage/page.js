@@ -3357,7 +3357,8 @@ function ledShowStatus(to) {
 
 // ---------- model speed ranking ----------
 //
-// Each model's median speed and first-token wait over the period's
+// Each model's median speed, first-token wait and whole request's time
+// (Jiabubu on Discord) over the period's
 // requests (@flying_crp on X: how slow is gpt, really), counted by the
 // ledger with the page (usage.ModelSpeed): failed, canceled and short
 // replies are left out. Sortable by any column; the fastest first.
@@ -3371,6 +3372,7 @@ const LED_SPEED_COLS = [
   { key: "name", label: "Model", dir: 1 },
   { key: "tps", label: "Speed", dir: -1 },
   { key: "ttft_ms", label: "First token", dir: 1 },
+  { key: "ms", label: "Duration", dir: 1 },
   { key: "requests", label: "Requests", dir: -1 },
 ];
 // a provider's row counts its tries, and how many failed or were answered
@@ -3379,6 +3381,7 @@ const LED_PROV_COLS = [
   { key: "name", label: "Model", dir: 1 },
   { key: "tps", label: "Speed", dir: -1 },
   { key: "ttft_ms", label: "First token", dir: 1 },
+  { key: "ms", label: "Duration", dir: 1 },
   { key: "tries", label: "Requests", dir: -1 },
   { key: "fail", label: "Failed", dir: -1 },
   { key: "swapped", label: "Other model", dir: -1 },
@@ -3402,7 +3405,7 @@ function ledSpeedOrder(list) {
   const nm = (x) => (x.name || x.model) + (x.provider_name ? "\u0000" + x.provider_name : "");
   return [...list].sort((a, b) => {
     // a model with nothing measured goes last, whichever way it is sorted
-    if (key === "tps" || key === "ttft_ms") {
+    if (key === "tps" || key === "ttft_ms" || key === "ms") {
       const x = a[key] || 0, y = b[key] || 0;
       if (!x !== !y) return x ? -1 : 1;
       if (x !== y) return dir * (x - y);
@@ -3485,7 +3488,8 @@ function drawLedSpeed(l) {
     }
     tr.append(name,
       el("td", "n" + (x.tps ? "" : " faint"), x.tps ? t("{n} tok/s", { n: ledNum(Math.round(x.tps)) }) : "—"),
-      el("td", "n" + (x.ttft_ms ? "" : " faint"), x.ttft_ms ? ledTook(x.ttft_ms) : "—"));
+      el("td", "n" + (x.ttft_ms ? "" : " faint"), x.ttft_ms ? ledTook(x.ttft_ms) : "—"),
+      el("td", "n" + (x.ms ? "" : " faint"), x.ms ? ledTook(x.ms) : "—"));
     if (!byProv) {
       tr.append(el("td", "n", ledNum(x.requests)));
       body.append(tr);
@@ -4297,10 +4301,14 @@ function ledHScroll() {
 $("#ledWrap").addEventListener("scroll", (e) => ledFollowed(e, () => $("#ledHScroll")), { passive: true });
 $("#ledHScroll").addEventListener("scroll", (e) => ledFollowed(e, () => $("#ledWrap")), { passive: true });
 // a window that changes size redraws the chart at its new width
-// a new width fits the table again, on the next frame, and so do the
-// details' width (--ledw) and the scrollbar: each changes the table's or the
-// wrap's height, which this would be told of in its own call, and WebKit
-// reports that as a ResizeObserver loop (number-units' page error)
+// a new width fits the table again, on the next frame, and so does the
+// scrollbar: each changes the table's or the wrap's height, which this
+// would be told of in its own call, and WebKit reports that as a
+// ResizeObserver loop (number-units' page error). The width it was fit at
+// is data-fit-w, which no style reads: a custom property set on the wrap
+// (--ledw, read by nothing since 98c4b2e81) restyled every row of the table
+// at each step of a window being dragged (Jiabubu on Discord: the page
+// redraws slowly as the window is resized)
 let ledFitW = 0, ledFitFrame = 0;
 new ResizeObserver(() => {
   if (ledFitFrame) return;
@@ -4311,8 +4319,8 @@ new ResizeObserver(() => {
     // again at the width it had fits nothing again (#4064: each fit of a
     // hundred rows restyles them twice and lays them out)
     if (!wrap.clientWidth) return;
-    wrap.style.setProperty("--ledw", wrap.clientWidth + "px");
     if (wrap.clientWidth !== ledFitW) { ledFitW = wrap.clientWidth; ledFit(true); }
+    wrap.dataset.fitW = wrap.clientWidth;
     ledHScroll();
   });
 }).observe($("#ledWrap"));
@@ -4487,11 +4495,20 @@ function ledFit(fresh) {
   const inHead = table.tHead.querySelector("th.in-all");
   const step = (n) => {
     LED_FIT_STEPS.forEach((c, i) => table.classList.toggle(c, i < n));
-    if (inHead) inHead.textContent = t(n ? "In + cache" : "In");
+    const head = t(n ? "In + cache" : "In");
+    if (inHead && inHead.textContent !== head) inHead.textContent = head;
   };
   const w = wrap.clientWidth;
   // out of sight it has no width to fit by: it keeps what it had
   let n = !w || (!fresh && w === ledFitAt) ? ledFitLevel : 0;
+  // each step this table was too wide at, and the width it took there,
+  // which a window's width doesn't change: a new width passes those still
+  // too wide without restyling the hundred rows at each and laying them
+  // out (Jiabubu on Discord: every frame of a window being dragged went
+  // through each step from the first). A table told it grew (ledGrow)
+  // measures them again.
+  const need = !fresh || !table.fitNeed ? (table.fitNeed = []) : table.fitNeed;
+  if (w) while (n < LED_FIT_STEPS.length && need[n] > w + 1) n++;
   step(n);
   // still too wide (#860: a Windows window at 175%, its wider fonts): the
   // price reference line goes too, in the cost's tooltip and the details
@@ -4501,7 +4518,7 @@ function ledFit(fresh) {
   // and two Windows windows a little apart in width showed it on one and
   // not the other (unscientific9 on Discord)
   if (w) {
-    while (n < LED_FIT_STEPS.length && over()) step(++n);
+    while (n < LED_FIT_STEPS.length && over()) { need[n] = wrap.scrollWidth; step(++n); }
     ledFitLevel = n;
     ledFitAt = w;
   }
@@ -4998,7 +5015,6 @@ function renderLedger() {
     table.tBodies[0].append(tr);
   }
   wrap.replaceChildren(table);
-  wrap.style.setProperty("--ledw", wrap.clientWidth + "px");
   ledFit();
   ledHScroll();
   ledGrow.disconnect();
