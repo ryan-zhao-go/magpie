@@ -273,6 +273,10 @@ var cliForRoute = map[string]string{
 	"GET /api/model-price":                 "magpie model price",
 	"POST /api/model-price":                "magpie model price",
 	"GET /api/model-price/models":          "magpie model price <model> like",
+
+	// the Claude subscription's Advanced › Download Claude Code automatically
+	"POST /api/settings/claude-code-download": "magpie claude-code auto",
+	"POST /api/claude-code/remove":            "magpie claude-code remove",
 }
 
 var notYet = map[string]string{
@@ -456,6 +460,7 @@ var notYet = map[string]string{
 	"POST /api/masking/allow":                    S2, // masking.go
 	"POST /api/masking/clear":                    U,  // masking.go
 	"POST /api/masking/import":                   S2, // masking.go
+	"POST /api/masking/words/export":             W,  // masking.go: Save as a file; `magpie settings list` says the words
 	"POST /api/masking/preview":                  U,  // masking.go
 	"POST /api/masking/values":                   U,  // masking.go
 	"GET /api/library/bili":                      L,  // library.go

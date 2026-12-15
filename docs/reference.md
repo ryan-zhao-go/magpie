@@ -3473,10 +3473,12 @@ Its owner can let such a key be told the quotas of what it may use
 (#2216): the **Quotas** badge on the key's row (on hover; it reads
 *Quotas shown* while on), or `magpie gateway-key quotas <id> on` (`off`
 again, or no argument to see which). The four quota routes then tell it
-the cards of the providers whose every model it may use — a key held to
-some of a provider's models is told nothing of that provider, since the
-models it may not use spend the same quota — and of those only the
-accounts and keys it may use, account names and balances included. A
+the cards of the accounts and keys that serve a model it may use, by
+the model's id or through a routing group it may use (a key held to one
+model is told the cards of the accounts that serve that model, and of no
+other provider; one held to a group, only those of the accounts the
+group sends it on), and of those only the accounts and keys it may use,
+account names and balances included. A
 card it isn't told is refused a refresh (403 `gateway_key_held`), and a
 refresh that names none reads again only the cards it is told. A key
 told none of the cards is answered `/v1/magpie/quotas/cards` 403
@@ -4054,20 +4056,29 @@ asked this way; the update downloads as usual.
 
 ### Plugin links
 
-A plugin's author, or a page that lists plugins, can link to one:
+A plugin's author, a page that lists plugins, or the *Share* button on a
+plugin's detail sheet can link to one:
 
 ```
+https://usemagpie.ai/p/opencode-acme-auth
+https://usemagpie.ai/p/@magpie-community/opencode-zed-auth
+https://usemagpie.ai/p/github/owner/repo
 magpie://plugin?name=opencode-acme-auth
 magpie://plugin?name=%40magpie-community%2Fopencode-zed-auth
+magpie://plugin?name=github%3Aowner%2Frepo
 ```
 
-Opening one brings up magpie's Plugins on the package's sheet: its README,
-publisher, license and *Install*. Nothing is installed until you press
-*Install*. A package magpie's list doesn't have says that nobody at magpie
-has reviewed it. Only an npm package's name is taken (no version, path,
-git repository or URL), and a link that comes within two seconds of the
-last is dropped. `magpie import <link>` prints the package and the
-`magpie plugin add` command for it, and installs nothing.
+Opening a `usemagpie.ai/p/…` share link in a browser automatically launches
+the matching `magpie://plugin?name=…` link (with *Open in magpie* and
+*Download* buttons if the browser needs a click or magpie isn't installed).
+Opening the `magpie://plugin` link brings up magpie's Plugins on the
+plugin's sheet: its README, publisher, license and *Install*. Nothing is
+installed until you press *Install*. A plugin magpie's list doesn't have
+says that nobody at magpie has reviewed it. Only an npm package's name or
+`github:owner/repo` is taken (no version, ref, path, other git host or URL),
+and a link that comes within two seconds of the last is dropped.
+`magpie import <link>` prints the plugin and the `magpie plugin add` command
+for it, and installs nothing.
 
 A plugin's own page asks the same with `magpie.openPlugin(name)`
 ([Pages in the window](https://usemagpie.ai/docs/plugins#pages)).
@@ -5406,6 +5417,9 @@ The gateway and usage:
 - `quotas.json` — the last allowance each account reported
 - `quota-history.json`, `balance-history.json` — allowance and balance
   readings over time, for the Usage page's charts
+- `quota-misses.json` — each account's stretches with no new allowance
+  reading and why (a failed read, a cached reading that stood in), for the
+  Usage page's charts
 - `usage-alerts.json` — the usage alerts already shown, so a restart
   doesn't show them again
 - `client-shapes.json` — the headers the gateway last let through for each

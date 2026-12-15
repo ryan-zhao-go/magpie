@@ -79,15 +79,41 @@ func longestPrefix(id string, slugs func(func(string) bool)) string {
 // of the ChatGPT account it last listed (models_cache.json, own), which
 // are this Codex version's and carry model_messages too, else its bundled
 // catalog's (bundled, instructions alone, whose model_messages may not be
-// the shape an older Codex reads). A routing group may hand a turn to any
-// model, and a model no entry matches is unknown to Codex: both get
-// Prompt, Codex's for an unknown model.
-func officialFor(own map[string]map[string]any, id string) (string, map[string]any) {
-	return officialIn(own, id, true)
+// the shape an older Codex reads). A routing group takes its members'
+// instructions (and model_messages) when every member resolves to the
+// same ones, so a group of one model on several providers runs on that
+// model's text; one that may hand a turn to different texts takes Prompt,
+// as a model no entry matches (unknown to Codex) does.
+func officialFor(own map[string]map[string]any, m catalog.Model) (string, map[string]any) {
+	if strings.HasPrefix(m.ID, "group/") {
+		return officialGroup(own, m.Members)
+	}
+	return officialIn(own, m.ID, true)
 }
 
-// officialIn is officialFor, with a GPT model past every entry Codex has
-// taking its generation's text only when newer is set.
+// officialGroup is officialFor for a routing group: the text and
+// model_messages every member resolves to, when they all resolve to the
+// same ones. Prompt and none when any two differ, and for a group with
+// no member ids (one of another magpie's list), as the group itself may
+// hand a turn to any of its members (#10198).
+func officialGroup(own map[string]map[string]any, members []string) (string, map[string]any) {
+	if len(members) == 0 {
+		return Prompt, nil
+	}
+	text, msgs := officialIn(own, members[0], true)
+	for _, id := range members[1:] {
+		t, ms := officialIn(own, id, true)
+		if t != text || !reflect.DeepEqual(ms, msgs) {
+			return Prompt, nil
+		}
+	}
+	return text, msgs
+}
+
+// officialIn is officialFor for one model id, with a GPT model past every
+// entry Codex has taking its generation's text only when newer is set.
+// A group/ id carries one model's id alone: officialFor resolves it by
+// its members, and Official (newer false) gives Prompt.
 func officialIn(own map[string]map[string]any, id string, newer bool) (string, map[string]any) {
 	if strings.HasPrefix(id, "group/") {
 		return Prompt, nil
@@ -146,6 +172,75 @@ func officialIn(own map[string]map[string]any, id string, newer bool) (string, m
 		return bundled()[s], nil
 	}
 	return Prompt, nil
+}
+
+// bundledToolMode is the tool_mode of a slug in Codex's bundled catalog
+// (codex-rust-v0.172.0/models.json): every entry there except gpt-5.5
+// sets "code_mode_only". TestBundledIsCodexOwn checks this against the
+// fixture whenever Codex is updated.
+func bundledToolMode(slug string) string {
+	if _, ok := bundled()[slug]; !ok || slug == "gpt-5.5" {
+		return ""
+	}
+	return "code_mode_only"
+}
+
+// officialToolMode is the tool_mode official Codex sets on m's model (such
+// as "code_mode_only" on GPT-5.6+/GPT-6+ models), empty for models Codex
+// leaves unset or doesn't know (Claude, Gemini, DeepSeek, GPT-5.5, mixed
+// groups). Inheriting it keeps models trained on code mode (like
+// gpt-6.3-astra via a plugin or without a local models_cache.json) from
+// falling into deferred-namespace tool_search loops (#10188).
+func officialToolMode(own map[string]map[string]any, m catalog.Model) string {
+	if strings.HasPrefix(m.ID, "group/") {
+		if len(m.Members) == 0 {
+			return ""
+		}
+		tm := officialToolModeIn(own, m.Members[0])
+		if tm == "" {
+			return ""
+		}
+		for _, id := range m.Members[1:] {
+			if officialToolModeIn(own, id) != tm {
+				return ""
+			}
+		}
+		return tm
+	}
+	return officialToolModeIn(own, m.ID)
+}
+
+func officialToolModeIn(own map[string]map[string]any, id string) string {
+	if strings.HasPrefix(id, "group/") {
+		return ""
+	}
+	slug := strings.ToLower(id[strings.LastIndex(id, "/")+1:])
+	if s := longestPrefix(slug, maps.Keys(own)); s != "" {
+		tm, _ := own[s]["tool_mode"].(string)
+		return tm
+	}
+	if s := longestPrefix(slug, maps.Keys(bundled())); s != "" {
+		return bundledToolMode(s)
+	}
+	if s := sameGeneration(slug, func(yield func(string) bool) {
+		for k := range own {
+			if !yield(k) {
+				return
+			}
+		}
+		for k := range bundled() {
+			if !yield(k) {
+				return
+			}
+		}
+	}); s != "" {
+		if e, ok := own[s]; ok {
+			tm, _ := e["tool_mode"].(string)
+			return tm
+		}
+		return bundledToolMode(s)
+	}
+	return ""
 }
 
 // gptVersion reads a GPT slug as Codex's names have it, gpt-<major>,
@@ -427,12 +522,12 @@ type model struct {
 	// tokens before the first word (#258); with it, they are named in
 	// tool_search's description and handed over when searched for,
 	// as Codex does for its own models. Magpie serves the search to
-	// any model as a function (gateway/toolsearch.go). Code mode and
-	// Responses Lite stay off: the one has the model write JavaScript
-	// against Codex's tools, the other moves the tools and
-	// instructions into the input, neither for a model not trained on
-	// them.
-	SearchTool bool `json:"supports_search_tool"`
+	// any model as a function (gateway/toolsearch.go). Responses Lite
+	// stays off, and tool_mode stays off for models not trained on code
+	// mode; models whose official Codex entry sets tool_mode (such as
+	// GPT-6's code_mode_only) inherit it via officialToolMode (#10188).
+	SearchTool bool   `json:"supports_search_tool"`
+	ToolMode   string `json:"tool_mode,omitempty" keep:"unset"`
 	// Required from Codex 0.147 (#298: without it the whole catalog
 	// fails to load); later Codex ask for parallel calls whatever it
 	// says, so it says what they do.
@@ -613,13 +708,13 @@ func entriesAt(ms []catalog.Model, after int, effort string, audio bool) []any {
 // Codex's own cache nor m's vendor gives one: the model as magpie knows it,
 // with every field Codex requires.
 func madeEntry(own map[string]map[string]any, m catalog.Model, priority int, work settings.Settings, autoReview string, v1 bool, effort string, audio bool) *model {
-	text, msgs := officialFor(own, m.ID)
+	text, msgs := officialFor(own, m)
 	e := model{
 		Slug: m.ID, DisplayName: shownName(m), Description: m.Name + " via magpie",
 		Instructions: text, Messages: msgs, Efforts: []level{},
 		Shell: "unified_exec", Visibility: "list", InAPI: true, Priority: priority,
 		ApplyPatch: "freeform", Tools: []string{}, Modalities: inputKinds(m, audio),
-		Tiers: []tier{}, SearchTool: true, Parallel: true,
+		Tiers: []tier{}, SearchTool: true, ToolMode: officialToolMode(own, m), Parallel: true,
 		AutoReview: autoReview, EffectivePct: effectivePct,
 	}
 	if e.AutoReview == settings.CodexAutoReviewSession {
