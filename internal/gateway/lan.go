@@ -736,7 +736,9 @@ func lanGuard(next http.Handler) http.Handler {
 			r = asFromLoopback(r)
 		} else if local(r) {
 			// and the WSL key from this computer itself is its token
-			// too: Claude Desktop sends one here and from WSL alike
+			// too: Claude Desktop sends one here and from WSL alike, so
+			// it is a key while one is asked here too (wslKeyHere)
+			wslKeyed = wslKeyHere(r)
 			r = wslKeyOnLoopback(r)
 		}
 		// the allow list comes before the key: one that leaked is of no
@@ -1037,6 +1039,9 @@ func appendUsage(r *http.Request, rec usage.Record) {
 		// a request an MCP tool call made: its row names the model (mcpUse)
 		mcpUseOf(r.Context()).used(rec.Provider, rec.Model)
 	}
+	// the model the ChatGPT backend's header said ran the call
+	// (served_check.go)
+	servedFromHeader(r.Context(), &rec)
 	// a relay check reads its calls' rows (relay_check.go)
 	tapUsage(r, rec)
 	// the session's round average on the Sessions page (session_speed.go)

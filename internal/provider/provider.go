@@ -536,8 +536,8 @@ type Provider struct {
 	// host to HTTP for a while once it refuses the handshake, as
 	// chatgpt.com is; SocketOn tries it every time and falls back without
 	// that; SocketOff is HTTP alone. "", the default, is auto for ChatGPT
-	// and a key's provider at an https Responses URL, HTTP alone elsewhere
-	// (SocketMode). ChatGPT and a provider of a key with a Responses URL
+	// and a key's provider at OpenAI's own https Responses URL, HTTP alone
+	// elsewhere, a relay included (SocketMode, #10309). ChatGPT and a provider of a key with a Responses URL
 	// take it (TakesSocket), and a Copilot account takes off (#9074). Set
 	// with `magpie provider set <id> socket=`.
 	Socket string `json:"socket,omitempty"`
@@ -861,6 +861,15 @@ type Provider struct {
 	// Models the user chose to expose. Empty means "the preset's picks, or
 	// everything the vendor lists when that list is short" — unless NoModels.
 	Models []string `json:"models,omitempty"`
+	// Match are patterns picking models beside Models, as a routing
+	// group's Match does (groupmatch.go: a glob with *, "re:…", "free:…"),
+	// over the model's "provider/model" id or its own id (abcd___1 on
+	// Discord: every GLM OpenCode lists, today's and those it lists
+	// later). What they match is worked out each time the provider is
+	// read (MatchedOf), never written into Models. With patterns and no
+	// Models, only the models they match are served, none while they
+	// match none. A file without it reads as before. See pickmatch.go.
+	Match []string `json:"match,omitempty"`
 	// NoModels is the user's Select none (#1818): with no Models picked,
 	// none of its models are served — not to agents, not to any routing
 	// group, not by a "provider/model" id — while its balance and usage
@@ -1290,6 +1299,7 @@ func (p Provider) clone() Provider {
 	p.Keys = slices.Clone(p.Keys)
 	p.Fallback = slices.Clone(p.Fallback)
 	p.Models = slices.Clone(p.Models)
+	p.Match = slices.Clone(p.Match)
 	p.PickedFrom = slices.Clone(p.PickedFrom)
 	p.Delisted = slices.Clone(p.Delisted)
 	p.AutoInclude = slices.Clone(p.AutoInclude)
@@ -1974,7 +1984,9 @@ func delistedWith(p Provider, was *Provider) []string {
 //
 // A plugin's list is followed in the background too: the listing after a
 // sign-out sets aside the picks of models gone with the account
-// (plugin.OnRelisted), and an editor open meanwhile still holds them.
+// (plugin.OnRelisted), and an editor open meanwhile still holds them. So
+// is any list fetched on a schedule (KeepListsFresh), a vendor's list of
+// a provider of keys by default (KeptListEvery).
 func goneKeptAside(p Provider, was *Provider) ([]string, []string) {
 	if was == nil || len(was.Delisted) == 0 || len(p.Models) == 0 {
 		return p.Models, p.Delisted
@@ -1982,10 +1994,10 @@ func goneKeptAside(p Provider, was *Provider) ([]string, []string) {
 	plugged := false
 	if !p.IsRemoteMagpie() {
 		q, err := Find(p.ID)
-		if err != nil || !q.IsPlugin() {
+		if err != nil || !q.ListFollowed() {
 			return p.Models, p.Delisted
 		}
-		plugged = true
+		plugged = q.IsPlugin()
 	}
 	now := liveIDs(p.ID)
 	if plugged {
@@ -2588,10 +2600,16 @@ func normalize(p Provider) Provider {
 	if RateReadHoursOK(p.RateReadHours) != "" {
 		p.RateReadHours = 0
 	}
-	if len(p.Models) > 0 {
+	p.Match = cleanMatch(p.Match)
+	if p.picking() {
 		p.NoModels = false // a pick is no longer Select none
+		if p.DecideOnly() {
+			// Bailian's decision model picked by the id it had before
+			// 12-15 is the one it has now (DecideModelSent)
+			p.Models = p.currentPicks(p.Models)
+		}
 	}
-	if len(p.Models) > 0 || p.NoModels {
+	if p.picking() || p.NoModels {
 		p.BestInFamily = false // nor Best in family
 		p.FreeOnly = false     // nor Free only
 	}
@@ -2696,6 +2714,12 @@ func normalize(p Provider) Provider {
 	// OpenRouter instead, this provider having no decision API)
 	if p.Decide == "" {
 		p.Decide = p.googleDecisions()
+	}
+	// one asked at NVIDIA NIM's hosted API, the nvidia preset's or a
+	// custom one at its host, answers Perplexity's decider at its
+	// /v1/decisions on the same key (#9634)
+	if p.Decide == "" {
+		p.Decide = p.nvidiaDecisions()
 	}
 	if p.Routing != Ordered && p.Routing != Rotate && p.Routing != LeastUsed && p.Routing != Pace && p.Routing != Weighted && p.Routing != FreeFirst && p.Routing != Fastest && p.Routing != Drain && p.Routing != PaceDrain && !PluginRouting(p.Routing) {
 		p.Routing = ""

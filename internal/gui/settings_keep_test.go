@@ -88,6 +88,24 @@ func TestSettingsSaveKeepsModelChoices(t *testing.T) {
 	}
 }
 
+// Settings offers the languages settings.Save takes, in its order: one
+// the window offers and the save refuses can't be picked.
+func TestLocalesAreLangs(t *testing.T) {
+	js, err := os.ReadFile("assets/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, list, _ := strings.Cut(string(js), "\nconst LOCALES = [")
+	list, _, _ = strings.Cut(list, "];\n")
+	var got []string
+	for _, m := range regexp.MustCompile(`\["([\w-]+)", "[^"]+"\]`).FindAllStringSubmatch(list, -1) {
+		got = append(got, m[1])
+	}
+	if !reflect.DeepEqual(got, settings.Langs) {
+		t.Fatalf("app.js LOCALES: %v\nsettings.Langs: %v", got, settings.Langs)
+	}
+}
+
 // Everything in settings the Settings page doesn't send — the models hidden
 // from an agent one by one among it — outlives a save of that page: each
 // field prefsKeep leaves out is set here, and must be as it was after a
@@ -208,6 +226,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		CodexPredictions:        "off",
 		CodexSuggestions:        "fake/m1",
 		CodexAutoReview:         "fake/m1",
+		CodexImages:             "session",
 		CodexSubagentModel:      "codex/gpt-6-astra",
 		CodexServiceTier:        "priority",
 		CodexClient:             "desktop",
@@ -255,6 +274,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		RedactRouteTo:           "fake/m1",
 	}
 	was.RedactModelOff, was.RedactModelAuto = true, true
+	was.PrivacyNoticeSeen = true // the window's privacy notice dismissed, settings/privacy-notice
 	was.DesktopSubagentEffort = "high"
 	was.DesktopIsolatedClaude, was.DesktopIsolatedClaudeChosen = true, true
 	was.ReplyModel = settings.ReplyMember // memberModel, its mirror, is kept with it
@@ -323,9 +343,12 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	was.NoGroupSavings = true // a group's saving line's Hide this line, settings/savings
 	was.NoGroupTokens = true  // a group's Tokens row's Hide this line, settings/group-tokens
 	was.OpenInTray = true     // General's Advanced Show window when magpie opens, settings/open-window
+	was.NoNameLinks = true    // General's Advanced Names open their settings, settings/name-links
 	was.TranslateOK = true    // the listings' Translate, and Translation's Automatic, each sent alone (freefcw on X)
 	// the Claude subscription's Advanced › Download Claude Code automatically, settings/claude-code-download
 	was.ClaudeCodeNoDownload = true
+	// General's Advanced Add button under the provider list, settings/providers-foot-add
+	was.ProvidersFootAdd = true
 	if err := settings.Save(was); err != nil {
 		t.Fatal(err)
 	}

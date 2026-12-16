@@ -10,6 +10,7 @@
 /.worktrees/
 /internal/gui/assets.zip
 /internal/*/*.json.gz
+/internal/gateway/chatpage/chat-demo.packed.zip
 /.overlay/
 /.leandeps/
 /internal/conptypair/amd64/

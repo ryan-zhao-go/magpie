@@ -290,6 +290,20 @@ type Group struct {
 	// PatienceOff gives the agent the last one's error once each has been
 	// asked.
 	Patience int `json:"patience,omitempty"`
+	// WaitFull keeps a request on the member routing picked when that
+	// member's key or account is only full — its requests at once
+	// (MaxConcurrency) all out, or its minute's (MaxRPM) sent — rather
+	// than handing it to the next member with room (Goodwu on Discord:
+	// ZCode at three at once with 90% of its quota left, and the three
+	// more sent together spent the Codex quota kept for other work). It
+	// waits in that one's queue, within its QueueLimit and QueueWait;
+	// the next member is asked once those run out, or the member fails,
+	// rests or runs out of quota. Another key or account of the same
+	// provider with room still takes it. A member with no limit never
+	// waits. Off, the default, a full member gives way (laneMate,
+	// waitMate in the gateway). Every routing but Manual, which has one
+	// member to send to.
+	WaitFull bool `json:"waitFull,omitempty"`
 	// Off are the members switched off: kept where they are in the
 	// order, with their rules, but sent nothing until switched on again,
 	// so trying a group without one doesn't mean taking it out.
@@ -1945,10 +1959,11 @@ func resolveAlso(entries []Entry, id string, also func(p Provider, model string)
 // name a model its list lacks; a group's member is the user's pick of a
 // model they now said not to serve, and the Routing page strikes it.
 // A provider with no picks still routes a model its list lacks (#2642),
-// and a decision model, never in the catalog, is still a decision
-// group's.
+// a decision model, never in the catalog, is still a decision group's,
+// and a model the vendor serves that no list can name (servesUnlisted:
+// Codex's codex-auto-review) had no box to uncheck.
 func unpicked(find entryOf, p Provider, m string) bool {
-	if len(p.Models) == 0 || find(p.ID, m) >= 0 || p.DecidesModel(m) {
+	if !p.picking() || find(p.ID, m) >= 0 || p.DecidesModel(m) || p.servesUnlisted(m) {
 		return false
 	}
 	// an id a plugin's model was listed by before is that model's
@@ -1963,8 +1978,13 @@ func unpicked(find entryOf, p Provider, m string) bool {
 // can still ask for an unlisted model (#2642), but in a routing group or
 // fallback a provider whose fetched live list lacks m is already shown as
 // "not served now, skipped" and should not receive routed attempts.
+// A model the vendor serves but never lists (servesUnlisted) is not gone
+// from it: devjia on Discord routed Codex's auto-review through a group
+// of codex/codex-auto-review alone, which the ChatGPT backend lists as
+// hidden and so the fetched list leaves out, and the review fell back to
+// the conversation's model.
 func unlistedInLive(find entryOf, p Provider, m string) bool {
-	if find(p.ID, m) >= 0 || p.DecidesModel(m) {
+	if find(p.ID, m) >= 0 || p.DecidesModel(m) || p.servesUnlisted(m) {
 		return false
 	}
 	if p.Account != nil && p.Account.magpieList {
@@ -2081,7 +2101,7 @@ func Unticked(id string) (Provider, string, bool) {
 	}
 	entries := providerEntries()
 	p, m, ok := resolveIn(entries, id)
-	if !ok || len(p.Models) == 0 {
+	if !ok || !p.picking() {
 		return Provider{}, "", false
 	}
 	find := func(pid, model string) int {

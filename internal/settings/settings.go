@@ -41,6 +41,10 @@ import (
 // auto-review on the session's own model.
 const CodexAutoReviewSession = "session"
 
+// CodexImagesSession is the CodexImages that draws Codex's image tool on
+// the provider the conversation's turn went to.
+const CodexImagesSession = "session"
+
 // CodexSubagentLead is CodexSubagentModel's value that puts every Codex
 // subagent on the model its lead's own turns go on, whatever the lead
 // names for it in spawn_agent.
@@ -118,6 +122,21 @@ type Settings struct {
 	// /api/settings/group-tokens only; a save of the Settings page never
 	// changes it. Off means shown, as magpie opens.
 	NoGroupTokens bool `json:"noGroupTokens,omitempty"`
+	// ProvidersFootAdd brings back the Add provider button at the foot of
+	// Providers' list, which unrolls the add sheet there, under the list,
+	// beside the one at the page's head (chen on Discord, 12-16, who added
+	// in place at the list's end). Set by /api/settings/providers-foot-add
+	// only, Settings › General › Advanced; a save of the Settings page never
+	// changes it. Off, as magpie opens, has the head's button alone.
+	ProvidersFootAdd bool `json:"providersFootAdd,omitempty"`
+	// NoNameLinks makes the names that open their settings on Routing and
+	// Routing groups (a group's, a provider's, a model's: .rt-open in
+	// plugins/routing/client.js) plain words again: no underline, nothing
+	// on hover, and a click on one does what a click on the words around
+	// it does. Settings › General › Advanced (chen on Discord, 12-15). Set
+	// by /api/settings/name-links only; a save of the Settings page never
+	// changes it. Off means the names open their settings, as magpie opens.
+	NoNameLinks bool `json:"noNameLinks,omitempty"`
 	// Contrast is Increase contrast, as the system's: darker text, edges
 	// that read at 3:1 and plainer selection, for low vision
 	// (usrname1833 on Discord). "" follows the system's
@@ -824,6 +843,11 @@ type Settings struct {
 	// NoUsageStats keeps which agents, providers and models magpie is
 	// used with out of that event, which then counts the user only.
 	NoUsageStats bool `json:"noUsageStats,omitempty"`
+	// PrivacyNoticeSeen: the window's one-time card of what those two send
+	// (and its two switches) was dismissed, so it never shows again
+	// (coldin04, Lovislexus and niyezaimenglima on X). Set only by its
+	// route, POST /api/settings/privacy-notice.
+	PrivacyNoticeSeen bool `json:"privacyNoticeSeen,omitempty"`
 	// AgentTelemetryOff turns off the telemetry of every agent with a
 	// switch for it, an agent found later too, over each agent's own
 	// Telemetry row (agent/telemetry_all.go; OipsAnthony on X). Set only
@@ -1272,6 +1296,14 @@ type Settings struct {
 	// model when that is one of magpie's, not on codex-auto-review through
 	// the ChatGPT sign-in (cybercaius on Discord).
 	CodexAutoReview string `json:"codexAutoReview,omitempty"`
+	// CodexImages is where Codex's own image tool (image_gen, sent to the
+	// ChatGPT backend's /images/generations and /images/edits) draws, when
+	// Codex reaches magpie at /backend-api/codex: "" on the ChatGPT
+	// accounts as before, CodexImagesSession on the provider the turn
+	// went to, or an image model's id (provider/model, group/<id>). A
+	// provider reached with an API key is sent the call at its own API
+	// as Codex sent it, its model mapped (kaitalinq on Discord).
+	CodexImages string `json:"codexImages,omitempty"`
 	// CodexSubagentModel is the model the gateway puts every subagent
 	// Codex spawns on (a request x-openai-subagent names collab_spawn),
 	// whatever model its lead asked for in spawn_agent: a model a ChatGPT
@@ -2210,7 +2242,7 @@ func (s Settings) TrayCostIn() string {
 // Themes and Langs are the accepted values, in the order the UI offers them.
 var (
 	Themes     = []string{"system", "light", "dark"}
-	Langs      = []string{"system", "en", "zh", "zh-TW", "ja", "de"}
+	Langs      = []string{"system", "en", "zh", "zh-TW", "ja", "de", "ko"}
 	Trays      = []string{"panel", "window"}
 	Currencies = []string{"usd", "cny", CurrencyByProvider}
 	// TotalCurrencies are TotalCurrency's values, "" being usd.
@@ -3690,6 +3722,10 @@ func saveOwn(s Settings, recording, reads bool) error {
 	s.CodexAutoReview = strings.TrimSpace(s.CodexAutoReview)
 	if s.CodexAutoReview != "" && s.CodexAutoReview != CodexAutoReviewSession && !strings.Contains(s.CodexAutoReview, "/") {
 		return fmt.Errorf("the model for Codex's auto-review must be a model's id such as openai/gpt-5-mini, not %q", s.CodexAutoReview)
+	}
+	s.CodexImages = strings.TrimSpace(s.CodexImages)
+	if s.CodexImages != "" && s.CodexImages != CodexImagesSession && !strings.Contains(s.CodexImages, "/") {
+		return fmt.Errorf("the model for Codex's image generation must be an image model's id such as openai/gpt-image-2, or session, not %q", s.CodexImages)
 	}
 	s.CodexSubagentModel = strings.TrimSpace(s.CodexSubagentModel)
 	if s.CodexSubagentModel != "" && s.CodexSubagentModel != CodexSubagentLead && !strings.Contains(s.CodexSubagentModel, "/") {

@@ -1656,7 +1656,8 @@ func asideOf(cs []candidate, q provider.Provider, fallback bool, from provider.P
 
 // restLast moves those resting after a recent failure behind the rest,
 // and a Codex account set to spend its credits last that has gone onto
-// them (creditsLast) behind both, those in their own order. Ahead of the
+// them (creditsLast) behind both, and one known to lack its model
+// (lacking) behind all, those in their own order. Ahead of the
 // resting, a model its plugin says is busier than the user's
 // settings.BusyLoad (busyOf) goes behind the ready ones: it answers, only
 // after a wait in its vendor's queue (axelburks on Discord).
@@ -1670,8 +1671,8 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 	}
 	now := time.Now()
 	over := settings.Shared().BusyLoad
-	var ready, busy, resting, last []candidate
-	var wReady, wBusy, wResting, wLast []Weighed
+	var ready, busy, resting, last, lack, lackResting []candidate
+	var wReady, wBusy, wResting, wLast, wLack, wLackResting []Weighed
 	for i, c := range out {
 		r, isResting := restingOf(c)
 		if isResting {
@@ -1679,6 +1680,13 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 		}
 		load, isBusy := busyOf(c, over, now)
 		switch {
+		case lacksModel(c, now) && isResting:
+			// of those, the resting go last too: when every candidate
+			// lacks the model, each is asked (and rested) in turn, not
+			// the same last one every time (#1235)
+			lackResting, wLackResting = append(lackResting, c), append(wLackResting, pl.order[i])
+		case lacksModel(c, now):
+			lack, wLack = append(lack, c), append(wLack, pl.order[i])
 		case c.creditsLast(now):
 			pl.order[i].CreditsLast = true
 			last, wLast = append(last, c), append(wLast, pl.order[i])
@@ -1691,8 +1699,8 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 			ready, wReady = append(ready, c), append(wReady, pl.order[i])
 		}
 	}
-	pl.order = append(append(append(wReady, wBusy...), wResting...), wLast...)
-	return append(append(append(ready, busy...), resting...), last...), pl
+	pl.order = slices.Concat(wReady, wBusy, wResting, wLast, wLack, wLackResting)
+	return slices.Concat(ready, busy, resting, last, lack, lackResting), pl
 }
 
 // busyOf is the load c's plugin last reported for its model on c's own
@@ -1735,6 +1743,14 @@ func probeOne(cs []candidate) []candidate {
 func probeLeft(cs []candidate) (asked, left []candidate) {
 	if len(cs) < 2 {
 		return cs, nil
+	}
+	// one known to lack its model isn't asked while one that may have it
+	// is there, resting or not (lacking): its 404 told the agent, and the
+	// one that has the model never asked, was DD's on Discord
+	cs, lack := lackersApart(cs, time.Now())
+	if len(lack) > 0 {
+		asked, left = probeLeft(cs)
+		return asked, append(left, lack...)
 	}
 	soonest := -1
 	var until time.Time
@@ -1791,10 +1807,11 @@ func briefLeftOf(left []candidate) []candidate {
 		if !ok && c.restID() != c.restKey() {
 			r, ok = restOf(c.restID())
 		}
-		if !ok || r.Why != failRate && r.Why != failOther && r.Why != failSlow || r.there || vendorTimed(r) || overloadRested(r) {
+		if !ok || r.Why != failRate && r.Why != failOther && r.Why != failSlow || r.there || vendorTimed(r) || overloadRested(r) || lacksModel(c, time.Now()) {
 			// (nor one its vendor said is overloaded: asked through its
 			// rest, a ChatGPT account answering 529 was asked again on
-			// every request, 希莉綾 on Discord; restOverload)
+			// every request, 希莉綾 on Discord; restOverload; nor one that
+			// lacks the model, lacking)
 			continue
 		}
 		hs = append(hs, held{c, r.Until})
@@ -2226,8 +2243,9 @@ func restOf(id string) (Rest, bool) {
 
 // quotaWords are how vendors say "out of quota" or "slow down" when their
 // status code doesn't: some answer 400 or 403 with it. AStudio's spent
-// points (pointsSpent) too.
-var quotaWords = lazyre.New(`(?i)quota|insufficient|balance|credit|billing|` + pointsSpent + `|out of budget|budget (exceeded|exhausted)|exceeded|rate.?limit|usage.?limit|limit.?reached|(?:hit|reached) your .*limit|limit.{0,24}resets|too many requests|overloaded|余额|额度|欠费|限流|频率|频繁|速率|套餐|用量|上限`)
+// points (pointsSpent) too. provider.QuotaWords owns them: a model test
+// doesn't read a refusal that says them as the key's lack of the model.
+var quotaWords = provider.QuotaWords
 
 // quotaSaid is whether an error's words, with no status to go by, say
 // out of quota or slow down: quotaWords, unless they say the conversation
@@ -2372,6 +2390,25 @@ func imageSizeLimitRefused(status int, body []byte) bool {
 		return false
 	}
 	return imageSizeLimitWords.MatchString(provider.VendorWords(body))
+}
+
+// imageCountLimitWords are a member's per-request image-count cap (e.g.
+// FreePi's "at most 16 new images and 64 in total per request", #10284),
+// not a generic invalid-request, image-format, or context-overflow refusal.
+var imageCountLimitWords = lazyre.New(`(?i)\btoo many\s+(?:new\s+|total\s+)?(?:images?|pictures?|photos?)\b|\b(?:at most|up to|no more than|more than|over|exceed(?:s|ed)?|max(?:imum)?(?:\s+of)?)\s+\d+\s+(?:[a-z]+\s+){0,3}(?:images?|pictures?|photos?)\b|\b(?:maximum|max)\s+(?:number of\s+)?(?:images?|pictures?|photos?)\s+(?:per\s+(?:request|message|turn|prompt)|count|limit|is|allowed|supported)\b|\b(?:images?|pictures?|photos?)\b[^.!?\r\n]{0,30}\b(?:count|number)\b[^.!?\r\n]{0,25}\b(?:limit|max(?:imum)?|exceed(?:s|ed)?|over)\b|\b(?:images?|pictures?|photos?)\b[^.!?\r\n]{0,30}\b(?:exceed(?:s|ed)?|over)\b[^.!?\r\n]{0,25}\b(?:maximum|max)\b[^.!?\r\n]{0,20}\b(?:count|number|limit)\b|\b(?:number|count)\s+of\s+(?:images?|pictures?|photos?)\b[^.!?\r\n]{0,30}\b(?:exceed(?:s|ed)?|over|limit|max(?:imum)?|too (?:high|large|many))\b|图片(?:数量|个数|张数)[^。！？.!?\r\n]{0,20}(?:超过|超出|过多|最多|上限|限制)|最多[^。！？.!?\r\n]{0,12}\d+\s*张?图片`)
+
+// imageCountLimitRefused identifies an upstream per-request image-count cap
+// that a sibling provider with a higher cap may accept (#10284).
+func imageCountLimitRefused(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusRequestEntityTooLarge && status != http.StatusUnprocessableEntity || tooLong(status, string(wordsOf(body))) {
+		return false
+	}
+	return imageCountLimitWords.MatchString(provider.VendorWords(body))
+}
+
+// imageLimitRefused reports a member-specific image-size or image-count cap.
+func imageLimitRefused(status int, body []byte) bool {
+	return imageSizeLimitRefused(status, body) || imageCountLimitRefused(status, body)
 }
 
 // promptRefused says a vendor answered with that refusal: the agent's
@@ -2697,9 +2734,10 @@ func retryable(status int, body []byte) bool {
 		// (#7774); riskRefused keeps sibling accounts of the same
 		// provider out
 		return true
-	case imageSizeLimitRefused(status, body):
-		// An upstream image-size cap is specific to this member: a sibling
-		// may accept the same image without resting this one.
+	case imageLimitRefused(status, body):
+		// An upstream image-size or image-count cap is specific to this
+		// member (#7870, #10284): a sibling may accept the same images
+		// without resting this one.
 		return true
 	case status >= 400 && status < 500 && failure(status, raw) == failCredit:
 		// out of credit, as failure reads it, whatever the status: another
@@ -3618,8 +3656,9 @@ type holdWriter struct {
 	tierStamp func(http.Header)
 
 	// emptyFails: a routing group's member stands behind the try, and a
-	// reply of it that ends having said nothing at all fails it, for that
-	// member to answer instead (emptyEnded, #6712); spoke says the held
+	// reply of it that ends having said nothing — reasoning at most, no
+	// text and no call — fails it, for that member to answer instead
+	// (emptyEnded, #6712, #7446); spoke says the held
 	// reply has said something, read whole (wantWhole) past its first
 	// content
 	emptyFails, spoke bool
@@ -4194,9 +4233,10 @@ func (h *holdWriter) scan() {
 			h.failure, h.failMsg, h.refused = status, msg, true
 			return
 		case eventEmptyEnd:
-			if h.emptyFails && !h.spoke && !h.thinking {
-				// nothing said, not even reasoning, and the reply over:
-				// its usage and terminator may follow, which nobody gets
+			if h.emptyFails && !h.spoke {
+				// nothing said, reasoning at most (#7446), and the reply
+				// over: its usage and terminator may follow, which nobody
+				// gets
 				h.failure, h.failMsg = http.StatusBadGateway, emptyEnded
 				if h.stop != nil {
 					h.stop()
@@ -4631,8 +4671,8 @@ func (h *holdWriter) settle() {
 		return
 	}
 	if empty && h.emptyFails && h.status < 400 {
-		// a reply given whole that said nothing at all (emptyEnded), read
-		// in the same parse as for a refusal
+		// a reply given whole that said nothing, reasoning at most
+		// (emptyEnded), read in the same parse as for a refusal
 		h.failure, h.failMsg = http.StatusBadGateway, emptyEnded
 		return
 	}
@@ -5086,8 +5126,9 @@ const (
 	eventThinking     // reasoning, before anything is said: a refusal may yet end it
 	// eventEmptyEnd is a reply's end as it ends a whole turn — a stop,
 	// not a cut at its length nor a filter's — in an event that says
-	// nothing itself. The hold reads one only before anything was said
-	// (scan): such a reply answered nothing at all (#6712, emptyEnded)
+	// nothing itself, reasoning at most. The hold reads one only before
+	// anything was said (scan): such a reply answered nothing (#6712,
+	// #7446, emptyEnded)
 	eventEmptyEnd
 	// eventBlank is text that says nothing: a lone space or newline, as a
 	// relay's reply can begin with before it fails in its stream
@@ -5098,16 +5139,19 @@ const (
 	eventBlank
 )
 
-// emptyEnded is what a try whose reply ended with nothing in it at all —
-// no text, no reasoning, no call — fails with while a routing group's
+// emptyEnded is what a try whose reply ended with nothing in it — no
+// text and no call, reasoning at most — fails with while a routing group's
 // next member stands behind it (holdWriter.emptyFails, #6712): the
 // empty reply's error, which the group answers with its next member and
 // rests nobody for (#1221). aistudio2api, behind the magpie-gemini-web
 // plugin, ended a 200 stream with only its role chunk and finish_reason
 // "stop" when Google's every regeneration came back malformed, and the
 // try stood as answered, the agent's turn ending with no reply and the
-// group's agy-cli and google never asked. The last member's goes as it
-// came: a reply meant to be empty ends there, asked of each member once.
+// group's agy-cli and google never asked. Reasoning is not an answer
+// either (#7446): catpaw's longcat-2.5 ended turn after turn with
+// reasoning that said a tool call was next, then "stop" with no call, and
+// the agent stalled on it. The last member's goes as it came: a reply
+// meant to be empty ends there, asked of each member once.
 const emptyEnded = emptyReply + ": it ended with nothing in it"
 
 // endsEmptyChat, endsEmptyAnthropic and endsEmptyGemini tell whether a
@@ -5521,7 +5565,8 @@ func eventOf(name string, data []byte) (kind, status int, msg string) {
 			if r, ok := filterReasons[c.FinishReason]; ok {
 				return refusal(r)
 			}
-			if !thinks && endsEmptyGemini(c.FinishReason) {
+			if endsEmptyGemini(c.FinishReason) {
+				// thought text with it is no answer (#7446)
 				return eventEmptyEnd, 0, ""
 			}
 			if c.FinishReason != "" {
@@ -5591,7 +5636,8 @@ func eventOf(name string, data []byte) (kind, status int, msg string) {
 					// stood as a success
 					return eventError, streamStatus(finishFailed), finishFailed
 				}
-				if !thinks && endsEmptyChat(*c.FinishReason) {
+				if endsEmptyChat(*c.FinishReason) {
+					// reasoning with it is no answer (#7446)
 					return eventEmptyEnd, 0, ""
 				}
 				return eventContent, 0, ""
@@ -5974,8 +6020,8 @@ func refusedReply(b []byte) (string, bool) {
 
 // readWhole reads a whole reply, not streamed, once: whether it is a
 // refusal with nothing said (refusedReply), and whether it is a turn
-// ended with nothing in it at all — no text, no reasoning, no call — as
-// a stream's eventEmptyEnd is (#6712).
+// ended with nothing in it — no text and no call, reasoning at most — as
+// a stream's eventEmptyEnd is (#6712, #7446).
 func readWhole(b []byte) (msg string, refused, empty bool) {
 	var v struct {
 		// Anthropic's
@@ -6016,6 +6062,11 @@ func readWhole(b []byte) (msg string, refused, empty bool) {
 	none := func(ps []streamPart) bool {
 		return !slices.ContainsFunc(ps, streamPart.said)
 	}
+	// answersNone: nothing said but reasoning, which answers nothing
+	// (#7446); a refusal's "nothing said" above still counts it
+	answersNone := func(ps []streamPart) bool {
+		return !slices.ContainsFunc(ps, func(p streamPart) bool { return p.said() && !p.thought() })
+	}
 	if r, ok := filterReasons[v.StopReason]; ok && r == "refusal" && none(v.Content) {
 		return refusedDetail(r, v.StopDetails), true, false
 	}
@@ -6039,21 +6090,21 @@ func readWhole(b []byte) (msg string, refused, empty bool) {
 	}
 	switch {
 	case endsEmptyAnthropic(v.StopReason):
-		empty = none(v.Content)
+		empty = answersNone(v.Content)
 	case len(v.Choices) > 0:
 		empty = true
 		for _, c := range v.Choices {
 			m := c.Message
-			if !endsEmptyChat(c.FinishReason) || m.Content != nil && m.Content != "" || len(m.ToolCalls) > 0 || m.ReasoningContent != "" || m.Reasoning != "" || m.ReasoningText != "" {
+			if !endsEmptyChat(c.FinishReason) || m.Content != nil && m.Content != "" || len(m.ToolCalls) > 0 {
 				empty = false
 			}
 		}
 	case v.Status == "completed" && v.Output != nil:
-		empty = none(v.Output)
+		empty = answersNone(v.Output)
 	case len(v.Candidates) > 0:
 		empty = true
 		for _, c := range v.Candidates {
-			if !endsEmptyGemini(c.FinishReason) || slices.ContainsFunc(c.Content.Parts, geminiPartSays) {
+			if !endsEmptyGemini(c.FinishReason) || slices.ContainsFunc(c.Content.Parts, geminiPartAnswers) {
 				empty = false
 			}
 		}
@@ -6061,13 +6112,15 @@ func readWhole(b []byte) (msg string, refused, empty bool) {
 	return "", false, empty
 }
 
-// geminiPartSays tells whether a Gemini part has anything in it: text,
-// reasoning, or anything that isn't text (a call, an image).
-func geminiPartSays(p json.RawMessage) bool {
+// geminiPartAnswers tells whether a Gemini part answers anything: text
+// that isn't thought, or anything that isn't text (a call, an image).
+// Thought text answers nothing (#7446).
+func geminiPartAnswers(p json.RawMessage) bool {
 	var part struct {
-		Text string `json:"text"`
+		Text    string `json:"text"`
+		Thought bool   `json:"thought"`
 	}
-	return json.Unmarshal(p, &part) != nil || part.Text != "" || !bodyHas(p, `"text"`)
+	return json.Unmarshal(p, &part) != nil || part.Text != "" && !part.Thought || !bodyHas(p, `"text"`)
 }
 
 // errorReply says whether a reply that came whole under a success status

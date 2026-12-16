@@ -1248,6 +1248,15 @@ command starting agy on magpie: the command in its tooltip, a click copying
 it with the page left where it was, none on other agents, in the tray
 panel's opened row too, in English and Chinese.
 
+`agent-connect-short-toast.test.cjs` connects Antigravity CLI on Windows
+and sets it to another model, and connects Qwen Code with zsh's and fish's
+profiles (keshen754041 on X): the status line says one short line, with
+no profile paths or command, and a Details that opens the agent's own
+Details, where why it is on that model, the profiles and the command for a
+terminal open now are kept, selectable, with a Copy. A change whose words
+fit a short line says them whole, with no Details. In the window at a wide
+and a narrow width and in the tray panel, every language, both engines.
+
 `currency.test.cjs` shows a cost in dollars by default and in yuan, at
 magpie's cached exchange rate, once the Settings page's Currency row picks
 cny (#212): the Usage page's total converts, the row's tooltip carries the
@@ -1602,17 +1611,32 @@ with those built-ins deleted, the panel's tabs and the window's pages are
 drawn with no page error. It cannot run an old engine, so syntax is judged
 by the parse, not by running it.
 
-`add-button.test.cjs` keeps the Providers page's "Add provider" at the
-view's foot over a long list, at the top and at the end alike; one click
-with the list scrolled to its end opens the sheet under the list and takes
-the view down to it (in WebKit too); the button steps aside while the sheet's
-head is in sight and, scrolled back up, takes the view to the sheet again; a
-dialog opened and closed over the page keeps every logo it drew rather than
-making them afresh; and the sheet closed by its Close, twice over, or by
-Escape leaves no blank under the list, the focus back on "Add provider"
-(#433 made it a dialog over the list for that blank; it unrolls under the
-list again, the editor being the only layer over the page); in English and
-Chinese.
+`add-button.test.cjs` puts the Providers page's "Add provider" at the right
+end of the page's head, a filled button as Routing's "New group" is, in one
+place whatever the list's length and with no provider at all (chen on
+Discord); scrolled down, the head's tools (the search, Select, Hide
+accounts, Add provider) show in the title bar beside the sidebar and stay at
+the view's top in a narrow window, and the search still finds from there;
+one click glides to the top and unrolls the sheet under the head; a dialog
+opened and closed over the page keeps every logo it drew; and the sheet
+closed by its Close, twice over, or by Escape leaves no blank under the
+list, the focus back on "Add provider"; in both engines, English and
+Chinese, wide, app-sized and narrow.
+
+`provider-back.test.cjs` is the way back from what opens under Providers
+(chen on Discord): beside the sidebar the header's path names the Add sheet
+or the provider whose editor is open, and its "Providers" closes it; the
+editor's head leads "‹ Providers" back to the list, or "‹ Add a provider"
+back to the sheet it was picked in; Back (Command-[ or Alt+←) closes the
+sheet; in both engines, every language, wide and narrow.
+
+`provider-foot-add.test.cjs` is Settings › General › Advanced's "Add
+button under the provider list" (chen on Discord): off, as it starts,
+Providers has the head's Add provider alone; on, the list's foot has its
+own as well, which unrolls the Add sheet under the list with the view
+going down to it, Close giving it the focus back, and the head's button
+still opens the sheet under the head; boot.js keeps it across a reload,
+and Off takes it away; in both engines, every language, wide and narrow.
 
 `usage-ledger.test.cjs` opens the Usage page's Requests, a row per request
 from a faked `/api/usage/requests`: the columns, the model asked for, the
@@ -2483,6 +2507,12 @@ may ban the account, as Command Code's does, and asks nothing of the backend
 until "Sign in anyway"; the click moves nothing, no left-border accent.
 English and Chinese, Chromium and WebKit.
 
+`claude-download-signin.test.cjs` checks Claude's sign-in, with no Claude
+subscription yet, offers "Download Claude Code automatically" under its
+proxy, posts settings/claude-code-download on each click, and with it off
+fails "Sign in anyway" with "install Claude Code first" instead of hanging.
+Every language, 900 and 420 wide, Chromium and WebKit.
+
 `signin-proxy-first.test.cjs` checks Claude's Add another account asks
 where, with the proxy and its Test, before anything starts (YaCo on
 Discord): a proxy picked or typed there is kept and nothing is posted, Test
@@ -3221,6 +3251,19 @@ blurred and its button pressed; an address shown on purpose with the button
 stays shown; on Settings › Privacy, turning Mask personal data on turns Hide
 accounts on, and Privacy's own Hide accounts row says so and turns it off,
 without scrolling. English and Chinese, Chromium and WebKit.
+
+`privacy-notice.test.cjs` checks the one-time card of what magpie sends
+(coldin04, Lovislexus and niyezaimenglima on X): when `/api/state` says
+`privacyNotice`, the window shows it in its corner with Privacy's Count me
+as a user and Share the agents, providers, models and plugins I use, each
+posting its own setting alone to `/api/settings/privacy-notice`, the second
+gone while the first is off. Got it posts `seen` and takes the card away
+for good; Privacy settings does too and opens Privacy at Count me as a user.
+It is whole in sight above the phone layout's tab bar, nothing over its
+buttons, with no sideways scroll; it comes in with the strong ease-out under
+300ms. Without the field, and in the panel, there is no card. Every
+language, Chromium and WebKit, 1100 and 420px; `MAGPIE_ASSETS` selects
+older assets to see it fail, `BROWSER`, `LANGS` and `WIDTHS` narrow a run.
 
 `cli-path.test.cjs` checks Settings › About › Command line (PAMI on Discord):
 it says what `magpie` in a new terminal runs, with a dot for each shell (no

@@ -18,14 +18,7 @@ const saved = { firstToken: 0, answerTimeout: 0, review: "", routing: "order", p
 const groups = () => ({ models, pools: [], groups: [{ id: "sol", name: "Sol", members, routing: saved.routing, pick: saved.pick, review: saved.review, classifyImage: saved.classifyImage, ready: true,
   firstToken: saved.firstToken, answerTimeout: saved.answerTimeout, memberInfo: members.map((id) => ({ id, ready: true })) }] });
 
-const words = {
-  en: { edit: "Edit", save: "Save", label: "No answer", wait: "Wait", min: "1 min", tag: "Next after 60 s without an answer", waits: "Every member is waited for" },
-  zh: { edit: "编辑", save: "保存", label: "迟迟不回答", wait: "一直等", min: "1 分钟", tag: "60 秒 无回答换下一个", waits: "每个成员都会一直等" },
-  "zh-TW": { edit: "編輯", save: "儲存", label: "遲遲不回答", wait: "一直等", min: "1 分鐘", tag: "60 秒 無回答換下一個", waits: "每個成員都會一直等" },
-  ja: { edit: "編集", save: "保存", label: "回答がないとき", wait: "待つ", min: "1 分", tag: "60 秒 回答がなければ次へ", waits: "回答前の推論" },
-  de: { edit: "Bearbeiten", save: "Speichern", label: "Keine Antwort", wait: "Warten", min: "1 Min.", tag: "Nächstes nach 60 s ohne Antwort", waits: "Auf jedes Mitglied wird gewartet" },
-};
-const custom = { en: "Custom", zh: "自定义", "zh-TW": "自定義", ja: "カスタム", de: "Benutzerdefiniert" };
+const languages = ["en", "zh", "zh-TW", "ja", "de"];
 
 function serve(lang, posts) {
   const state = { agents: [{ id: "codex", name: "Codex", path: "/test/codex", fields: [] }], profiles: [], settings: { lang, theme: "light" } };
@@ -58,8 +51,7 @@ function serve(lang, posts) {
 }
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
-  for (const lang of Object.keys(words)) for (const width of [1100, 420]) {
-    const w = words[lang];
+  for (const lang of languages) for (const width of [1100, 420]) {
     test(`${engine} ${lang} ${width}: a group moves on when no answer comes`, async (t) => {
       saved.firstToken = saved.answerTimeout = 0;
       saved.review = members[1];
@@ -76,6 +68,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://magpie.test/?view=groups");
       const card = page.locator(".rt-group", { hasText: "Sol" });
       await card.waitFor();
+      const tr = (key, vars) => page.evaluate(([key, vars]) => t(key, vars), [key, vars]);
+      const tagText = await tr("Next after {n} without an answer", { n: "__DURATION__" });
+      const w = {
+        edit: await tr("Edit"), save: await tr("Save"), label: await tr("No answer"), wait: await tr("Wait"), min: await tr("1 min"),
+        tag: new RegExp(tagText.split("__DURATION__").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".+")),
+        waits: await tr("Every member is waited for, however long it reasons before answering."),
+      };
       const reach = async (loc) => {
         await loc.waitFor();
         const inFoot = await loc.evaluate((el) => !!el.closest(".view-foot"));
@@ -114,7 +113,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await open();
       await reach(row);
       assert.equal(await row.locator(".opt.on").textContent(), w.min);
-      await (await reach(row.locator(".opt", { hasText: custom[lang] }))).click();
+      await (await reach(row.locator(".opt", { hasText: await tr("Custom") }))).click();
       const minutes = await reach(row.locator("input.answer-in"));
       await minutes.fill("2.5");
       assert.equal(await minutes.getAttribute("aria-invalid"), "false");
@@ -189,7 +188,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await card.locator(".rt-groute").click();
     await menu.waitFor();
     await menu.locator(".pm-item", { hasText: "In order" }).click();
-    await card.locator(".tag", { hasText: words.en.tag }).waitFor();
+    await card.locator(".tag", { hasText: "Next after 60 s without an answer" }).waitFor();
     const backSave = posts.filter((p) => p.path === "/api/groups/save").at(-1).body;
     assert.equal(backSave.routing, "order");
     assert.equal(backSave.answerTimeout, 60, "switching back keeps answerTimeout");
