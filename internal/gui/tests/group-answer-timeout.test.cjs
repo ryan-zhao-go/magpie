@@ -1,12 +1,13 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // A routing group may give an unanswered non-final member a deadline. The
 // setting round-trips in seconds, reasoning does not count, and its card says
-// when it will move on. Covered in five languages, both engines and widths.
+// when it will move on. Covered in six languages, both engines and widths.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { strings } = require("./strings.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const models = [
@@ -18,7 +19,7 @@ const saved = { firstToken: 0, answerTimeout: 0, review: "", routing: "order", p
 const groups = () => ({ models, pools: [], groups: [{ id: "sol", name: "Sol", members, routing: saved.routing, pick: saved.pick, review: saved.review, classifyImage: saved.classifyImage, ready: true,
   firstToken: saved.firstToken, answerTimeout: saved.answerTimeout, memberInfo: members.map((id) => ({ id, ready: true })) }] });
 
-const languages = ["en", "zh", "zh-TW", "ja", "de"];
+const languages = ["en", "zh", "zh-TW", "ja", "de", "ko"];
 
 function serve(lang, posts) {
   const state = { agents: [{ id: "codex", name: "Codex", path: "/test/codex", fields: [] }], profiles: [], settings: { lang, theme: "light" } };
@@ -213,11 +214,10 @@ test("every group save preserves answerTimeout and every locale has its copy", a
     }
   }
   assert(client.includes('["answerTimeout", "No answer"]'), "HIST_FIELDS includes answerTimeout");
-  const source = await fs.readFile(path.join(assets, "plugins/routing/i18n.js"), "utf8");
-  const dictionaries = Function(`let out; const magpie = { strings: (x) => { out = x; } };\n${source}\nreturn out`)();
+  const { I18N } = strings();
   for (const key of [
     "No answer", "Next after {n} without an answer",
     "Every member is waited for, however long it reasons before answering.",
     "A member that still has no answer text or tool call after {n} is let go and the next one asked. Reasoning does not count as an answer, and none of that member's output reaches the agent. It does not rest for this. The last member is always waited for.",
-  ]) for (const lang of ["zh", "zh-TW", "ja", "de"]) assert(dictionaries[lang][key], `${lang}: ${key}`);
+  ]) for (const lang of ["zh", "zh-TW", "ja", "de", "ko"]) assert(I18N[lang][key], `${lang}: ${key}`);
 });
