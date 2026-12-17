@@ -72,7 +72,9 @@ async function reach(page, loc) {
     await page.waitForTimeout(20);
   }
   await page.waitForTimeout(150);
+  const height = await loc.evaluate((n) => n.getClientRects().length && n.getBoundingClientRect().height);
   await loc.click();
+  return height;
 }
 
 const inSight = (page) => page.evaluate(() => {
@@ -95,11 +97,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.route("**/*", serve(lang, new Promise((r) => { release = r; })));
       await page.goto("http://magpie.test/?view=groups");
       const row = page.locator(".rt-group[data-id=b]");
-      await row.waitFor();
-      const rowH = (await row.boundingBox()).height;
 
       // opening: the editor grows from the row's height to its own
-      await reach(page, row);
+      const rowH = await reach(page, row);
       await page.locator(".rt-gedit").waitFor();
       const open = await slotMotion(page);
       assert.ok(open.editor, "b's slot is its editor");
@@ -175,9 +175,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.route("**/*", serve("en", Promise.resolve()));
     await page.goto("http://magpie.test/?view=groups");
     const row = page.locator(".rt-group[data-id=b]");
-    await row.waitFor();
-    const rowH = (await row.boundingBox()).height;
-    await reach(page, row);
+    const rowH = await reach(page, row);
     await page.locator(".rt-gedit").waitFor();
     await page.waitForFunction(() => !document.querySelector(".rt-gedit").getAnimations().length);
     await reach(page, page.locator(".rt-gedit button", { hasText: /^Cancel$/ }).last());
