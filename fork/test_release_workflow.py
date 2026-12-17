@@ -58,6 +58,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("model-api-test-staged.test.cjs", ui)
         self.assertIn("model-api-decide.test.cjs", ui)
         self.assertIn("custom-systemone-url.test.cjs", ui)
+        self.assertIn("artifact-versions.test.cjs", ui)
+        self.assertIn("group-decide-members.test.cjs", ui)
+        self.assertIn("group-morph.test.cjs", ui)
         self.assertIn("stays-strict-gone.test.cjs", ui)
 
     def test_merge_preserves_resolved_patch_history(self):
