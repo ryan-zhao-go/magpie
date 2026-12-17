@@ -108,8 +108,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       // on its way: a spring passes its height a little before it settles,
       // so it is the animation that is asked, not the height
       assert.ok(open.running, "and is on its way");
-      await page.waitForFunction(() => !document.querySelector(".rt-gedit").getAnimations().length);
-      const edH = (await page.locator(".rt-gedit").boundingBox()).height;
+      const edH = await page.waitForFunction(() => {
+        const n = document.querySelector(".rt-gedit");
+        if (!n || n.getAnimations().length || !n.getClientRects().length) return false;
+        return n.getBoundingClientRect().height;
+      }).then((v) => v.jsonValue());
 
       // folding: the row comes back from the editor's height
       const cancel = await page.evaluate(() => t("Cancel"));
@@ -183,9 +186,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await page.evaluate(() => window.show("groups"));
     const after = await page.evaluate(() => {
       const n = document.querySelector('#view-groups [data-gslot="b"]');
-      return { h: n.getBoundingClientRect().height, overflow: n.style.overflow, anims: n.getAnimations({ subtree: true }).length };
+      const morphs = n.getAnimations({ subtree: true }).filter((a) => a.effect.getKeyframes().some((k) => k.height));
+      return { h: n.getBoundingClientRect().height, overflow: n.style.overflow, morphs: morphs.length };
     });
-    assert.equal(after.anims, 0, "no morph animation left after returning");
+    assert.equal(after.morphs, 0, "no morph animation left after returning");
     assert.equal(after.overflow, "", "inline overflow cleared");
     assert.ok(Math.abs(after.h - rowH) < 1.5, `row immediately back to ${rowH}px, got ${after.h}px`);
   });
