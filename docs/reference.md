@@ -1331,7 +1331,9 @@ you give ending in `/systemone` or `/decisions` is asked as it is; any other
 has `/systemone` added.
 
 A Google Gemini provider with an AI Studio key (the `google` preset) decides
-with `google/gemini-decision-1` on Google's Decisions API, on the same keys.
+with `google/gemini-decision-2` or `google/gemini-decision-1` on Google's
+Decisions API, on the same keys; a later `gemini-decision-<n>` Google lists
+is one of its decision models once the provider's models are fetched again.
 `/v1/systemone` sends it the state, the questions, and `images` and `audio`,
 each a list of data: URLs or URLs. A decision model that can't take audio
 is refused a request with audio, with a 400 that says so.
@@ -2801,6 +2803,20 @@ busy moment or a dropped connection before its error reaches the agent;
 for an agent that retries and fails over by itself. A provider you added
 has both in its editor's Advanced fold (#1421).
 
+**How often, and at which errors.** Settings › Models › Advanced
+has *Retries*: how many times a failed request is asked again before its
+agent is told (Default is magpie's own, two for a busy moment, three for a
+429), *Retry on*: the status codes asked again, single codes or ranges as
+`429, 500-599` (empty: magpie's own), and *Pass to the agent*: codes the
+agent gets at once, never asked again nor sent on to another provider.
+While retries remain the agent sees no error; only the last one goes back.
+A 429 never waits less than magpie's own pause or its Retry-After, and a
+refusal of the request's content or policy, or of the account, is never
+asked again, whatever is listed. A provider you added has its own in its
+editor's Advanced fold, over Settings' (empty: as in Settings);
+`magpie provider retries <id> count=3 on=429,500-599 pass=400-403` sets
+them from the terminal, `default` giving each back (#10287).
+
 **When the safety filter refuses.** A reply the vendor's safety filter
 refuses before any of it is said rests nobody: it is about what was asked,
 not the account. By default the same request is asked of the model's other
@@ -2884,6 +2900,18 @@ With either of those ticked, *Switch Codex's account automatically* or
 auto-switch <codex|claude> off`) turns magpie's own move off: the agent
 stays on the account you sign it in to, even once that is used up, till
 you pick another (xiaoyumuxi on Discord). It is on till you turn it off.
+
+Pi's own ChatGPT login (its `openai-codex` entry in `auth.json` under
+`PI_CODING_AGENT_DIR`, else `~/.pi/agent`) can be signed in to a saved
+ChatGPT account too (ErEbus on Discord): tick *Use in Pi* under ⋯ on its
+row under Providers › ChatGPT (or `magpie accounts pi <email>`; `off`
+signs Pi out of it again). It is off till you pick an account, and magpie
+writes no other entry of Pi's file. OpenAI renews an account's sign-in
+with a new token each time, so the account Pi uses is renewed in Pi's
+file, under Pi's own lock: magpie reads Pi's renewals back into its copy,
+and when both want a fresh token at once, the one that takes the lock
+second finds the other's and spends nothing. Codex isn't switched to that
+account meanwhile, and it isn't kept to an access token.
 
 *Only switch agy's sign-in* under Providers › Antigravity CLI (or
 `magpie accounts switch-only agy-cli on`) does the same for agy (#1908):
@@ -3610,6 +3638,26 @@ answers `rows`, `deleted`, `next_cursor` and `has_more`; read again with
 moment with no rows, to take only what comes after. Without `cursor` the
 offset and `limit` read above are unchanged.
 
+To be told each change as it happens instead of polling, ask for the
+same read as a stream: `Accept: text/event-stream` (or `stream=1`), with
+`cursor=<next_cursor>` (no cursor is `cursor=now`). Each `event: rows` is
+one read, the same JSON as above, and its `id` is its `next_cursor`, so a
+client that reconnects with `Last-Event-ID` goes on from there. A row is
+sent once it is in the ledger, a request magpie turned away itself (a 404
+for a model it doesn't know, which no route event tells) included; rows
+read from the agents' session files come within 15 seconds, when an idle
+stream is sent `event: heartbeat`. A cursor the feed refuses is answered
+with the same 400 or 410 before the stream starts, and as `event: reset`
+with that error after it, which ends the stream. It is told and ended as
+the route events are: this machine, another only with a gateway key while
+magpie is shared, a held key its own rows alone, and the stream ends when
+its key is turned off or magpie stops being shared.
+
+```sh
+curl -N 'http://127.0.0.1:3425/v1/magpie/usage/requests?cursor=now' \
+  -H 'Accept: text/event-stream'
+```
+
 - **Rows** are upserts by `id`. The `id` (`u_…`) is made of what the record
   itself says (when, whose, the ids below), never a token count, status,
   model name or price, so it is the same on every read and after a restart
@@ -3653,6 +3701,27 @@ offset and `limit` read above are unchanged.
 - A key held to a budget, models or accounts gets its own rows and its own
   deleted ids, and a cursor given to another key is refused. `client_ip`
   is left out, as in the offset mode.
+
+A row of a call the gateway served may tell four more things, in both
+modes and in `usage.jsonl` (LoneFireBlossom on Discord, #6060). Each is
+left out when it has nothing to say, and rows written before they came
+have none of them:
+
+- `usage_unknown: true`: the vendor answered (a status under 400) and its
+  reply said no usage (a vendor that sends none, a stream cut before its
+  usage event). Its `in`, `out` and cache figures are 0 because nobody
+  counted them, not because the call was free; the Requests page shows
+  them as a dash.
+- `asked_effort`: the reasoning effort the request's body asked for, in its
+  API's words (`reasoning_effort`, `reasoning.effort`, Anthropic's
+  `output_config` effort or thinking budget as the nearest level), before a
+  routing group or the model's own levels changed it. `effort` is still
+  the one the model took.
+- `upstream_status`: the HTTP status of the vendor's reply to the
+  request's last try, which may differ from `status`, what magpie
+  answered its client (a fallback after a 500, a reply magpie rewrote).
+- `request_type`: `stream` or `sync`, whether the client asked for a
+  streamed reply.
 
 What is in flight now, for a status bar such as SketchyBar (#2132):
 `GET /v1/magpie/concurrency` answers `requests`, every agent request the
@@ -3706,6 +3775,12 @@ curl -s http://127.0.0.1:3425/v1/magpie/usage/requests \
   required. `in`, `out`, `cache_read`, `cache_write`, `cache_write_1h`,
   `reasoning`, `ms`, `ttft_ms`, `first_text_ms`, `flow_ms`, `status`,
   `cost` (USD), `effort`, `session` and `err` may be left out.
+- **Account and key, as labels:** `providerAccount` (the account the app's
+  call went out as) and `providerKeyName` (the name of the vendor key it
+  went on) may be given, so the Usage page's Account filter and the rows'
+  names find the call beside the gateway's own. They are labels only: a
+  reported row spends from no account's windows, no provider budget and no
+  gateway key. A key id is not taken.
 - **Asked and answered:** `req` is the model the app asked for (an alias
   or a group of its own) and `served` the one its vendor's reply said
   answered (#3534); the Requests page shows them as the requested and

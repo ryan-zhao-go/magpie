@@ -54,6 +54,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("TestConcurrentForeignCarriedReasoningRetriesEachRequest", gateway)
         ui = source.split("- name: Test routing UI in Chromium and WebKit\n", 1)[1].split("\n      - ", 1)[0]
         self.assertIn("group-answer-timeout.test.cjs", ui)
+        self.assertIn("group-member-cap.test.cjs", ui)
         self.assertIn("stays-strict-gone.test.cjs", ui)
 
     def test_merge_preserves_resolved_patch_history(self):
