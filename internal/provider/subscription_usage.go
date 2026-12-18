@@ -403,6 +403,10 @@ type SubscriptionQuota struct {
 	// by the key's name now (KeyShownOf), a rename before the next read
 	// too (quentin_hsu on X). "" on any other card.
 	Key string `json:"key,omitempty"`
+	// SignInKey is, on a card read with a key's own sign-in (the Qwen AI
+	// platform's, qianwen_plan.go), that key's id: signing in again from
+	// the card signs that key in, not the provider. "" on any other card.
+	SignInKey string `json:"signInKey,omitempty"`
 	// GatewayKey is set on the card of a gateway key a remote magpie gave
 	// this computer (#1547, remote_key_limits.go): the limit that magpie
 	// holds the key to, beside the windows that show it.
@@ -736,8 +740,11 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 	}
 	ctx, _ = quotaReading(ctx)
 	// read for every card's caller alike, or for the one card ctx reads
-	// again (RefreshUsage), as long as a refresh of them all would be
-	ctx0, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscriptionTimeout)
+	// again (RefreshUsage), as long as a refresh of them all would be:
+	// subscriptionTimeout, not counting the time a read waits its turn
+	// (usageReadsAtOnce), so 400 accounts read six at a time each get
+	// their full time
+	ctx0, cancel := withQueueDeadline(ctx, subscriptionTimeout, usageQueueLongest)
 	defer cancel()
 	// each account asked through its own proxy, if it has one (#237)
 	proxies := map[string]string{}
@@ -851,7 +858,9 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 	fetches = append(fetches, agyCardFetches(ctx, via, hidden)...)
 	fetches = append(fetches, agyTUICardFetches(ctx, via, hidden)...)
 	// each fetch keeps what it read (keepLast) itself: an account's
-	// reading, shared with LoginUsage, is kept once
+	// reading, shared with LoginUsage, is kept once. Every fetch starts
+	// at once, in its own place in out; an account's read waits there
+	// for a slot of its vendor's (takeUsageSlot)
 	out := make([]SubscriptionQuota, len(fetches))
 	var wg sync.WaitGroup
 	for i, f := range fetches {

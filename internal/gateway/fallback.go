@@ -1279,9 +1279,18 @@ func cappedError(model string, ws []Weighed, now time.Time) (string, time.Time) 
 // checkpointCappedError is cappedError for a request whose native
 // compaction only the account that sealed it can read (#1099), when that
 // one is held: the other accounts that serve model weren't tried for it,
-// not because they are held too (#2517).
+// not because they are held too (#2517). A ChatGPT account's may be read
+// by the subscription's other accounts too (poolReader, #7384): those
+// held are named with it.
 func checkpointCappedError(model string, cp checkpointWriter, ws []Weighed, now time.Time) (string, time.Time) {
 	held, soonest := heldReasons(ws, now)
+	if pooled(cp) {
+		which, them, window := "the one account", "it", "that window"
+		if len(held) > 1 {
+			which, them, window = "every account", "them", "a window"
+		}
+		return fmt.Sprintf("usage limit reached on %s this conversation can go to — %s. The conversation was compacted natively by %s, and only that account, or another account of the same subscription, can read the compaction it sealed, so magpie doesn't send it to another provider that serves %q, which would refuse it; the routing mode and how conversations stay don't change that. magpie uses %s again once %s renews; %s, or start a new conversation", which, strings.Join(held, "; "), provider.RestShown(cp.Who), model, them, window, heldAdvice(ws)), soonest
+	}
 	return fmt.Sprintf("usage limit reached on the one account this conversation can go to — %s. The conversation was compacted natively by %s, and only that key or account can read the compaction it sealed, so magpie doesn't send it to another account that serves %q, which would refuse it; the routing mode and how conversations stay don't change that. magpie uses it again once that window renews; %s, or start a new conversation", strings.Join(held, "; "), provider.RestShown(cp.Who), model, heldAdvice(ws)), soonest
 }
 
@@ -3676,6 +3685,10 @@ type holdWriter struct {
 	// content
 	emptyFails, spoke bool
 
+	// canned reads the held reply's text for a filter's canned line
+	// said as all of it (cannedRefusals, #10389)
+	canned cannedRead
+
 	// over, when another candidate stands behind the try, reads what
 	// passes before its answer begins for a refusal to hand to the next
 	// one in the same stream (refusalHandover); handedOver says it was
@@ -4216,7 +4229,8 @@ func (h *holdWriter) scan() {
 			h.flow()
 			return
 		}
-		switch kind, status, msg := streamEvent(rest[:end]); kind {
+		kind, status, msg := streamEvent(rest[:end])
+		switch kind {
 		case eventLead:
 			continue
 		case eventBlank:
@@ -4251,6 +4265,25 @@ func (h *holdWriter) scan() {
 				// over: its usage and terminator may follow, which nobody
 				// gets
 				h.failure, h.failMsg = http.StatusBadGateway, emptyEnded
+				if h.stop != nil {
+					h.stop()
+				}
+				return
+			}
+		}
+		if !h.wantWhole {
+			// a word-list filter's canned line, said as the whole reply
+			// (cannedRefusals, #10389): held while the text so far
+			// begins one, and refused when the reply ends on it, as the
+			// filter's own finish code is — for an agent on any protocol,
+			// where #5075's handover after the line went out reaches
+			// only one reading Chat chunks
+			switch h.canned.read(rest[:end], kind == eventEmptyEnd) {
+			case cannedSoFar:
+				h.spoke = true
+				continue
+			case cannedWhole:
+				h.failure, h.failMsg, h.refused = refusedStatus, cannedNote(h.canned.said()), true
 				if h.stop != nil {
 					h.stop()
 				}
@@ -6125,6 +6158,11 @@ func readWhole(b []byte) (msg string, refused, empty bool) {
 		if r, ok := filterReasons[c.FinishReason]; ok && len(c.Content.Parts) == 0 {
 			return refusedNote(r), true, false
 		}
+	}
+	if line, ok := wholeCanned(b); ok {
+		// a word-list filter's canned line, the whole of the reply
+		// (cannedRefusals, #10389), as the stream's is read (scan)
+		return cannedNote(line), true, false
 	}
 	switch {
 	case endsEmptyAnthropic(v.StopReason):

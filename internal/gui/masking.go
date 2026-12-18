@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/gwmw"
@@ -36,6 +37,13 @@ type maskedRecord struct {
 	// Hidden: Show request content is off (hidesMaskedText), which is
 	// why no text or value of it is shown, not a restart
 	Hidden bool `json:"hidden,omitempty"`
+	// Restarted: made before this magpie started (maskrec.Before), at
+	// Started, so its text and values went with the magpie before. A
+	// record made since whose text or values memory lacks had them let go
+	// for newer requests, magpie still running (sppp on Discord: the page
+	// said it had restarted when it hadn't)
+	Restarted bool      `json:"restarted,omitempty"`
+	Started   time.Time `json:"started,omitzero"`
 	// Hits are the placeholders whose values the search found, for the
 	// row to say which of its values it was listed for
 	Hits []string `json:"hits,omitempty"`
@@ -70,6 +78,9 @@ func shownRecord(r maskrec.Record, t gwmw.Teller, hide bool) maskedRecord {
 		r.Snips = nil
 	}
 	out := maskedRecord{Record: r, Key: r.Key, Held: maskrec.Held(r.Key), Hidden: hide}
+	if !out.Held && maskrec.Before(r) {
+		out.Restarted, out.Started = true, maskrec.Started()
+	}
 	for _, v := range r.Values {
 		mv := maskedValue{Value: v}
 		if t != nil {
@@ -252,7 +263,17 @@ func maskingRoutes(mux *http.ServeMux) {
 		if len(in.Text) > previewMax {
 			in.Text = strings.ToValidUTF8(in.Text[:previewMax], "")
 		}
-		text, hits, off := masking.Preview(in.Text)
+		var hits []gwmw.Hit
+		var off bool
+		text, err := gwmw.Safely(func() string {
+			masked, found, disabled := masking.Preview(in.Text)
+			hits, off = found, disabled
+			return masked
+		})
+		if err != nil {
+			fail(rw, err)
+			return
+		}
 		type hit struct {
 			Kind        string `json:"kind"`
 			By          string `json:"by"`

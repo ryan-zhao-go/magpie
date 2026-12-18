@@ -32,7 +32,11 @@ type Tagged struct {
 	Owner       string `json:"owner"` // its owner's login
 	OwnerAvatar string `json:"ownerAvatar,omitempty"`
 	Description string `json:"description,omitempty"`
-	Stars       int    `json:"stars"`
+	// Homepage is the Website its author set on the repository: the
+	// page's Homepage link, as npm's homepage is most often the
+	// repository's README again
+	Homepage string `json:"homepage,omitempty"`
+	Stars    int    `json:"stars"`
 	// License is its SPDX id as GitHub reads its LICENSE file, else as
 	// its package.json says (PkgLicense): a LICENSE GitHub can't match to
 	// one (NOASSERTION: MIT's text with a line of credit added) or none at
@@ -55,6 +59,41 @@ type Tagged struct {
 	// npm's copy says them when the card installs from npm.
 	Name    string            `json:"name,omitempty"`
 	Summary map[string]string `json:"summary,omitempty"`
+}
+
+// webPage is a repository's Website as a link the page may open: an
+// http(s) URL, or a bare host GitHub took as written ("gray.ai"); ""
+// for anything else.
+func webPage(said string) string {
+	s := strings.TrimSpace(said)
+	if s == "" || strings.ContainsAny(s, " \t\n<>\"") {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || !strings.Contains(u.Hostname(), ".") {
+		return ""
+	}
+	return u.String()
+}
+
+// ownSite is a repository's Website when it is a page of its own: none
+// when it is the repository again (its README) or the npm page of what
+// Install adds, which the page links already. Many authors set one of
+// those (github.com/<repo>#readme, npmjs.com/package/<name>).
+func ownSite(t Tagged) string {
+	bare := func(u string) string {
+		if i := strings.IndexAny(u, "#?"); i >= 0 {
+			u = u[:i]
+		}
+		return strings.ToLower(strings.TrimRight(u, "/"))
+	}
+	if h := bare(t.Homepage); h == bare(t.URL) || h == bare("https://www.npmjs.com/package/"+t.Spec) {
+		return ""
+	}
+	return t.Homepage
 }
 
 // Where GitHub is asked, moved by tests.
@@ -298,6 +337,7 @@ func askTagged(ctx context.Context, last []Tagged) (l []Tagged, whole bool, miss
 		FullName      string    `json:"full_name"`
 		HTMLURL       string    `json:"html_url"`
 		Description   string    `json:"description"`
+		Homepage      string    `json:"homepage"`
 		Stars         int       `json:"stargazers_count"`
 		DefaultBranch string    `json:"default_branch"`
 		Pushed        time.Time `json:"pushed_at"`
@@ -350,7 +390,7 @@ func askTagged(ctx context.Context, last []Tagged) (l []Tagged, whole bool, miss
 	}
 	// what the search says now, over what is kept of a repository
 	fresh := func(r, t Tagged) Tagged {
-		r.URL, r.Owner, r.OwnerAvatar, r.Description, r.Stars, r.License, r.Pushed = t.URL, t.Owner, t.OwnerAvatar, t.Description, t.Stars, t.License, t.Pushed
+		r.URL, r.Owner, r.OwnerAvatar, r.Description, r.Homepage, r.Stars, r.License, r.Pushed = t.URL, t.Owner, t.OwnerAvatar, t.Description, t.Homepage, t.Stars, t.License, t.Pushed
 		if r.License == "" {
 			r.License = r.PkgLicense
 		}
@@ -376,7 +416,7 @@ func askTagged(ctx context.Context, last []Tagged) (l []Tagged, whole bool, miss
 		}
 		t := Tagged{
 			Spec: "github:" + it.FullName, Repo: it.FullName, URL: it.HTMLURL, Owner: it.Owner.Login, OwnerAvatar: it.Owner.AvatarURL,
-			Description: it.Description, Stars: it.Stars, Pushed: it.Pushed,
+			Description: it.Description, Homepage: webPage(it.Homepage), Stars: it.Stars, Pushed: it.Pushed,
 		}
 		if it.License != nil && it.License.SPDX != "NOASSERTION" {
 			t.License = it.License.SPDX
@@ -461,6 +501,9 @@ func askTagged(ctx context.Context, last []Tagged) (l []Tagged, whole bool, miss
 			}
 		}
 	}
+	for i := range l {
+		l[i].Homepage = ownSite(l[i])
+	}
 	if gone > 0 {
 		mu.Lock()
 		w := why
@@ -520,6 +563,7 @@ func readTagged(pc context.Context, t Tagged, branch string) (Tagged, bool, bool
 				File string `json:"file"`
 			} `json:"page"`
 			PrivacyModels *PrivacyLauncher `json:"privacyModels"`
+			PrivacyRules  *PrivacyRulePack `json:"privacyRules"`
 		} `json:"magpie"`
 	}
 	if json.Unmarshal(pb, &pj) != nil || !pkgName.MatchString(pj.Name) {
@@ -541,7 +585,9 @@ func readTagged(pc context.Context, t Tagged, branch string) (Tagged, bool, bool
 	// rather than the community's (#3608)
 	t.Name, t.Summary = ownName(pj.Magpie.Name), ownSummary(pj.Magpie.Summary)
 	// runs is whether Bun loads a module of its own (main, exports)
-	runs := pj.Main != "" || len(pj.Exports) > 0
+	runs := hasHostEntry(pj.Main, pj.Exports)
+	privacy := privacyModelsPresent(pj.Magpie.PrivacyModels, pj.Magpie.PrivacyRules) ||
+		privacyRulesPresent(pj.Magpie.PrivacyRules)
 	switch {
 	case !runs && strings.TrimSpace(pj.Magpie.Middleware) != "":
 		t.Kind = "middleware"
@@ -564,7 +610,7 @@ func readTagged(pc context.Context, t Tagged, branch string) (Tagged, bool, bool
 		t.Kind = "hooks"
 	// a local masking model alone (magpie.privacyModels) runs its
 	// own launcher in magpie with no JS host entry (#10170)
-	case !runs && pj.Magpie.PrivacyModels != nil && strings.TrimSpace(pj.Magpie.PrivacyModels.Command) != "":
+	case !runs && privacy:
 		t.Kind = "privacy"
 	}
 	// published to npm from this repository: npm's copy is the one
@@ -591,7 +637,7 @@ func readTagged(pc context.Context, t Tagged, branch string) (Tagged, bool, bool
 			if s := ownSummary(l.Magpie.Summary); s != nil {
 				t.Summary = s
 			}
-			npmNames = l.Main != "" || len(l.Exports) > 0
+			npmNames = hasHostEntry(l.Main, l.Exports)
 		}
 	}
 	// installed from the repository, the file it loads must be in
