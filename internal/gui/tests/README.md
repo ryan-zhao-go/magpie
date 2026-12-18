@@ -61,6 +61,17 @@ and side-by-side layouts still reach and stay at their foot (#1249), in
 all five languages on Chromium and WebKit. `MAGPIE_ASSETS` selects older
 assets to see the regression fail; `BROWSER`, `LANGS` and `WIDTHS` narrow a run.
 
+`routing-bottom-still.test.cjs` checks that Routing, scrolled to its end
+and left there while requests come and stop, doesn't jump (Jiabubu on
+Discord): in every frame the view's scrollTop never goes back and what is
+above the lists never shrinks, and once requests stop the page doesn't
+move. It also folds the live routing away from Routing's head and reloads:
+the fold is kept and the requests go on filling, and unfolding shows the
+accounts again. Scroll in English and Chinese at 1280px and 560px, the fold
+in every language at 1280px and 420px, on Chromium and WebKit;
+`MAGPIE_ASSETS` selects older assets to see it fail, `BROWSER` narrows a
+run.
+
 `routing-accounts-wide.test.cjs` checks that Routing's "Accounts and keys"
 is not forced into a narrow side column on a wide window (#9175): the
 accounts take a third of a wide page, the requests keep their one-line
@@ -708,6 +719,17 @@ why one didn't load, updates one and removes one. The add sheet's
 "More in Plugins" row (the providers list has no button of its own) and
 "look for a plugin" link lead there. English and Chinese, Chromium and WebKit,
 with the API faked.
+
+`plugin-page-remove.test.cjs` checks a plugin's page tab in the sidebar:
+a right-click opens the row menu with "View in Plugins" and then "Remove
+<plugin>…" (a built-in page's tab keeps the browser's own right-click).
+View in Plugins opens Plugins on Installed with that plugin's row, out of
+sight below thirty others, scrolled into sight and lit with the app's
+flash, the only row lit, and Back returns to the page. Remove asks in the
+Plugins row's dialog and words, a subscription the plugin serves named in
+it; Cancel and Escape remove nothing, Remove calls plugins/remove with that
+plugin's spec and its tab goes. 1200px and the narrow sidebar (800px),
+every language, Chromium and WebKit, with the API faked.
 
 `plugin-npm-unknown.test.cjs` checks that a suggested plugin npm said
 nothing of (npm or the dist branch not read in time) offers Install, not
@@ -1624,18 +1646,15 @@ drawn with no page error. It cannot run an old engine, so syntax is judged
 by the parse, not by running it.
 
 `add-button.test.cjs` keeps the Providers page's "Add provider" filled in the
-theme accent at the view's foot over a long list, at the top and at the end
-alike; one click with the list scrolled to its end opens the sheet below the
-list and takes the view down to it (in WebKit too), with only the sheet's
-search in view rather than stacking two search boxes; the button steps aside
-while the sheet's head is in sight and, scrolled back up, takes the view to
-the sheet again; a dialog opened and closed over the page keeps every logo
-it drew rather than making them afresh; the sheet closed by its Close, twice
-over, or by Escape leaves no blank under the list, the focus back on "Add
-provider" (#433 made it a dialog over the list for that blank; it unrolls
-under the list again, the editor being the only layer over the page); and a
-new partner's dot shows in the button's own text colour; in both engines,
-English and Chinese, wide, app-sized and narrow.
+theme accent at the top-right of `#pvHead`; clicking it swaps the page in
+place (`.pv-adding`) to `#addSheet` with a "Back to added" button (`#pvBack`)
+at the leading edge so only one search box is ever on screen; a 0-match list
+search carries into the catalog search; opening and closing an editor keeps
+every logo intact; returning via `#pvBack` or Escape restores the list's
+saved scroll position and focuses "Add provider" with no blank room left;
+first use and removing the last provider open Add mode cleanly without a back
+button; and a new partner's dot shows in the button's text colour; in both
+engines, English and Chinese, wide, app-sized and narrow.
 
 `provider-back.test.cjs` is the way back from what opens under Providers
 (chen on Discord): beside the sidebar the header's path names the Add sheet
@@ -3522,6 +3541,26 @@ at, and has to hold the wheel; one that doesn't is named by file and
 selector. With the engine made to lack overscroll-behavior (Safari 15),
 compat.js still keeps Requests' list's wheel. Chromium and WebKit.
 
+## The sidebar's icons play on hover
+
+`nav-motion.test.cjs` checks the icons' motion (the owner, 12-18: an icon
+acts out what it means). With no browser: every part class an icon in
+`index.html` or `NAV_SUB_IC` names has a rule in navmotion.css, each
+keyframe it names is there, nothing runs past 450ms with its delay, and
+nothing eases in. In the browser, on Library, Usage, Plugins and Settings:
+each page's row, each sub-list row and Settings' gear plays as the pointer
+comes onto it, and comes to rest after (no `.nav-play`, no part moved, a
+part shown only in play hidden, a drawn line whole); moving about inside a
+row plays it once, coming back plays it again; Agents is a bot, not a
+prompt. With the system's reduced motion, and with Settings' Reduce motion
+turned on before the motion loads and after, nothing plays. Every language,
+Chromium and WebKit; `MAGPIE_ASSETS` selects older assets to see it fail,
+`BROWSER` and `LANGS` narrow a run.
+
+```sh
+node --test internal/gui/tests/nav-motion.test.cjs
+```
+
 ## A page's first load has a minute
 
 `nav-timeout.test.cjs` reads every GUI test file, with no browser: a page
@@ -3813,3 +3852,24 @@ Instructions markets (gandli on X): a card's Import whose text warns opens
 its sheet with the findings and imports nothing, Import there takes it, a
 clean card's sheet has none and its Import goes on as before, in Chromium
 and WebKit, every language, 420 wide.
+
+`account-find.test.cjs` checks a subscription with 400 ChatGPT accounts
+(zaizai on Discord). Its editor's Accounts box has a search by email or
+given name, and a plan menu that is the app's own (no `<select>`) with
+each plan's count. Select sits in the same bar. The search narrows the
+rows, says when nothing matches, and Escape clears it with the editor
+left open. The Resets, Warm up and Proxy lists are folded under their
+count, narrowed by the same search, and a click opens them without
+moving the editor. Eight accounts get neither the search nor the folds;
+nine get the folds only. Runs in every language at 420px, and in English
+and Chinese at 1100px too, on Chromium and WebKit; `BROWSER` narrows a run
+and `ARTIFACT_DIR` keeps a Chinese screenshot.
+
+`account-proxy-select.test.cjs` gives one proxy to several accounts of a
+subscription with 12. Select at the folded proxy lines opens them with a
+tick on each, without moving the editor, and one line with Apply for the
+ticked. Applied lines keep their tick, an account left unticked keeps its
+own, and Select all takes only the accounts the search leaves. Save posts
+each account's proxy and never the Select line's, after Done and with the
+Select still open. Runs in every language at 420px and in English at
+1100px, on Chromium and WebKit.

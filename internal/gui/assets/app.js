@@ -192,7 +192,7 @@ async function api(path, body, heads, signal) {
       err.message = t("magpie can't save into {path}: it belongs to another user", { path: data.blocked });
       setTimeout(() => configBlockedAsk(data.blocked), 0);
     }
-    if (data?.output) err.output = data.output; // what an agent's uninstall printed
+    if (data?.output) err.output = data.output, err.command = data.command; // what an agent's uninstall or update ran and printed
     if (data?.why) err.why = data.why; // a failed move's reason, said in the reader's language
     if (data?.changed) err.changed = data.changed; // an undo's parts changed since (davsync/undo-sync)
     if (data?.said) err.message = t(data.said, data); // an i18n.js key (api.go)
@@ -306,6 +306,7 @@ const CHEV = "m5.5 6.8 2.5 2.5 2.5-2.5";
 // three dots, a row's actions (drawn with a thick round stroke)
 const DOTS = "M3.5 8h.01M8 8h.01M12.5 8h.01";
 const CHEV_R = "m6.5 4.5 3 3.5-3 3.5";
+const CHEV_L = "m9.5 4.5-3 3.5 3 3.5";
 const CHECK = "m3.5 8.5 3 3 6-7";
 const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
 const PLUS = "M8 3.5v9M3.5 8h9";
@@ -2667,6 +2668,7 @@ function cliTag(a) {
     paintCLIButton(b, c, cliBusy.has(a.id));
     b.onclick = (e) => { e.stopPropagation(); updateCLI(a, b); };
     box.append(b);
+    if (cliBusy.has(a.id)) self.cliRunTag?.(a.id, b, box); // drawn again mid-run (agentcli.js)
   }
   // the desktop app (the Codex app, #1334): its version, which updates
   // itself; one connection serves the app and the CLI
@@ -3956,6 +3958,8 @@ function openRowMenu(anchor, acts, at) {
     b.append(svg(o.icon, 13, 1.5), el("span", "rm-name", o.literal ? o.name : t(o.name)));
     if (o.key) b.append(el("span", "rm-key", o.key));
     if (o.tip) b.title = o.tip;
+    // a name of its own may end in an ellipsis: whole in its title
+    else if (o.literal) b.title = o.name;
     // an item that is off can say why, under its name and as its title
     if (o.why) { b.classList.add("has-why"); b.title = o.why; b.querySelector(".rm-name").append(el("span", "rm-why", o.why)); }
     // the click goes along, so an item that opens something below can
@@ -6344,7 +6348,9 @@ function renderProviders(quiet) {
   if (accountArranging || providerArranging) { accountRenderPending = true; return; }
   providersBehind = false;
   // a rebuild clamps the scroll to the top: put it back
-  const view = $("#view-providers"), top = view.scrollTop;
+  const view = $("#view-providers"), top = view.scrollTop, wasAdding = view.classList.contains("pv-adding");
+  if (!providers.providers.length && !providers.fileError && editing === null && !importing && !importingApps) adding = true;
+  view.classList.toggle("pv-adding", adding);
   markNewPartners();
   // with groups, the list of the ones in none is in #pvGroups: once, or two rows share a logo
   keepIcons($("#pvGroups") || $("#providers"), $("#offProviders"), $("#addSheet"), $("#excluded"));
@@ -6466,7 +6472,13 @@ function renderProviders(quiet) {
   keptIcons = null;
   markUpstream();
   globalThis.markBalances?.(); // plugins/usage/page.js
-  view.scrollTop = top; // first: a closing dialog folds into its row where it is
+  if (wasAdding && !adding) {
+    if (held?.v === view) held = null;
+    setRoom(view, 0);
+    readerScrolls(200);
+    view.scrollTop = Math.min(pvListScroll, Math.max(0, view.scrollHeight - view.clientHeight));
+    arrived(view);
+  } else view.scrollTop = top; // first: a closing dialog folds into its row where it is
   // an ask open over the page (a plugin link's sheet, a sign-out) is the
   // reader's to answer: a redraw closes only what Providers drew. Every
   // ask opens in #modal, which empties once shut, so connected is open
@@ -6544,7 +6556,7 @@ const pvSq = (s) => (s || "").toLowerCase().replace(/[\s._-]+/g, "");
 function findProviders() {
   const view = $("#view-providers"), q = $("#pvQ"), none = $("#pvNone");
   q.setAttribute("aria-label", t("Find a provider"));
-  $("#pvHead").hidden = !providers.providers.length;
+  $("#pvHead").hidden = !providers.providers.length || adding;
   view.classList.toggle("pv-searching", !!pvQuery);
   const words = pvQuery.split(/\s+/).filter(Boolean), byId = new Map(providers.providers.map((p) => [p.id, p]));
   let n = 0;
@@ -7244,13 +7256,26 @@ function renderAdd() {
     setRoom(view, 0);
   }
   sheet.hidden = !adding;
-  $("#addProvider").parentElement.hidden = !providers.providers.length && adding;
   if (!adding) { partnersCounted = null; partnersShone = false; }
   // Duplicate and Add another open a new provider's editor with no sheet
   if (!adding) return editing && typeof editing === "object" ? renderEditor(null, editing.preset) : null;
   const head = el("div", "row-head");
-  head.append(el("span", "label", t(providers.providers.length ? "Add a provider" : "Add your first provider")), el("span", "grow"));
+  if (providers.providers.length) {
+    const back = el("button", "text pv-back");
+    back.type = "button";
+    back.id = "pvBack";
+    back.dataset.back = ""; // the mouse's Back, Command-[ and Alt+← too (backforward.js)
+    back.title = t("Back to added providers");
+    back.setAttribute("aria-label", back.title);
+    back.append(svg(CHEV_L, 12, 1.8), el("span", "", t("Back to added")), el("span", "pv-back-cnt", String(providers.providers.length)));
+    back.onclick = closeAddSheet;
+    back.forward = () => () => openAddSheet();
+    head.append(back, el("span", "grow"));
+  } else {
+    head.append(el("span", "label", t("Add your first provider")), el("span", "grow"));
+  }
   const q = input(presetQuery, t("Find a vendor, or paste a URL and key…"));
+  q.type = "search";
   q.className = "find";
   // Escape empties the search, then closes the sheet; it never hides the tray
   q.onkeydown = (e) => {
@@ -7277,12 +7302,6 @@ function renderAdd() {
   const tools = el("span", "add-tools");
   tools.append(q, c, imp);
   head.append(tools);
-  if (providers.providers.length) {
-    const x = el("button", "text", t("Close"));
-    x.onclick = closeAddSheet;
-    x.dataset.back = ""; // the mouse's Back, Command-[ and Alt+← too (backforward.js)
-    head.append(x);
-  }
   sheet.append(head);
   const tiles = el("div", "tiles");
   sheet.append(tiles);
@@ -7402,7 +7421,7 @@ function renderAdd() {
     }
   };
   drawTiles();
-  // its tools shown in the title bar once out of sight (addfloat.js)
+  // its sticky head frosted once scrolled past the top (addfloat.js)
   if (self.addToolsFloat) addToolsFloat(true); else import("./addfloat.js").then(() => addToolsFloat(true), () => {});
   if (hadFocus && $("#modal").hidden) {
     (focusPick && sheet.querySelector(`[data-pick="${CSS.escape(focusPick)}"]`) || q).focus(NO_SCROLL);
@@ -7452,6 +7471,7 @@ async function pluginSignIn(id, e) {
   const go = scrollOnPurpose(e, 3000);
   if (!await show("providers")) return;
   closeModal();
+  pvListScroll = 0;
   adding = true; editing = null; draft = null; presetQuery = "";
   renderProviders();
   startSignIn(id);
@@ -8340,16 +8360,8 @@ function proxyOfDraft() {
   return (draft.proxyURL || "").trim() || null;
 }
 
-// accountProxyPicker: one proxy per account of a subscription holding
-// several (gakki: one Codex account through one proxy, another through
-// another) — the provider's own (the row above), none, or its own address.
-const ACCOUNT_PROXY_HINT = "Each account can go through a proxy of its own; Provider's proxy is the one above";
-function accountProxyPicker(a, p) {
-  const ls = [...(a?.logins || [])];
-  ls.sort((x, y) => (y.active ? 1 : 0) - (x.active ? 1 : 0));
-  return proxyLines(ls.map((l) => ({ k: l.user.toLowerCase(), name: accountShownOf(p, l.user), user: l.user })), ACCOUNT_PROXY_HINT);
-}
-// keyProxyPicker is accountProxyPicker for a provider's keys (Beyfish_Wang
+// keyProxyPicker is accountProxyPicker (acctfind.js, which an editor
+// waits for) for a provider's keys (Beyfish_Wang
 // on X: 不同 key 走不同的代理), each by its fingerprint, named as the
 // Accounts list names it. null for a provider with one key.
 const KEY_PROXY_HINT = "Each key can go through a proxy of its own; Provider's proxy is the one above";
@@ -9140,7 +9152,6 @@ function holdModal(later) {
     if (s) { modalHold.at = s; y = modalDepth(s, d); stood = y != null; }
   }
   if (y == null && d.contains(document.activeElement)) { modalHold.at = document.activeElement; y = modalDepth(modalHold.at, d); }
-  const want = modalHold.off + (y == null ? 0 : modalHold.y - y);
   const c = getComputedStyle(m), h = d.getBoundingClientRect().height;
   const space = m.clientHeight - parseFloat(c.paddingTop) - parseFloat(c.paddingBottom);
   if (!modalHold.touched) {
@@ -9158,6 +9169,10 @@ function holdModal(later) {
     modalHold.screen = modalHold.off + modalHold.y + modalScrolled(modalHold.at);
     return;
   }
+  // The top recovered from a press's scale can be a fraction of a pixel
+  // off. As for the scroll correction below, don't add that to each press.
+  const shift = y == null ? 0 : modalHold.y - y;
+  const want = modalHold.off + (Math.abs(shift) < 0.5 ? 0 : shift);
   // grown to the window's foot it stays, capped there, its fields scrolling;
   // it moves up only for a window grown too short to show half of it
   modalHold.off = Math.max(0, Math.min(want, Math.max(space - h, modalHold.off), space / 2));
@@ -9267,8 +9282,15 @@ function keepPin() {
   }).observe(m);
   new MutationObserver(() => holdModal()).observe(d, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class", "hidden", "open"] });
   // the reader's own press or key: from here the dialog holds its place
-  // a key switch pressed: WebKit then focuses its row, marked by focusin
-  m.addEventListener("pointerdown", (e) => { modalHold.touched = true; modalHold.key = !!e.target.closest(".key-switch"); modalMark(e.target); }, true);
+  m.addEventListener("pointerdown", (e) => {
+    modalHold.touched = true;
+    // a key switch pressed: WebKit then focuses its row, marked by focusin
+    modalHold.key = !!e.target.closest(".key-switch");
+    // Hold the button throughout the press. While it scales, modalDepth
+    // measures its top. On release a label inside it would measure lower
+    // by its inset, lifting the dialog by that much on every click.
+    modalMark(e.target.closest("button") || e.target);
+  }, true);
   m.addEventListener("keydown", () => { modalHold.touched = true; }, true);
   m.addEventListener("focusin", (e) => { if (!modalRefocus) modalMark(e.target); }, true);
   // a scroll moves the marked element, never the dialog: one held low with
@@ -9962,7 +9984,7 @@ function drawEditor(p, presetID) {
     advIn.append(...field(t("Fallback"), renderFallback(p), fallbackHint(p)));
     const proxies = el("div", "stack");
     proxies.append(proxyPicker());
-    const perAccount = subOf(a.agent) ? accountProxyPicker(a, p) : null;
+    const perAccount = subOf(a.agent) ? self.accountProxyPicker?.(a, p) : null;
     if (perAccount) proxies.append(perAccount);
     advIn.append(...field(t("Proxy"), proxies));
     advIn.append(...concurrencyField(p), ...gatewayKeysRow(p), ...agentAccountsRow(p), ...apartRow(p));
@@ -10992,13 +11014,14 @@ async function discoverLocalProviders(force = false) {
 }
 
 function renderProviderDiscovery() {
-  const hint = $("#providerDiscovery");
+  const hint = $("#providerDiscovery"), after = $("#view-providers > .after-list");
   const fresh = providerDiscovery.filter((c) => !discoveryIgnored.has(c.fingerprint));
   const count = fresh.length, compact = !!providers?.providers.length;
   hint.hidden = !count || !!providers?.fileError;
+  if (after) after.hidden = !compact || hint.hidden || adding;
   if (hint.hidden) return;
   hint.classList.toggle("compact", compact);
-  const parent = compact ? $("#addProvider").parentElement : $("#view-providers");
+  const parent = compact ? after : $("#view-providers");
   if (hint.parentElement !== parent) parent.insertBefore(hint, compact ? null : $("#pvGroups") || $("#providers"));
   $("#providerDiscoveryCount").textContent = t(count === 1 ? "Found 1 local provider configuration" : "Found {n} local provider configurations", { n: count });
   const sources = [...new Set(fresh.map((c) => c.source))].join(" · ");
@@ -13800,6 +13823,8 @@ function renderAccounts(a, p) {
     if (sub.importable && (a.agent === "claude" || a.agent === "codex")) list.append(addRow(t("Export accounts to a file…"), () => startExport(a.agent), EXPORT_GLYPH));
   }
   arrangeAccountRows(list, p);
+  // a search over many (acctfind.js)
+  self.acctFind?.(list, p, ls, a);
   return list;
 }
 
@@ -15826,101 +15851,43 @@ function atAddress(urls, origin) {
   return out;
 }
 
-// the sheet opens below the list: it unrolls on the rows' spring and the
-// view goes down with it. The button stays at the view's foot however long
-// the list is; with the sheet already open it takes the view down to it,
-// and it steps aside while the sheet's head is in sight.
-$("#addProvider").onclick = (e) => {
+// Plan A: Add provider sits at #pvHead's top-right and swaps the Providers
+// view in place so only one search box is ever shown; Back to added returns
+// to the added list at the scroll position the reader left it at.
+let pvListScroll = 0;
+function openAddSheet() {
   const view = $("#view-providers"), sheet = $("#addSheet");
+  if (pvSel) self.endPicking?.();
   if (!adding) {
-    adding = true; reEdit(null);
-    return unrollSheet(view, sheet, e);
+    pvListScroll = view.scrollTop;
+    if (pvQuery && !$("#pvNone").hidden) presetQuery = $("#pvQ").value.trim();
   }
-  if (!scrollOnPurpose(e, 700)) return;
-  const from = view.scrollTop;
-  const to = Math.min(from + sheet.getBoundingClientRect().top - view.getBoundingClientRect().top - 12, view.scrollHeight - view.clientHeight);
-  if (calm()) { view.scrollTop = to; return; }
-  const t0 = performance.now(), ease = (x) => 1 - Math.pow(1 - x, 3);
-  let set = from;
-  const step = (now) => {
-    if (Math.abs(view.scrollTop - set) > 2) return; // the reader took it
-    const x = Math.min(1, (now - t0) / 520);
-    view.scrollTop = Math.round(from + (to - from) * ease(x));
-    set = view.scrollTop;
-    if (x < 1) requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
-};
-new IntersectionObserver(([en]) => {
-  $("#view-providers .after-list").classList.toggle("away", !en.target.hidden && en.isIntersecting);
-}, { root: $("#view-providers") }).observe($("#addSheet"));
-// the add bar paints the page's ground only while rows scroll under it:
-// at the list's end it is the button alone, as on a plain page (Antony
-// Starr on Discord: a band of its own over the picture)
-new IntersectionObserver(([en]) => {
-  $("#view-providers .after-list").classList.toggle("over", !en.isIntersecting);
-}, { root: $("#view-providers") }).observe($("#pvEnd"));
-
-// closeAddSheet rolls the sheet up. The page doesn't hold on to the close
-// clicked in it: what goes away goes, and the list ends at the view's foot as
-// it did before the sheet opened. Held, the view kept the sheet's height as
-// empty room under the list (the blank #433 was about).
-function closeAddSheet() {
-  const view = $("#view-providers"), sheet = $("#addSheet");
-  if (!adding) return;
   if (held?.v === view) held = null;
   setRoom(view, 0);
+  adding = true;
+  reEdit(null);
+  readerScrolls(200);
+  view.scrollTop = 0;
+  arrived(view);
+  self.addToolsFloat?.(true);
+  if (!calm()) sheet.animate([{ opacity: 0, transform: "translateY(4px)" }, { opacity: 1, transform: "none" }], { duration: 180, easing: "cubic-bezier(.23, 1, .32, 1)" });
+  const q = presetQuery ? sheet.querySelector(".find") : null;
+  if (q) { q.focus(NO_SCROLL); q.select(); } else view.focus(NO_SCROLL);
+}
+$("#addProvider").onclick = openAddSheet;
+
+// closeAddSheet swaps back to the added providers list, restoring the saved
+// list scroll position and returning focus to Add provider.
+function closeAddSheet() {
+  if (!adding) return;
   addReturnPick = null;
-  rollUpSheet(sheet, () => {
-    adding = false; editing = null; draft = null; presetQuery = "";
-    renderProviders();
-    setRoom(view, 0);
-    // back from stepping aside now, not when the observer next looks, so it
-    // can take the focus
-    view.querySelector(".after-list").classList.remove("away");
-    $("#addProvider").focus(NO_SCROLL);
-  });
+  adding = false; editing = null; draft = null; presetQuery = "";
+  renderProviders();
+  $("#addProvider").focus(NO_SCROLL);
 }
 $("#addSheet").addEventListener("click", (e) => {
   addReturnPick = e.target.closest("[data-pick]")?.dataset.pick || null;
 }, true);
-
-// unrollSheet grows a new sheet at a view's foot, scrolling the view by
-// the room it has made until its top is 12px under the view's; the reader
-// scrolling takes over
-function unrollSheet(view, sheet, e) {
-  const from = view.scrollTop, room = view.scrollHeight - view.clientHeight;
-  const to = Math.max(from, Math.min(from + sheet.getBoundingClientRect().top - view.getBoundingClientRect().top - 12, room));
-  const h = sheet.offsetHeight;
-  // how tall the sheet is when it reaches the view's foot, where the view
-  // can start to move: from there the view goes down as it grows
-  const x0 = Math.max(0, h - (room - from));
-  const go = scrollOnPurpose(e, ROW_OPEN.ms + 300); // opened by a click, not by code
-  if (!h || calm()) { if (go) view.scrollTop = to; return; }
-  const pad = getComputedStyle(sheet);
-  sheet.style.overflow = "hidden";
-  const grow = sheet.animate([
-    { height: "0px", paddingTop: "0px", paddingBottom: "0px" },
-    { height: h + "px", paddingTop: pad.paddingTop, paddingBottom: pad.paddingBottom },
-  ], { duration: ROW_OPEN.ms + 60, easing: `cubic-bezier(${ROW_OPEN.ease})` });
-  for (const c of sheet.children) {
-    c.animate([{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }],
-      { duration: 260, delay: 40, easing: "cubic-bezier(.23, 1, .32, 1)", fill: "backwards" });
-  }
-  // what the view is at once the sheet starts at no height: a page that
-  // was scrolled to its end is clamped shorter (WebKit), not moved by the reader
-  let set = view.scrollTop;
-  const follow = () => {
-    if (!go || Math.abs(view.scrollTop - set) > 2) return; // the reader took it
-    const done = grow.playState === "finished";
-    view.scrollTop = Math.round(from + (to - from) * (done ? 1 : Math.min(1, Math.max(0, sheet.offsetHeight - x0) / (h - x0))));
-    set = view.scrollTop; // as far as there was room for
-    if (!done) requestAnimationFrame(follow);
-  };
-  const end = () => { sheet.style.overflow = ""; };
-  grow.finished.then(() => { end(); follow(); }, end);
-  requestAnimationFrame(follow);
-}
 
 // unrollInView: the agents' scroll unrolls under the button clicked for it,
 // and in a view with no more room below (the panel at its tallest, the
@@ -15947,21 +15914,6 @@ function unrollInView(fold, button, e) {
     else grown.disconnect();
   };
   requestAnimationFrame(frame);
-}
-
-// rollUpSheet closes it the other way, quicker, and then does what closing
-// it does.
-function rollUpSheet(sheet, then) {
-  if (calm()) return then();
-  const pad = getComputedStyle(sheet);
-  sheet.style.overflow = "hidden";
-  const a = sheet.animate([
-    { height: sheet.offsetHeight + "px", paddingTop: pad.paddingTop, paddingBottom: pad.paddingBottom, opacity: 1 },
-    { height: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: 0 },
-  ], { duration: ROLLUP.ms - 80, easing: `cubic-bezier(${ROLLUP.ease})`, fill: "forwards" });
-  // held shut until it is hidden, then let go, so it is never seen whole again
-  const done = () => { then(); a.cancel(); sheet.style.overflow = ""; };
-  a.finished.then(done, done);
 }
 
 // ---------- usage ----------
@@ -19678,7 +19630,13 @@ async function loadSettings() {
   const since = prefsWrites;
   if (fontList === null && !fontListError) loadFonts();
   const s = await api("settings");
-  if (!prefsSettled(since) && prefs) return; // the save draws the page when it's in
+  // a write overlapped this read, so its answer may be older than the
+  // write's: read again in a moment, until a read no write overlapped
+  // draws the page. Returning alone left Settings blank when it was
+  // opened from a Hide's status line while the write was out (chen,
+  // 12-18), as those writes (Routing's Hides, the guide's x) don't draw
+  // Settings themselves
+  if (!prefsSettled(since) && prefs) return void setTimeout(() => loadSettings().catch(settingsUnread), 300);
   // the state's copy too, which the other pages draw from (#1433)
   prefs = state.settings = s;
   applyFeatures(s.builtins);
@@ -20576,10 +20534,15 @@ function renderTrayUsage(s, keep) {
   const mac = document.body.classList.contains("mac");
   $("#trayUsageSub").textContent = mac ? t("Show your subscriptions' allowances, or the tokens and cost of today or the last 7 days, beside magpie's icon in the menu bar, side by side, refreshed every few minutes")
     : t("Show your subscriptions' allowances, or the tokens and cost of today or the last 7 days, when pointing at magpie's tray icon, refreshed every few minutes");
-  const ids = s.trayUsages || (s.trayUsage ? [s.trayUsage] : []);
-  const pill = el("button", "proto pick" + (ids.length ? " set" : ""));
+  let ids = s.trayUsages || (s.trayUsage ? [s.trayUsage] : []);
+  // its menu open on the pill drawn before: that pill stays, told what is
+  // saved now, so the ticks go on in the same menu
+  const held = protoMenu?.anchor.parentNode === $("#trayUsagePick") ? protoMenu.anchor : null;
+  held?.trayAgain(ids, keep);
+  const pill = held || el("button", "proto pick");
   pill.type = "button";
   const paint = () => {
+    pill.classList.toggle("set", !!ids.length);
     const card = (quotas || []).find((q) => trayCardID(q) === ids[0] || q.provider + IN_USE === ids[0]);
     const total = TRAY_TOTALS.find(([v]) => v === ids[0]);
     pill.replaceChildren(el("span", "", !ids.length ? t("Off")
@@ -20613,9 +20576,16 @@ function renderTrayUsage(s, keep) {
       opts.push({ v: id, name: q?.name || id.split("|")[0], note: id.endsWith(IN_USE) ? "Account in use" : id.split("|")[1] || "" });
     }
     if (!cards.length) opts.push({ v: "\x00", name: "No subscriptions yet", note: "Sign in to one, or add a plan's key, and it shows on the Usage page" });
-    openProtoMenu(pill, opts, ids, (trayUsages) => savePrefs({ ...keep, trayUsages }), "Shown beside the icon");
+    // each tick saved as it is made, and the pill and the rows under it
+    // drawn for it at once, before the save is answered: the menu bar drew
+    // a tick only once the menu was shut (live)
+    openProtoMenu(pill, opts, ids, (trayUsages) => {
+      savePrefs({ ...keep, trayUsages });
+      renderTrayUsage({ ...s, trayUsages }, keep);
+    }, "Shown beside the icon", "", "left", true);
   };
-  pill.onclick = async (e) => {
+  if (!held) pill.trayAgain = (now, k) => { ids = now; keep = k; paint(); };
+  if (!held) pill.onclick = async (e) => {
     e.stopPropagation();
     if (pill.classList.contains("open")) return closeProtoMenu();
     if (quotas) return open();
@@ -20627,7 +20597,7 @@ function renderTrayUsage(s, keep) {
     loading.open();
   };
   if (trayUsageLoading) { trayUsageLoading.open = open; pill.classList.add("busy"); }
-  $("#trayUsagePick").replaceChildren(pill);
+  if (!held) $("#trayUsagePick").replaceChildren(pill);
   // how often it is asked for again, and whether it reads as used or left —
   // the Usage page's choice too (#122); none when allowances are read only
   // when asked and no total is shown: the cards then keep the last reading
@@ -20636,23 +20606,19 @@ function renderTrayUsage(s, keep) {
     (trayUsageEvery) => savePrefs({ ...keep, trayUsageEvery })));
   // only the Mac's menu bar draws the cards, with their logos or without
   $("#trayLogosRow").hidden = !ids.length || !mac;
-  $("#trayLogosSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s.trayNoLogos ? "off" : "on",
-    (v) => savePrefs({ ...keep, trayNoLogos: v === "off" })));
+  $("#trayLogosSegs").replaceChildren(segsOO(!s.trayNoLogos, (on) => savePrefs({ ...keep, trayNoLogos: !on })));
   // and beside magpie's icon or alone
   $("#trayBirdRow").hidden = !ids.length || !mac;
-  $("#trayBirdSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s.trayNoBird ? "off" : "on",
-    (v) => savePrefs({ ...keep, trayNoBird: v === "off" })));
+  $("#trayBirdSegs").replaceChildren(segsOO(!s.trayNoBird, (on) => savePrefs({ ...keep, trayNoBird: !on })));
   // and each window's Pace number beside its figure (fflake33), off unless
   // asked for, as it widens every card; not where the tray shows no text
   $("#trayPaceRow").hidden = !ids.length || document.documentElement.classList.contains("win");
-  $("#trayPaceSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s.trayPace ? "on" : "off",
-    (v) => savePrefs({ ...keep, trayPace: v === "on" })));
+  $("#trayPaceSegs").replaceChildren(segsOO(s.trayPace, (on) => savePrefs({ ...keep, trayPace: on })));
   // a card's windows, Windows' figure and Claude's logo, each gone with no card (traywindows.js)
   modDraw("trayWindowsRow", () => import("./traywindows.js"), () => trayWindowsRow(s, keep, ids, mac));
   // and the cost beside magpie's own totals, in their cards and the
   // tooltip, which every OS shows with or without cards (BussanQ)
-  $("#trayCostSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s.trayNoCost ? "off" : "on",
-    (v) => savePrefs({ ...keep, trayNoCost: v === "off" })));
+  $("#trayCostSegs").replaceChildren(segsOO(!s.trayNoCost, (on) => savePrefs({ ...keep, trayNoCost: !on })));
 }
 const TRAY_EVERY = [1, 3, 5, 10, 30];
 // the totals the menu bar can show beside the allowances (gui.trayTotal)
@@ -20953,7 +20919,9 @@ function renderAgentPrefs() {
   // Default window: each model's listed window, not the most it takes
   // (settings.DefaultWindow; Mahiro on Discord)
   const compactSegs = segs([["off", t("Compact at {n}", { n: at.toUpperCase() })], ["default", t("Default window")], ["on", t("Full window")]],
-    s.fullContext ? (s.defaultWindow ? "default" : "on") : "off", (v) => setCompact(v === "default" ? { on: true, default: true } : { on: v === "on" }));
+    // the size it says is picked, 272K too: kept apart from magpie's
+    // default, which gives way to a model's longer limit (Brian on Discord)
+    s.fullContext ? (s.defaultWindow ? "default" : "on") : "off", (v) => setCompact(v === "default" ? { on: true, default: true } : v === "on" ? { on: true } : { on: false, at: s.compactAt || 272000 }));
   const compactNum = input(s.compactAt ? at : "", "272k");
   compactNum.className = "words compact-num";
   compactNum.hidden = !!s.fullContext;
@@ -21446,7 +21414,10 @@ function maskValue(p) {
   }).catch(() => null);
 }
 // maskTip shows what a masked value was beside it, while it is pointed at
-// or focused: its kind, who found it, and the value itself, asked for then
+// or focused: its kind, who found it, and the value itself, asked for then.
+// One no longer known says v.gone, the caller's words for why: Redact's
+// says a restart only for a value masked before this magpie started
+// (masking.go), and otherwise that memory let it go (sppp on Discord)
 let maskTipEl = null;
 function maskTip(anchor, v) {
   maskTipOff();
@@ -21471,7 +21442,7 @@ function maskTip(anchor, v) {
     if (maskTipEl !== tip) return;
     if (s === null) {
       val.className = "v gone";
-      val.textContent = t("Not in memory: magpie has restarted since. The value itself is never written to disk");
+      val.textContent = v.gone;
     } else val.textContent = s;
     place();
   });
@@ -22424,7 +22395,7 @@ if (mode === "window") for (const b of $("#nav").querySelectorAll("button[data-v
   b.onpointerdown = (e) => { if (e.button === 0) navTopGo(b, true); };
   b.onpointercancel = () => navTopGo(navTopOn(), true);
   b.onpointerleave = (e) => { if (e.buttons & 1) navTopGo(navTopOn(), true); };
-  b.onclick = () => { if (window.navFold?.(b.dataset.view)) return b.blur(); show(b.dataset.view).then((went) => { if (!went) navTopGo(navTopOn(), true); }); b.blur(); };
+  b.onclick = () => { if (window.navFold?.(b.dataset.view)) return b.blur(); if (b.dataset.view === "providers" && view === "providers" && adding && providers?.providers.length && editing === null && !importing && !importingApps) { closeAddSheet(); return b.blur(); } show(b.dataset.view).then((went) => { if (!went) navTopGo(navTopOn(), true); }); b.blur(); };
 }
 // gateway mode's pages' tabs; the page open, one of them, gives way to Providers
 function setGatewayMode(on, why) {
@@ -23487,6 +23458,10 @@ let providerWordsRead = false;
 // noteAccounts: an answer's user, account, route account (kind account),
 // or an API key as shown, masked: a provider's, a search vendor's, a
 // group's, magpie's own (#8165)
+// An alias is an account's only on an account's record, which names its
+// provider (a usage card, a key's window): a model option's alias is the
+// model id a dated one is another name of (claude-opus-4-5, #496), and
+// noted as an account it was blurred on every page (TonyRL on Discord)
 function noteAccounts(x, depth = 0) {
   if (!x || typeof x !== "object" || depth > 8) return;
   if (Array.isArray(x)) { for (const v of x) noteAccounts(v, depth + 1); return; }
@@ -23509,7 +23484,7 @@ function noteAccounts(x, depth = 0) {
       // an alias, not the user's own (named, #3656)
       // a key's card (key, its fingerprint) has the key's name or mask as
       // its user: the user's own label, or the mask noted with its key
-      if ((k === "user" && !(x.key && x.provider && !x.from)) || k === "account" || k === "masked" || (k === "alias" && !x.named) || (k === "who" && x.kind === "account")) noteAccount(v);
+      if ((k == "user" && !(x.key && x.provider && !x.from)) || k == "account" || k == "masked" || (k == "alias" && !x.named && x.provider) || (k == "who" && x.kind === "account")) noteAccount(v);
     } else if (k === "who" && x.kind === "account" && Array.isArray(v)) for (const w of v) noteAccount(w);
     else if (v && typeof v === "object") noteAccounts(v, depth + 1);
   }

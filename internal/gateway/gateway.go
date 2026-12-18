@@ -1292,9 +1292,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		}
 		s.subscription.abortAll()
 		close(s.sessionsSaved)
-		provider.FlushServed() // what answered last, kept for the next start and the CLI
-		flushSticks()          // who answered which conversation, for the next start or the magpie handed over to
-		redact.FlushSent()     // how each text sent was masked, so the next start sends it the same
+		provider.FlushServed()       // what answered last, kept for the next start and the CLI
+		provider.FlushQuotaHistory() // the accounts' readings since the last write
+		flushSticks()                // who answered which conversation, for the next start or the magpie handed over to
+		redact.FlushSent()           // how each text sent was masked, so the next start sends it the same
 		// the MCP servers the hub started end with the gateway
 		StopHub()
 	}()
@@ -2520,6 +2521,11 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	// OpenCode's magpie plugin's (opencode_models.go)
 	if f := r.URL.Query().Get("format"); f == OpenCodeFormat || f == OpenCode2Format {
 		openCodeModels(w, r, f == OpenCode2Format)
+		return
+	}
+	// Codex's own list, at its custom provider's base_url (codexAsksList)
+	if codexAsksList(r) {
+		s.codexCatalog(w, r)
 		return
 	}
 	if waitsForList(r) {
@@ -13641,19 +13647,9 @@ func render(proto provider.Protocol, res Result, r *Request) []byte {
 
 // ---- small helpers ------------------------------------------------------------
 
-// dashScope reports whether p is Alibaba Cloud's Model Studio (DashScope,
-// Bailian, Qwen Cloud): Qwen's presets, or one of its hosts given as a
-// custom provider.
-func dashScope(p provider.Provider) bool {
-	switch p.VendorPreset() {
-	case "qwen", "qwen-cn", "qwen-token-plan", "bailian-token-plan", "alibaba-token-plan", "qwencloud", "qwencloud-token-plan":
-		return true
-	}
-	h := p.VendorHost()
-	return strings.HasPrefix(h, "dashscope") && strings.HasSuffix(h, ".aliyuncs.com") ||
-		strings.HasSuffix(h, ".maas.aliyuncs.com") || h == "maas.qianwenaiapi.com" || strings.HasSuffix(h, ".maas.qianwenaiapi.com") ||
-		h == "maas.qwencloudapi.com" || strings.HasSuffix(h, ".maas.qwencloudapi.com")
-}
+// dashScope reports whether p is Alibaba Cloud's Model Studio
+// (provider.Provider.DashScope).
+func dashScope(p provider.Provider) bool { return p.DashScope() }
 
 func streamOf(body []byte) bool {
 	var v struct {
