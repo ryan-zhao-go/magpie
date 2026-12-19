@@ -287,6 +287,7 @@ var notYet = map[string]string{
 	"GET /api/agents-off":                        A,  // agents_off.go
 	"POST /api/agents-off":                       A,  // agents_off.go
 	"GET /api/agents/cli":                        A,  // api.go
+	"GET /api/agents/cli/running":                W,  // api.go: what an update the window started prints, asked while it runs
 	"GET /api/agents/install":                    A,  // api.go
 	"GET /api/agents/preview/{id}":               A,  // api.go
 	"GET /api/agents/remote":                     U,  // remote_agents.go: other computers' callers, read from the usage log `magpie usage` lists
@@ -369,6 +370,7 @@ var notYet = map[string]string{
 	"POST /api/settings/full-context":            S2, // api.go
 	"POST /api/settings/github-token":            S2, // api.go
 	"POST /api/settings/guide":                   W,  // api.go
+	"POST /api/settings/gateway-key-usage":       W,  // caller_keys.go: the Gateway page's keys' usage lines hidden or shown
 	"POST /api/usefor":                           W,  // usefor.go: the sidebar's pages, by what the user does with magpie
 	"POST /api/usefor/hint":                      W,  // usefor.go: the Agents page's offer put away
 	"POST /api/usefor/show":                      W,  // usefor.go: a page brought back to the sidebar
@@ -674,6 +676,7 @@ var notYet = map[string]string{
 	"GET /api/usage/quotas/history/holds":        U,  // usage.go
 	"GET /api/usage/requests":                    U,  // usage.go
 	"GET /api/usage/requests/content":            U,  // usage.go
+	"GET /api/usage/spendcaps":                   U,  // usage.go: the tray panel's spend caps and budgets in one list; `magpie provider budget <id>` and `magpie provider spend-cap <id>` say each provider's
 	"GET /api/usage/traffic":                     U,  // usage.go: the live rate
 	"POST /api/usage/checkin-account":            U,  // usage.go: one account now; `magpie accounts checkin` does every account
 	"POST /api/usage/clear":                      U,  // usage.go

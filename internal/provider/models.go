@@ -1847,7 +1847,9 @@ func (p Provider) fetchPerKey(ctx context.Context, keys []KeyAccount) ([]catalog
 			// Plan beside its pay as you go): the plan's models, unasked
 			l = fetched{models: ms, base: cmp.Or(q.Base(Chat), q.Base(Anthropic))}
 		} else {
-			l, err = q.fetchOne(ctx)
+			// through the key's own proxy (AccountProxies), not the
+			// first key's that ctx came with
+			l, err = q.fetchOne(q.Via(ctx))
 		}
 		if err != nil {
 			lastErr = err
@@ -3202,7 +3204,8 @@ func (p Provider) servedByCursor() bool {
 // cursorFastPrice is Cursor's price for its fast id of a Grok model
 // (cursorFastPrices), on a Cursor account only: elsewhere a "-fast" Grok
 // id is a model of its own (xAI's grok-4-fast is $0.2 / $0.5), not this
-// mode, and Grok Build's grok-4.7-build-fast has no published price.
+// mode, and Grok Build's grok-4.7-build-fast is priced as Grok's
+// (grokFastPrice, MakerPrice).
 func (p Provider) cursorFastPrice(model string) (catalog.Price, bool) {
 	if !p.servedByCursor() {
 		return catalog.Price{}, false
@@ -3277,14 +3280,22 @@ func (p Provider) openDesignSamePrice(model string) (catalog.Price, bool) {
 }
 
 // GrokFastTimes is how many times its model's price xAI sells a Grok
-// model's fast variant at (grokFastPrice).
+// model's fast variant at (grokFastPrice, MakerPrice): xAI's "twice the
+// price" (above), and Grok Build 1.0.112's own model list, which describes
+// grok-4.7-build-fast as "Fast variant. 2x the price." (its
+// models_cache.json, read 2026-12-19). Grok Build doesn't price a call
+// itself: its usage.json's costUsdTicks is what xAI's reply says
+// (cost_in_usd_ticks).
 const GrokFastTimes = 2
 
 // GrokBuildFast is the Grok model id is Grok Build's fast variant of
-// (grok-4.7-build-fast is grok-4.7's), and whether it is one: for a Grok
-// CLI session, which names it bare, priced as grokFastPrice prices it.
+// (grok-4.7-build-fast is grok-4.7's, for any version, at a window and
+// under a vendor's path too), and whether it is one: for a Grok CLI
+// session, which names it bare, priced as grokFastPrice prices it. Only
+// -fast: no other -build suffix has a price xAI or Grok Build gives.
 func GrokBuildFast(id string) (string, bool) {
-	m := grokBuildFast.FindStringSubmatch(strings.ToLower(strings.TrimSpace(id)))
+	id = strings.ToLower(strings.TrimSpace(id))
+	m := grokBuildFast.FindStringSubmatch(id[strings.LastIndexByte(id, '/')+1:])
 	if m == nil {
 		return "", false
 	}
@@ -3413,6 +3424,18 @@ func MakerPrice(model string) (catalog.Price, bool) {
 	}
 	if f, ok := mythosFable(model); ok {
 		return MakerPrice(f)
+	}
+	// Grok Build's fast variant at twice its model's price, as its own
+	// model list says ("Fast variant. 2x the price.") and a Grok account's
+	// call on it is priced (grokFastPrice): a call read from Grok Build's
+	// session file came to Usage with tokens and no cost (lingran7031 on X).
+	// Every name it is priced by, so at an effort too.
+	for _, m := range names {
+		if base, ok := GrokBuildFast(m); ok {
+			if pr, ok := MakerPrice(base); ok {
+				return pr.Times(GrokFastTimes), true
+			}
+		}
 	}
 	return catalog.Price{}, false
 }
@@ -4039,10 +4062,13 @@ var modelWindow = lazyre.New(`^([^@]+)@[0-9]+[km]$`)
 // according to OpenAI's rate card (2026-09-30):
 // https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing
 // This is a list-price estimate, not evidence of a response's served model.
-// Other names without catalog prices stay unpriced here (grok-4.7-build,
-// grok-4.7-mini, grok-4.7-fast); a Cursor account's fast ids are priced at
-// Cursor's own fast rate (Provider.cursorFastPrice), and a Grok account's
-// grok-4.7-build-fast at twice grok-4.7's (Provider.grokFastPrice).
+// For a Grok id xAI serves a model under (grok-4.7-build, at a window or
+// an effort too), the model it is (grokBuildBase).
+// Other names without catalog prices stay unpriced here (grok-4.7-mini,
+// grok-4.7-fast); a Cursor account's fast ids are priced at
+// Cursor's own fast rate (Provider.cursorFastPrice), and
+// grok-4.7-build-fast at twice grok-4.7's (Provider.grokFastPrice on a
+// Grok account, MakerPrice anywhere else).
 // Antigravity's Orchestrator ids are priced as the Gemini model each one
 // is (antigravityRoles).
 func pricedNames(model string) []string { return pricedNamesTo(nil, model) }
@@ -4080,7 +4106,44 @@ func pricedNamesTo(dst []string, model string) []string {
 	if m, ok := antigravityRole(l); ok {
 		out = append(out, m)
 	}
+	// a Grok id's serving name, the model's own id after each name above
+	// that is one (grok-4.7-build, grok-4.7-build@500k → grok-4.7); the
+	// check first, as every model of every provider's list is priced on
+	// each poll
+	if strings.Contains(l, "-build") {
+		for i, n := len(dst), len(out); i < n; i++ {
+			if base, ok := grokBuildBase(strings.ToLower(strings.TrimSpace(out[i]))); ok && !slices.Contains(out, base) {
+				out = append(out, base)
+			}
+		}
+	}
 	return out
+}
+
+// grokBuildBase is the Grok model the lower-cased id l is xAI's serving
+// name of, and whether it is one: grok-4.7-build is grok-4.7, with a path
+// too (x-ai/grok-4.7-build). xAI answers a request for grok-4.7 as
+// grok-4.7-build (#1455), and Grok Build names its calls by that name in
+// its session files (usage.json's modelUsage, read by the Sessions page
+// and Usage), so they had tokens and no cost (lingran7031 on X). xAI's
+// price list (https://docs.grok.com/docs/models, read 2026-12-18) has no
+// -build id, and Grok Build itself prices the calls at the model's: its
+// own usage.json gives grok-4.7-build calls a costUsdTicks of exactly
+// grok-4.7's $2 input, $0.5 cache read and $6 output per million, and
+// grok-4.5-build's grok-4.5's. Only a grok-<version> id: another
+// vendor's -build, or xAI's grok-build-0.1, a model priced of its own,
+// is not read this way; Grok Build's fast variant, grok-4.7-build-fast,
+// is priced as a fast one (GrokBuildFast).
+func grokBuildBase(l string) (string, bool) {
+	base, ok := strings.CutSuffix(l, "-build")
+	if !ok {
+		return "", false
+	}
+	last := base[strings.LastIndexByte(base, '/')+1:]
+	if len(last) <= len("grok-") || !strings.HasPrefix(last, "grok-") || last[len("grok-")] < '0' || last[len("grok-")] > '9' {
+		return "", false
+	}
+	return base, true
 }
 
 // geminiTrialBase is the Gemini model the lower-cased id l is the trial

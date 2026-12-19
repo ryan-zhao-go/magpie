@@ -30,6 +30,22 @@ function keep(k, v) { try { localStorage.setItem("magpie." + k, JSON.stringify(v
 // The panel stays attached to the tray; on Linux it is dragged by its
 // header, as KWin places a Wayland window with no title bar (#1283, #1430).
 if (mode === "panel" && !document.body.classList.contains("linux")) $("header.top").style.setProperty("--wails-draggable", "no-drag");
+// wordsDragged: words dragged across (or double-clicked) in a row or card
+// that opens on a click are being selected to copy (tmr11235 on X), so
+// the click that ends the drag opens nothing. A click with words selected
+// elsewhere, or that only clears a selection, still opens; a button, a link
+// and a field keep their clicks. One listener for every row, before theirs.
+// The selection is read only when it changed since the press: reading it
+// lays the page out, and laid out on every click it moved the panel's
+// profiles a pixel as their details closed (profile-details.test.cjs).
+let selMoved = 0;
+document.addEventListener("selectionchange", () => selMoved = 1);
+addEventListener("pointerdown", () => selMoved = 0, true);
+addEventListener("click", function wordsDragged(e) {
+  if (!selMoved || !e.detail) return;
+  const s = getSelection(), at = e.target;
+  if (("" + s).trim() && at.contains?.(s.focusNode) && !at.closest("button, a[href], input, textarea, label, summary, [role=switch], [role=tab], [role=menuitem], [role=option], [contenteditable]")) e.stopPropagation();
+}, true);
 // `magpie web`: the page in a browser tab, with no window of the app's
 // around it — it opens links itself, and what is the desktop's is left out
 const web = !!window.bootPrefs?.web;
@@ -192,7 +208,7 @@ async function api(path, body, heads, signal) {
       err.message = t("magpie can't save into {path}: it belongs to another user", { path: data.blocked });
       setTimeout(() => configBlockedAsk(data.blocked), 0);
     }
-    if (data?.output) err.output = data.output; // what an agent's uninstall printed
+    if (data?.output) err.output = data.output, err.command = data.command; // what an agent's uninstall or update ran and printed
     if (data?.why) err.why = data.why; // a failed move's reason, said in the reader's language
     if (data?.changed) err.changed = data.changed; // an undo's parts changed since (davsync/undo-sync)
     if (data?.said) err.message = t(data.said, data); // an i18n.js key (api.go)
@@ -306,6 +322,7 @@ const CHEV = "m5.5 6.8 2.5 2.5 2.5-2.5";
 // three dots, a row's actions (drawn with a thick round stroke)
 const DOTS = "M3.5 8h.01M8 8h.01M12.5 8h.01";
 const CHEV_R = "m6.5 4.5 3 3.5-3 3.5";
+const CHEV_L = "m9.5 4.5-3 3.5 3 3.5";
 const CHECK = "m3.5 8.5 3 3 6-7";
 const CROSS = "M4.5 4.5l7 7M11.5 4.5l-7 7";
 const PLUS = "M8 3.5v9M3.5 8h9";
@@ -1628,8 +1645,8 @@ function connectLine(a, kind) {
 const hasAgentAbout = (a) => !!(a && (/^https?:\/\//i.test((a.website || "").trim()) || a.description || (a.descriptions && Object.keys(a.descriptions).length)));
 function bindDisclose(row, link) {
   row.onclick = (ev) => {
+    // a click that ends a text selection never gets here (wordsDragged)
     if (ev.target.closest("button, a, input, label, [role], .ag-exp, .ag-handle")) return;
-    if (!getSelection()?.isCollapsed) return; // words being selected
     link.click();
   };
 }
@@ -2004,7 +2021,7 @@ function guideCard(g) {
       b.disabled = !ready || !!guideBusy;
       b.classList.toggle("busy", guideBusy === a.id);
       b.title = ready ? t("Switch on and {agent}'s model list gets magpie's models", { agent: a.name }) : t("Add a key or a subscription first; then there are models to connect");
-      b.onclick = (e) => { e.stopPropagation(); guideConnect(a, e); };
+      b.onclick = (e) => { e.stopPropagation(); guideDo("guideConnect", a, e); };
       chips.append(b);
     }
     if (found.length > GUIDE_CHIPS) chips.append(el("span", "guide-more", t("+{n} more below", { n: found.length - GUIDE_CHIPS })));
@@ -2064,30 +2081,6 @@ function guideRedraw() {
   if (!list || !state) return;
   agentsLead(list);
   fit();
-}
-
-async function guideConnect(a, ev) {
-  if (guideBusy) return;
-  guideBusy = a.id;
-  guideRedraw();
-  try {
-    state = await api("agents/connect/" + a.id, {});
-    guideBusy = "";
-    renderAgents();
-    saidOk(null, 7000, a, state.connected);
-  } catch (err) {
-    guideBusy = "";
-    guideRedraw();
-    // every model taken out of its list: its list opens at its chip, as
-    // at the row's switch (connectSwitch)
-    const chip = err.code === "all_hidden" && document.querySelector(`.guide-agent[data-id="${CSS.escape(a.id)}"]`);
-    if (chip) {
-      noneLeft(a);
-      openAgentModels(a, chip, ev);
-      return;
-    }
-    status(t(err.message), "err");
-  }
 }
 
 const guideDo = (f, ...a) => import("./guideback.js").then(() => window[f](...a), statusErr);
@@ -2667,6 +2660,7 @@ function cliTag(a) {
     paintCLIButton(b, c, cliBusy.has(a.id));
     b.onclick = (e) => { e.stopPropagation(); updateCLI(a, b); };
     box.append(b);
+    if (cliBusy.has(a.id)) self.cliRunTag?.(a.id, b, box); // drawn again mid-run (agentcli.js)
   }
   // the desktop app (the Codex app, #1334): its version, which updates
   // itself; one connection serves the app and the CLI
@@ -2924,7 +2918,7 @@ async function saveArrangement(order, hidden, shown) {
   state.settings = { ...prev, agentOrder: order, agentsHidden: hidden, agentsShown: shown };
   renderAgents();
   try {
-    const s = await api("agents/arrange", { order, hidden, shown });
+    const s = await writingPrefs(api("agents/arrange", { order, hidden, shown }));
     arranged(s);
   } catch (e) {
     state.settings = prev;
@@ -2976,7 +2970,7 @@ const HERE_GLYPH = "M3.5 4.5h9v6h-9zM2 12.5h12";
 const isHere = (a) => !!state.settings?.agentsHere?.includes(a.id);
 async function setAgentHere(a, on) {
   try {
-    const s = await api("agents/here", { agent: a.id, on });
+    const s = await writingPrefs(api("agents/here", { agent: a.id, on }));
     state.settings = { ...state.settings, agentsHere: s.agentsHere || [] };
     renderAgents();
     status(t(on ? "{agent}'s picks stay on this computer" : "{agent}'s picks sync with your other computers again", { agent: a.name }), "ok", 2500);
@@ -3046,15 +3040,42 @@ function dragAgent(e, handle, row) {
     });
 }
 
-// dragScroll: the box a drag scrolls, and how fast a pointer at y scrolls it
+// dragScroll: the box a drag scrolls, how fast a pointer at y scrolls it,
+// and by(px), which scrolls it no further than its end when the drag
+// began: what is held, moved by a transform, makes room for itself past
+// the end, and a card taller than the view (kokodayoxie on X: a provider
+// with long information) took the page on into that room for as long as
+// it was held at the edge
 function dragScroll(list) {
   let scroll = list.parentElement;
   while (scroll && !/(auto|scroll)/.test(getComputedStyle(scroll).overflowY)) scroll = scroll.parentElement;
   scroll ||= document.scrollingElement;
-  const bounds = scroll.getBoundingClientRect(), edge = 36;
+  const bounds = scroll.getBoundingClientRect(), edge = 36, end = scroll.scrollHeight - scroll.clientHeight;
   // an edge scrolls once the pointer has left it
   let up = false, down = false;
-  return { scroll, scroll0: scroll.scrollTop, speedAt: (y) => {
+  const view = scroll.classList?.contains("view") ? scroll : null;
+  const by = (px) => {
+    const top = Math.max(0, Math.min(end, scroll.scrollTop + px));
+    if (Math.abs(top - scroll.scrollTop) < .01) return false;
+    scroll.scrollTop = top;
+    // where the edge took the page is where the reader is, as a wheel's scroll
+    if (view) readerLeaves(view);
+    return true;
+  };
+  // drop(done): what done draws anew (the commit, and what waited for the
+  // drag) comes back to where the page was let go, as the cards the reader
+  // moved: no part is kept in place (keepInView's), till the reader
+  // scrolls again. Emptied to be drawn again, the page was clamped short,
+  // and the drag's own moves made that the reader's: a card let go down
+  // the page landed up to a scroll's length off its slot
+  const drop = (done) => {
+    if (!view) return done();
+    pinAt.delete(view);
+    readerAt.set(view, view.scrollTop);
+    done();
+    backToReader(view);
+  };
+  return { scroll, scroll0: scroll.scrollTop, by, drop, speedAt: (y) => {
     if (y >= bounds.top + edge) up = true;
     if (y <= bounds.bottom - edge) down = true;
     return up && y < bounds.top + edge ? -Math.min(1, (bounds.top + edge - y) / edge)
@@ -3095,17 +3116,18 @@ function dragRows(e, handle, row, list, rows, commit, start = () => {}, idle = (
   if (from < 0) return false;
   const base = () => list.getBoundingClientRect().top - list.scrollTop - rows[0].offsetTop;
   const lift = rows[0].getBoundingClientRect().top - base() - rows[0].offsetTop, grab = e.clientY - row.getBoundingClientRect().top;
-  const { scroll, speedAt } = dragScroll(list);
+  const { by, drop, speedAt } = dragScroll(list);
   let dragging = false, ended = false, to = from, y = e.clientY, frame = 0, lastTime = 0;
   const y0 = y, x0 = e.clientX, t0 = performance.now(), pointer = e.pointerId;
-  const paint = (time) => {
+  // letting go paints where it is let go (still): it scrolls nothing more
+  const paint = (time, still) => {
     frame = 0;
     if (!rows.every((r) => r.isConnected)) return finish(false);
     if (!dragging) return;
     const dt = Math.min(32, lastTime ? time - lastTime : 16);
     lastTime = time;
-    const speed = speedAt(y);
-    if (speed) scroll.scrollTop += speed * dt * .6;
+    const speed = still ? 0 : speedAt(y);
+    if (speed) by(speed * dt * .6);
     const b = base() + lift, tops = rows.map((r) => b + r.offsetTop), heights = rows.map((r) => r.offsetHeight), h = heights[from];
     const lo = tops[0] - tops[from], hi = tops.at(-1) + heights.at(-1) - h - tops[from];
     const d = Math.max(lo, Math.min(hi, y - grab - tops[from]));
@@ -3147,7 +3169,7 @@ function dragRows(e, handle, row, list, rows, commit, start = () => {}, idle = (
     if (save && dragging && ev) {
       y = ev.clientY;
       cancelAnimationFrame(frame);
-      paint(performance.now());
+      paint(performance.now(), true);
     }
     if (ended) return;
     ended = true;
@@ -3157,8 +3179,10 @@ function dragRows(e, handle, row, list, rows, commit, start = () => {}, idle = (
     list.classList.remove("sorting");
     row.classList.remove("dragging");
     rows.forEach((r) => { r.style.transform = ""; });
-    if (save && dragging && to !== from) commit(to);
-    idle();
+    // idle draws what waited for the drag (the commit's own redraw too,
+    // put off while it was held): both come back to where it was let go
+    const done = () => { if (save && dragging && to !== from) commit(to); idle(); };
+    if (dragging) drop(done); else done();
     // The click dispatched after pointerup must not rename, toggle or remove
     // (a tap-like press lets it through).
     dragDone(handle, ev);
@@ -3181,18 +3205,18 @@ function dragCards(e, handle, card, list, cards, commit, idle = () => {}, layout
     return at;
   });
   const orderTo = (to) => { const o = cards.map((_, i) => i); o.splice(to, 0, ...o.splice(from, 1)); return o; };
-  const { scroll, scroll0, speedAt } = dragScroll(list);
+  const { scroll, scroll0, by, drop, speedAt } = dragScroll(list);
   let dragging = false, ended = false, to = from, x = e.clientX, y = e.clientY, frame = 0, lastTime = 0, slot = null;
   const x0 = x, y0 = y, t0 = performance.now(), pointer = e.pointerId;
   const r0 = rects[from], box = list.getBoundingClientRect();
-  const paint = (time) => {
+  // letting go paints where it is let go (still): it scrolls nothing more
+  const paint = (time, still) => {
     frame = 0;
     if (!card.isConnected) return finish(false);
     if (!dragging) return;
     const dt = Math.min(32, lastTime ? time - lastTime : 16);
     lastTime = time;
-    const speed = speedAt(y);
-    if (speed) scroll.scrollTop += speed * dt * .6;
+    const speed = still ? 0 : speedAt(y), scrolled = speed && by(speed * dt * .6);
     const dx = x - x0, dy = y - y0 + scroll.scrollTop - scroll0;
     card.style.transform = `translate(${dx}px, ${dy}px)`;
     // the order shown is kept until another is clearly nearer
@@ -3217,7 +3241,8 @@ function dragCards(e, handle, card, list, cards, commit, idle = () => {}, layout
     }
     slot.style.transform = `translate(${at[from].left - box.left - list.clientLeft}px, ${at[from].top - box.top - list.clientTop}px)`;
     if (fresh) list.prepend(slot);
-    if (speed) frame = requestAnimationFrame(paint);
+    // on while the edge scrolls it, until the page's end
+    if (scrolled) frame = requestAnimationFrame(paint);
   };
   const move = (ev) => {
     if (ev.pointerId !== pointer) return;
@@ -3243,7 +3268,7 @@ function dragCards(e, handle, card, list, cards, commit, idle = () => {}, layout
       x = ev.clientX;
       y = ev.clientY;
       cancelAnimationFrame(frame);
-      paint(performance.now());
+      paint(performance.now(), true);
     }
     if (ended) return;
     ended = true;
@@ -3254,8 +3279,10 @@ function dragCards(e, handle, card, list, cards, commit, idle = () => {}, layout
     card.classList.remove("dragging");
     slot?.remove();
     cards.forEach((c) => { c.style.transform = ""; });
-    if (save && dragging && to !== from) commit(to);
-    idle();
+    // idle draws what waited for the drag (the commit's own redraw too,
+    // put off while it was held): both come back to where it was let go
+    const done = () => { if (save && dragging && to !== from) commit(to); idle(); };
+    if (dragging) drop(done); else done();
     dragDone(handle, ev);
   };
   const off = dragListen(handle, move, finish);
@@ -3956,6 +3983,8 @@ function openRowMenu(anchor, acts, at) {
     b.append(svg(o.icon, 13, 1.5), el("span", "rm-name", o.literal ? o.name : t(o.name)));
     if (o.key) b.append(el("span", "rm-key", o.key));
     if (o.tip) b.title = o.tip;
+    // a name of its own may end in an ellipsis: whole in its title
+    else if (o.literal) b.title = o.name;
     // an item that is off can say why, under its name and as its title
     if (o.why) { b.classList.add("has-why"); b.title = o.why; b.querySelector(".rm-name").append(el("span", "rm-why", o.why)); }
     // the click goes along, so an item that opens something below can
@@ -4286,9 +4315,8 @@ const TAB_GLIDE = { ms: 240, ease: ".23,1,.32,1" };
 // tintPanel hands the colour the panel's page shows to the system, to paint
 // under the page, which then leaves its own background clear: the page is
 // drawn a frame or two after the panel grows, and what shows at the new edge
-// meanwhile is that colour, not a dark band. ms is how long a change of theme
-// fades.
-async function tintPanel(ms = 0) {
+// meanwhile is that colour, not a dark band.
+async function tintPanel() {
   if (mode !== "panel") return;
   const probe = tintPanel.probe || (tintPanel.probe = document.body.appendChild(el("div", "tint-probe")));
   const c = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
@@ -4306,22 +4334,18 @@ async function tintPanel(ms = 0) {
   if (rgba === tintPanel.last) return;
   tintPanel.last = rgba;
   try {
-    const r = await api("window/tint?c=" + rgba + "&ms=" + ms, {});
+    const r = await api("window/tint?c=" + rgba + "&ms=0", {});
     document.body.classList.toggle("tinted", !!r?.ok);
   } catch {
     tintPanel.last = null;
     document.body.classList.remove("tinted");
   }
 }
-if (mode === "panel") {
-  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => tintPanel(450));
-}
 
 // tintTitleBar paints Windows' own title bar the window's page colour, dark
 // or light as the page is, so the bar and the page are one surface as on the
-// Mac, not a grey strip above it (light over a dark page). wait lets a change
-// of theme finish fading first: the colour read is where it ends.
-function tintTitleBar(wait = 0) {
+// Mac, not a grey strip above it (light over a dark page).
+function tintTitleBar() {
   if (mode !== "window" || web || !document.documentElement.classList.contains("win")) return;
   clearTimeout(tintTitleBar.t);
   tintTitleBar.t = setTimeout(async () => {
@@ -4337,11 +4361,21 @@ function tintTitleBar(wait = 0) {
     // the bar's own text and buttons light on a dark page, dark on a light one
     const dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
     try { await api("window/titlebar?c=" + rgba + "&dark=" + (dark ? 1 : 0), {}); } catch { tintTitleBar.last = null; }
-  }, wait);
+  });
 }
-if (mode === "window") {
-  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => tintTitleBar(460));
+// themeSwap holds every transition off (app.css html.theming) from a change
+// of theme to the frame after the one that draws it. The theme faded in
+// before, and each element's colour faded from its parent's fading one, so
+// the deep sidebar and the top bar came tenths of a second after the rest
+// (chen on Discord). The panel's tint and the title bar follow at once.
+function themeSwap() {
+  const root = document.documentElement, n = themeSwap.n = -~themeSwap.n;
+  root.classList.add("theming");
+  requestAnimationFrame(() => requestAnimationFrame(() => n === themeSwap.n && root.classList.remove("theming")));
+  tintPanel();
+  tintTitleBar();
 }
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", themeSwap);
 
 // extra is room about to be taken (or given back), e.g. by agents unrolling;
 // glide moves the panel's edge there over time instead of at once.
@@ -4592,6 +4626,12 @@ async function renderUpdateBadge() {
       renderUpdateBadge();
     }
   };
+  const pull = (how) => {
+    b.dataset.pulling = how;
+    b.classList.add("busy");
+    label.textContent = t("Downloading…");
+    return api("update/install", {}).then(renderUpdateBadge, renderUpdateBadge);
+  };
   if (following) {
     b.dataset.following = "1";
     b.classList.add("busy"); b.onclick = null;
@@ -4599,10 +4639,9 @@ async function renderUpdateBadge() {
     setTimeout(renderUpdateBadge, 700);
     return;
   }
-  // asks: a click on a found version (#2296) downloaded it, and the notes
-  // come before its restart as for one downloaded already (噜噜噜~ on
-  // Discord); a restart asked already, then downloading a newer one, isn't
-  // asked again
+  // asks: a click on a failed download downloaded it again, and the notes
+  // come before its restart as for one downloaded already; a restart
+  // asked already, then downloading a newer one, isn't asked again
   let asks = false;
   if (pulling && u.state === "ready") {
     asks = b.dataset.pulling === "ask" && !u.error;
@@ -4653,13 +4692,13 @@ async function renderUpdateBadge() {
     // what changed is shown first, and a click there restarts (#844); one
     // that failed restarts again at once
     if (u.state === "ready") return u.error ? restart() : confirmUpdate(u, restart, b);
-    // found (#2296) or failed: a click downloads it, and restarts once it's in
-    if (u.state === "error" || u.state === "found") {
-      b.dataset.pulling = "ask";
-      b.classList.add("busy");
-      label.textContent = t("Downloading…");
-      return api("update/install", {}).then(renderUpdateBadge, renderUpdateBadge);
-    }
+    // found (#2296): the notes come first, of the newest out (they ask the
+    // feed again), and only Restart to update downloads it, then restarts
+    // once it's in. Downloaded before the ask, a Later left that version to
+    // put in while newer ones came out (噜噜噜~ on Discord). Failed: a click
+    // downloads it again, and asks once it's in.
+    if (u.state === "found") return confirmUpdate(u, () => pull("1"), b);
+    if (u.state === "error") return pull("ask");
     if (web && u.url) return window.open(u.url, "_blank", "noopener");
     api("update/install", {}).catch(() => {});
   };
@@ -6344,7 +6383,9 @@ function renderProviders(quiet) {
   if (accountArranging || providerArranging) { accountRenderPending = true; return; }
   providersBehind = false;
   // a rebuild clamps the scroll to the top: put it back
-  const view = $("#view-providers"), top = view.scrollTop;
+  const view = $("#view-providers"), top = view.scrollTop, wasAdding = view.classList.contains("pv-adding");
+  if (!providers.providers.length && !providers.fileError && editing === null && !importing && !importingApps) adding = true;
+  view.classList.toggle("pv-adding", adding);
   markNewPartners();
   // with groups, the list of the ones in none is in #pvGroups: once, or two rows share a logo
   keepIcons($("#pvGroups") || $("#providers"), $("#offProviders"), $("#addSheet"), $("#excluded"));
@@ -6441,14 +6482,14 @@ function renderProviders(quiet) {
       if (!await leaveDraft()) return;
       // a list drawn before the fresh one is in (#1519) leaves out what the
       // editor shows (headers, proxies): the row opens on the fresh one
-      if (providers.last) {
-        try { await loadProviders(); } catch (e) { statusErr(e); return; }
-        if (!providers.providers.some((x) => x.id === p.id)) return;
-      }
+      if (providers.last && !await loadProviders().then(() => provById(p.id), statusErr)) return;
       reEdit(open ? null : p.id);
     }; // the preset sheet stays as it is under the dialog
     list.append(row);
-    if (open) dialog = renderEditor(p);
+    // never on a kept list (#1519): it leaves out the proxies, headers and
+    // extra body, so a Save from it cleared them (xnny's accounts' own
+    // proxies); the fresh list's draw opens it
+    if (open && !providers.last) dialog = renderEditor(p);
   }
   self.pvGroups?.();
   findProviders();
@@ -6466,7 +6507,15 @@ function renderProviders(quiet) {
   keptIcons = null;
   markUpstream();
   globalThis.markBalances?.(); // plugins/usage/page.js
-  view.scrollTop = top; // first: a closing dialog folds into its row where it is
+  if (wasAdding && !adding) {
+    if (held?.v === view) held = null;
+    setRoom(view, 0);
+    readerScrolls(200);
+    view.scrollTop = Math.min(pvListScroll, Math.max(0, view.scrollHeight - view.clientHeight));
+    arrived(view);
+  } else view.scrollTop = top; // first: a closing dialog folds into its row where it is
+  // the list's head and the sheet's held at the top, frosted once scrolled past it (addfloat.js)
+  if (self.addToolsFloat) addToolsFloat(); else import("./addfloat.js").then(() => addToolsFloat(), () => {});
   // an ask open over the page (a plugin link's sheet, a sign-out) is the
   // reader's to answer: a redraw closes only what Providers drew. Every
   // ask opens in #modal, which empties once shut, so connected is open
@@ -6544,7 +6593,7 @@ const pvSq = (s) => (s || "").toLowerCase().replace(/[\s._-]+/g, "");
 function findProviders() {
   const view = $("#view-providers"), q = $("#pvQ"), none = $("#pvNone");
   q.setAttribute("aria-label", t("Find a provider"));
-  $("#pvHead").hidden = !providers.providers.length;
+  $("#pvHead").hidden = !providers.providers.length || adding;
   view.classList.toggle("pv-searching", !!pvQuery);
   const words = pvQuery.split(/\s+/).filter(Boolean), byId = new Map(providers.providers.map((p) => [p.id, p]));
   let n = 0;
@@ -7244,13 +7293,26 @@ function renderAdd() {
     setRoom(view, 0);
   }
   sheet.hidden = !adding;
-  $("#addProvider").parentElement.hidden = !providers.providers.length && adding;
   if (!adding) { partnersCounted = null; partnersShone = false; }
   // Duplicate and Add another open a new provider's editor with no sheet
   if (!adding) return editing && typeof editing === "object" ? renderEditor(null, editing.preset) : null;
   const head = el("div", "row-head");
-  head.append(el("span", "label", t(providers.providers.length ? "Add a provider" : "Add your first provider")), el("span", "grow"));
+  if (providers.providers.length) {
+    const back = el("button", "text pv-back");
+    back.type = "button";
+    back.id = "pvBack";
+    back.dataset.back = ""; // the mouse's Back, Command-[ and Alt+← too (backforward.js)
+    back.title = t("Back to added providers");
+    back.setAttribute("aria-label", back.title);
+    back.append(svg(CHEV_L, 12, 1.8), el("span", "", t("Back to added")), el("span", "pv-back-cnt", String(providers.providers.length)));
+    back.onclick = closeAddSheet;
+    back.forward = () => () => openAddSheet();
+    head.append(back, el("span", "grow"));
+  } else {
+    head.append(el("span", "label", t("Add your first provider")), el("span", "grow"));
+  }
   const q = input(presetQuery, t("Find a vendor, or paste a URL and key…"));
+  q.type = "search";
   q.className = "find";
   // Escape empties the search, then closes the sheet; it never hides the tray
   q.onkeydown = (e) => {
@@ -7277,12 +7339,6 @@ function renderAdd() {
   const tools = el("span", "add-tools");
   tools.append(q, c, imp);
   head.append(tools);
-  if (providers.providers.length) {
-    const x = el("button", "text", t("Close"));
-    x.onclick = closeAddSheet;
-    x.dataset.back = ""; // the mouse's Back, Command-[ and Alt+← too (backforward.js)
-    head.append(x);
-  }
   sheet.append(head);
   const tiles = el("div", "tiles");
   sheet.append(tiles);
@@ -7402,8 +7458,6 @@ function renderAdd() {
     }
   };
   drawTiles();
-  // its tools shown in the title bar once out of sight (addfloat.js)
-  if (self.addToolsFloat) addToolsFloat(true); else import("./addfloat.js").then(() => addToolsFloat(true), () => {});
   if (hadFocus && $("#modal").hidden) {
     (focusPick && sheet.querySelector(`[data-pick="${CSS.escape(focusPick)}"]`) || q).focus(NO_SCROLL);
     if (selection) q.setSelectionRange(...selection);
@@ -7452,6 +7506,7 @@ async function pluginSignIn(id, e) {
   const go = scrollOnPurpose(e, 3000);
   if (!await show("providers")) return;
   closeModal();
+  pvListScroll = 0;
   adding = true; editing = null; draft = null; presetQuery = "";
   renderProviders();
   startSignIn(id);
@@ -8238,7 +8293,7 @@ function advancedSet(d, p) {
     [d.concurrency, d.maxAccounts, d.queueLimit, d.queueWait, d.firstToken, d.maxRPM, d.maxSessions, d.priceRate, d.topUpRate ?? p?.topUpRate, d.contexts, d.outputs, d.compacts].some((v) => String(v ?? "").trim()) ||
     !!d.rateWindows?.length ||
     !!(d.searches || d.authHeader || d.passUserAgent === false || d.unredacted || d.countFree || d.billing || d.pinUpstream || d.nativeCompaction || d.balanceToken || d.limitRestOff || d.limitRestCap > 0 || d.noQueue || d.retryInPlaceOff || d.retryCount != null || d.retryCodes || d.passCodes || d.noBalanceProbe || d.http1 || d.socket || d.imageFilesOff || d.nativeFetch || d.flex || d.passErrors || p?.streamOff || d.clientCert || d.serverCA || d.serverPin || d.resolve) ||
-    !!d.fallback?.length || !!(p?.balanceToken?.set || p?.connectAgents || p?.maxImages || p?.imageSide || p?.budgets) ||
+    !!d.fallback?.length || !!(p?.balanceToken?.set || p?.maxImages || p?.imageSide || p?.budgets) ||
     !!(p?.accessKey && (p.accessKey.id || p.accessKey.secretSet));
 }
 function priceRateError(ed) {
@@ -8340,16 +8395,8 @@ function proxyOfDraft() {
   return (draft.proxyURL || "").trim() || null;
 }
 
-// accountProxyPicker: one proxy per account of a subscription holding
-// several (gakki: one Codex account through one proxy, another through
-// another) — the provider's own (the row above), none, or its own address.
-const ACCOUNT_PROXY_HINT = "Each account can go through a proxy of its own; Provider's proxy is the one above";
-function accountProxyPicker(a, p) {
-  const ls = [...(a?.logins || [])];
-  ls.sort((x, y) => (y.active ? 1 : 0) - (x.active ? 1 : 0));
-  return proxyLines(ls.map((l) => ({ k: l.user.toLowerCase(), name: accountShownOf(p, l.user), user: l.user })), ACCOUNT_PROXY_HINT);
-}
-// keyProxyPicker is accountProxyPicker for a provider's keys (Beyfish_Wang
+// keyProxyPicker is accountProxyPicker (acctfind.js, which an editor
+// waits for) for a provider's keys (Beyfish_Wang
 // on X: 不同 key 走不同的代理), each by its fingerprint, named as the
 // Accounts list names it. null for a provider with one key.
 const KEY_PROXY_HINT = "Each key can go through a proxy of its own; Provider's proxy is the one above";
@@ -8949,23 +8996,6 @@ document.addEventListener("pointerdown", (e) => {
   const find = at.dataset.pick ? `[data-pick="${CSS.escape(at.dataset.pick)}"]` : at.matches(".row.provider") ? `.row.provider[data-id="${CSS.escape(at.dataset.id)}"]` : null;
   pressed = { el: at, find, time: performance.now(), x: e.clientX };
 }, true);
-// Text cut short says its whole self on hover (#721), measured then; a
-// title the app wrote itself is never touched (data-full-tip).
-document.addEventListener("mouseover", (e) => {
-  let el = e.target instanceof Element ? e.target : null;
-  for (let i = 0; el && i < 4 && getComputedStyle(el).textOverflow !== "ellipsis"; i++) el = el.parentElement;
-  if (!el || getComputedStyle(el).textOverflow !== "ellipsis") return;
-  const ours = el.hasAttribute("title") && el.getAttribute("title") === el.dataset.fullTip;
-  if (el.hasAttribute("title") && !ours) return;
-  const full = el.textContent.replace(/\s+/g, " ").trim();
-  if (el.scrollWidth > el.clientWidth && full) {
-    el.title = full;
-    el.dataset.fullTip = full;
-  } else if (ours) {
-    el.removeAttribute("title");
-    el.removeAttribute("data-full-tip");
-  }
-}, { passive: true });
 let modalOrigin = null, modalDone = null;
 // originRect: where the dialog came from, as it is now, or null when it's gone
 function originRect(o) {
@@ -9140,7 +9170,6 @@ function holdModal(later) {
     if (s) { modalHold.at = s; y = modalDepth(s, d); stood = y != null; }
   }
   if (y == null && d.contains(document.activeElement)) { modalHold.at = document.activeElement; y = modalDepth(modalHold.at, d); }
-  const want = modalHold.off + (y == null ? 0 : modalHold.y - y);
   const c = getComputedStyle(m), h = d.getBoundingClientRect().height;
   const space = m.clientHeight - parseFloat(c.paddingTop) - parseFloat(c.paddingBottom);
   if (!modalHold.touched) {
@@ -9158,6 +9187,10 @@ function holdModal(later) {
     modalHold.screen = modalHold.off + modalHold.y + modalScrolled(modalHold.at);
     return;
   }
+  // The top recovered from a press's scale can be a fraction of a pixel
+  // off. As for the scroll correction below, don't add that to each press.
+  const shift = y == null ? 0 : modalHold.y - y;
+  const want = modalHold.off + (Math.abs(shift) < 0.5 ? 0 : shift);
   // grown to the window's foot it stays, capped there, its fields scrolling;
   // it moves up only for a window grown too short to show half of it
   modalHold.off = Math.max(0, Math.min(want, Math.max(space - h, modalHold.off), space / 2));
@@ -9267,8 +9300,15 @@ function keepPin() {
   }).observe(m);
   new MutationObserver(() => holdModal()).observe(d, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class", "hidden", "open"] });
   // the reader's own press or key: from here the dialog holds its place
-  // a key switch pressed: WebKit then focuses its row, marked by focusin
-  m.addEventListener("pointerdown", (e) => { modalHold.touched = true; modalHold.key = !!e.target.closest(".key-switch"); modalMark(e.target); }, true);
+  m.addEventListener("pointerdown", (e) => {
+    modalHold.touched = true;
+    // a key switch pressed: WebKit then focuses its row, marked by focusin
+    modalHold.key = !!e.target.closest(".key-switch");
+    // Hold the button throughout the press. While it scales, modalDepth
+    // measures its top. On release a label inside it would measure lower
+    // by its inset, lifting the dialog by that much on every click.
+    modalMark(e.target.closest("button") || e.target);
+  }, true);
   m.addEventListener("keydown", () => { modalHold.touched = true; }, true);
   m.addEventListener("focusin", (e) => { if (!modalRefocus) modalMark(e.target); }, true);
   // a scroll moves the marked element, never the dialog: one held low with
@@ -9958,11 +9998,11 @@ function drawEditor(p, presetID) {
     advIn.append(...field(t("Context window"), contextPicks(p, cx), t("How long a request the models take, told to the agents; empty leaves it to the vendor and models.dev")));
     advIn.append(...outputField(p));
     advIn.append(...compactField(p));
-    if (p.carriesCompaction) advIn.append(...nativeCompactionField(() => true)[0]);
+    if (p.carriesCompaction) advIn.append(...nativeCompactionField(() => true, a.agent === "codex")[0]);
     advIn.append(...field(t("Fallback"), renderFallback(p), fallbackHint(p)));
     const proxies = el("div", "stack");
     proxies.append(proxyPicker());
-    const perAccount = subOf(a.agent) ? accountProxyPicker(a, p) : null;
+    const perAccount = subOf(a.agent) ? self.accountProxyPicker?.(a, p) : null;
     if (perAccount) proxies.append(perAccount);
     advIn.append(...field(t("Proxy"), proxies));
     advIn.append(...concurrencyField(p), ...gatewayKeysRow(p), ...agentAccountsRow(p), ...apartRow(p));
@@ -10197,29 +10237,14 @@ function drawEditor(p, presetID) {
     name.onkeydown = idIn.onkeydown = key.onkeydown;
     ed.append(...field(t("Name"), name), ...field(t("ID"), idIn));
   }
-  // added: its MCP servers, skills and prompts start ticked and send
-  // nothing until changed, for magpie to turn on with a key that may use
-  // all of that magpie, the user's own hub (library.AddedRemote,
-  // starballl on X); connecting agents starts off
-  if ((p?.preset || pr?.id) === "remote-magpie" && !p?.account) {
-    // KoiLx0 on X: its skills and prompts; an agent connected there,
-    // installed here, connected here too, one disconnected here stays so
-    // (agent.SetConnectAgents)
-    for (const [k, say, head, to] of [
-      ["libraryMCP", t("Add its MCP servers to the Library"), t("MCP servers"), ed],
-      ["libraryShared", t("Use its skills and prompts"), t("Skills and prompts"), ed],
-      ["connectAgents", t("Connect new agents to this remote"), t("Agents"), advIn],
-    ]) {
-      const hub = !p && k !== "connectAgents";
-      const [l, c] = tick(say, hub ? draft[k] ?? true : (draft[k] ??= !!p?.[k]));
-      l.classList.add(k.replace(/(?=[A-Z])/, "-").toLowerCase());
-      c.onchange = () => (draft[k] = c.checked);
-      to.append(...field(head, l));
-    }
-  }
-  // a Remote magpie's Model names, and a saved one's Update
-  // (remotemagpie.js)
+  // a Remote magpie's switches, Model names, and a saved one's Update
+  // (remotemagpie.js). Its switches are in the draft from the start (a new
+  // one's Library ticks stay unset, sent only when changed), though
+  // remotemagpie.js draws them once it loads: put there after the editor
+  // took its baseline, they read as a change and leaving asked Discard (as
+  // concurrencyDraft's rates did)
   if ((p?.preset || pr?.id) === "remote-magpie") {
+    if (!p?.account) for (const k of [...(p ? ["libraryMCP", "libraryShared"] : []), "connectAgents", "reportAgents"]) draft[k] ??= !!p?.[k];
     const at = ed.appendChild(new Comment()), d = draft;
     import("./remotemagpie.js").then(() => remoteMagpieRows(p, at, () => draft === d && at.isConnected), statusErr);
   }
@@ -10714,7 +10739,7 @@ function drawEditor(p, presetID) {
     if (p?.takesListOff) body.listOff = !!draft.listOff;
     if (p) { body.match = draft.match; body.fallback = draft.fallback; body.unlisted = draft.unlisted; Object.assign(body, self.mediaHidden?.(draft)); body.noModels = noneChosen(); body.bestInFamily = bestChosen(); body.freeOnly = freeChosen(); body.modelPrefs = modelPrefsOfDraft(); Object.assign(body, routingOfDraft(p)); }
     body.searches = !!draft.searches && searchable();
-    for (const k of ["libraryMCP", "libraryShared", "connectAgents", "mediaURL", "mediaAPI", "quotaGroups", "streamOff"]) if (draft[k] != null) body[k] = draft[k];
+    for (const k of ["libraryMCP", "libraryShared", "connectAgents", "reportAgents", "mediaURL", "mediaAPI", "quotaGroups", "streamOff"]) if (draft[k] != null) body[k] = draft[k];
     body.pinUpstream = !!draft.pinUpstream;
     if (twoKeyHeaders()) body.authHeader = draft.authHeader || "";
     body.unredacted = !!draft.unredacted;
@@ -10893,12 +10918,17 @@ function outputField(p, at = el("span")) {
 }
 
 // nativeCompactionField: Codex's own compaction on the provider (#1099),
-// where the wire carries it; show says when, for typed URLs
-function nativeCompactionField(show) {
+// where the wire carries it; show says when, for typed URLs. chatgpt: the
+// ChatGPT subscription, whose other accounts may read an account's
+// compaction too (poolReader, #7384); a key, Copilot or any other
+// provider's is read by its writer alone
+function nativeCompactionField(show, chatgpt = false) {
   const [ntk, ncb] = tick(t("Codex compacts on this provider"), !!draft.nativeCompaction);
   ntk.classList.add("native-compaction");
   ncb.onchange = () => { draft.nativeCompaction = ncb.checked; };
-  const row = field(t("Compaction"), ntk, t("Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, magpie writes the summary. A conversation compacted this way continues only on this provider and account: another is refused with an error, never sent without the context."), t("A conversation compacted this way continues only on this provider and account."));
+  const row = chatgpt
+    ? field(t("Compaction"), ntk, t("Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, magpie writes the summary. A conversation compacted this way continues on the ChatGPT account that compacted it, or on another of your ChatGPT accounts when that one can't: another provider is refused with an error, never sent without the context."), t("A conversation compacted this way continues only on your ChatGPT accounts."))
+    : field(t("Compaction"), ntk, t("Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, magpie writes the summary. A conversation compacted this way continues only on this provider and account: another is refused with an error, never sent without the context."), t("A conversation compacted this way continues only on this provider and account."));
   const refresh = () => { for (const e of row) e.style.display = show() ? "" : "none"; };
   refresh();
   return [row, refresh];
@@ -10992,13 +11022,14 @@ async function discoverLocalProviders(force = false) {
 }
 
 function renderProviderDiscovery() {
-  const hint = $("#providerDiscovery");
+  const hint = $("#providerDiscovery"), after = $("#view-providers > .after-list");
   const fresh = providerDiscovery.filter((c) => !discoveryIgnored.has(c.fingerprint));
   const count = fresh.length, compact = !!providers?.providers.length;
   hint.hidden = !count || !!providers?.fileError;
+  if (after) after.hidden = !compact || hint.hidden || adding;
   if (hint.hidden) return;
   hint.classList.toggle("compact", compact);
-  const parent = compact ? $("#addProvider").parentElement : $("#view-providers");
+  const parent = compact ? after : $("#view-providers");
   if (hint.parentElement !== parent) parent.insertBefore(hint, compact ? null : $("#pvGroups") || $("#providers"));
   $("#providerDiscoveryCount").textContent = t(count === 1 ? "Found 1 local provider configuration" : "Found {n} local provider configurations", { n: count });
   const sources = [...new Set(fresh.map((c) => c.source))].join(" · ");
@@ -13800,6 +13831,8 @@ function renderAccounts(a, p) {
     if (sub.importable && (a.agent === "claude" || a.agent === "codex")) list.append(addRow(t("Export accounts to a file…"), () => startExport(a.agent), EXPORT_GLYPH));
   }
   arrangeAccountRows(list, p);
+  // a search over many (acctfind.js)
+  self.acctFind?.(list, p, ls, a);
   return list;
 }
 
@@ -15826,101 +15859,43 @@ function atAddress(urls, origin) {
   return out;
 }
 
-// the sheet opens below the list: it unrolls on the rows' spring and the
-// view goes down with it. The button stays at the view's foot however long
-// the list is; with the sheet already open it takes the view down to it,
-// and it steps aside while the sheet's head is in sight.
-$("#addProvider").onclick = (e) => {
+// Plan A: Add provider sits at #pvHead's top-right and swaps the Providers
+// view in place so only one search box is ever shown; Back to added returns
+// to the added list at the scroll position the reader left it at.
+let pvListScroll = 0;
+function openAddSheet() {
   const view = $("#view-providers"), sheet = $("#addSheet");
+  if (pvSel) self.endPicking?.();
   if (!adding) {
-    adding = true; reEdit(null);
-    return unrollSheet(view, sheet, e);
+    pvListScroll = view.scrollTop;
+    if (pvQuery && !$("#pvNone").hidden) presetQuery = $("#pvQ").value.trim();
   }
-  if (!scrollOnPurpose(e, 700)) return;
-  const from = view.scrollTop;
-  const to = Math.min(from + sheet.getBoundingClientRect().top - view.getBoundingClientRect().top - 12, view.scrollHeight - view.clientHeight);
-  if (calm()) { view.scrollTop = to; return; }
-  const t0 = performance.now(), ease = (x) => 1 - Math.pow(1 - x, 3);
-  let set = from;
-  const step = (now) => {
-    if (Math.abs(view.scrollTop - set) > 2) return; // the reader took it
-    const x = Math.min(1, (now - t0) / 520);
-    view.scrollTop = Math.round(from + (to - from) * ease(x));
-    set = view.scrollTop;
-    if (x < 1) requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
-};
-new IntersectionObserver(([en]) => {
-  $("#view-providers .after-list").classList.toggle("away", !en.target.hidden && en.isIntersecting);
-}, { root: $("#view-providers") }).observe($("#addSheet"));
-// the add bar paints the page's ground only while rows scroll under it:
-// at the list's end it is the button alone, as on a plain page (Antony
-// Starr on Discord: a band of its own over the picture)
-new IntersectionObserver(([en]) => {
-  $("#view-providers .after-list").classList.toggle("over", !en.isIntersecting);
-}, { root: $("#view-providers") }).observe($("#pvEnd"));
-
-// closeAddSheet rolls the sheet up. The page doesn't hold on to the close
-// clicked in it: what goes away goes, and the list ends at the view's foot as
-// it did before the sheet opened. Held, the view kept the sheet's height as
-// empty room under the list (the blank #433 was about).
-function closeAddSheet() {
-  const view = $("#view-providers"), sheet = $("#addSheet");
-  if (!adding) return;
   if (held?.v === view) held = null;
   setRoom(view, 0);
+  adding = true;
+  reEdit(null);
+  readerScrolls(200);
+  view.scrollTop = 0;
+  arrived(view);
+  self.addToolsFloat?.(true);
+  if (!calm()) sheet.animate([{ opacity: 0, transform: "translateY(4px)" }, { opacity: 1, transform: "none" }], { duration: 180, easing: "cubic-bezier(.23, 1, .32, 1)" });
+  const q = presetQuery ? sheet.querySelector(".find") : null;
+  if (q) { q.focus(NO_SCROLL); q.select(); } else view.focus(NO_SCROLL);
+}
+$("#addProvider").onclick = openAddSheet;
+
+// closeAddSheet swaps back to the added providers list, restoring the saved
+// list scroll position and returning focus to Add provider.
+function closeAddSheet() {
+  if (!adding) return;
   addReturnPick = null;
-  rollUpSheet(sheet, () => {
-    adding = false; editing = null; draft = null; presetQuery = "";
-    renderProviders();
-    setRoom(view, 0);
-    // back from stepping aside now, not when the observer next looks, so it
-    // can take the focus
-    view.querySelector(".after-list").classList.remove("away");
-    $("#addProvider").focus(NO_SCROLL);
-  });
+  adding = false; editing = null; draft = null; presetQuery = "";
+  renderProviders();
+  $("#addProvider").focus(NO_SCROLL);
 }
 $("#addSheet").addEventListener("click", (e) => {
   addReturnPick = e.target.closest("[data-pick]")?.dataset.pick || null;
 }, true);
-
-// unrollSheet grows a new sheet at a view's foot, scrolling the view by
-// the room it has made until its top is 12px under the view's; the reader
-// scrolling takes over
-function unrollSheet(view, sheet, e) {
-  const from = view.scrollTop, room = view.scrollHeight - view.clientHeight;
-  const to = Math.max(from, Math.min(from + sheet.getBoundingClientRect().top - view.getBoundingClientRect().top - 12, room));
-  const h = sheet.offsetHeight;
-  // how tall the sheet is when it reaches the view's foot, where the view
-  // can start to move: from there the view goes down as it grows
-  const x0 = Math.max(0, h - (room - from));
-  const go = scrollOnPurpose(e, ROW_OPEN.ms + 300); // opened by a click, not by code
-  if (!h || calm()) { if (go) view.scrollTop = to; return; }
-  const pad = getComputedStyle(sheet);
-  sheet.style.overflow = "hidden";
-  const grow = sheet.animate([
-    { height: "0px", paddingTop: "0px", paddingBottom: "0px" },
-    { height: h + "px", paddingTop: pad.paddingTop, paddingBottom: pad.paddingBottom },
-  ], { duration: ROW_OPEN.ms + 60, easing: `cubic-bezier(${ROW_OPEN.ease})` });
-  for (const c of sheet.children) {
-    c.animate([{ opacity: 0, transform: "translateY(-6px)" }, { opacity: 1, transform: "none" }],
-      { duration: 260, delay: 40, easing: "cubic-bezier(.23, 1, .32, 1)", fill: "backwards" });
-  }
-  // what the view is at once the sheet starts at no height: a page that
-  // was scrolled to its end is clamped shorter (WebKit), not moved by the reader
-  let set = view.scrollTop;
-  const follow = () => {
-    if (!go || Math.abs(view.scrollTop - set) > 2) return; // the reader took it
-    const done = grow.playState === "finished";
-    view.scrollTop = Math.round(from + (to - from) * (done ? 1 : Math.min(1, Math.max(0, sheet.offsetHeight - x0) / (h - x0))));
-    set = view.scrollTop; // as far as there was room for
-    if (!done) requestAnimationFrame(follow);
-  };
-  const end = () => { sheet.style.overflow = ""; };
-  grow.finished.then(() => { end(); follow(); }, end);
-  requestAnimationFrame(follow);
-}
 
 // unrollInView: the agents' scroll unrolls under the button clicked for it,
 // and in a view with no more room below (the panel at its tallest, the
@@ -15947,21 +15922,6 @@ function unrollInView(fold, button, e) {
     else grown.disconnect();
   };
   requestAnimationFrame(frame);
-}
-
-// rollUpSheet closes it the other way, quicker, and then does what closing
-// it does.
-function rollUpSheet(sheet, then) {
-  if (calm()) return then();
-  const pad = getComputedStyle(sheet);
-  sheet.style.overflow = "hidden";
-  const a = sheet.animate([
-    { height: sheet.offsetHeight + "px", paddingTop: pad.paddingTop, paddingBottom: pad.paddingBottom, opacity: 1 },
-    { height: "0px", paddingTop: "0px", paddingBottom: "0px", opacity: 0 },
-  ], { duration: ROLLUP.ms - 80, easing: `cubic-bezier(${ROLLUP.ease})`, fill: "forwards" });
-  // held shut until it is hidden, then let go, so it is never seen whole again
-  const done = () => { then(); a.cancel(); sheet.style.overflow = ""; };
-  a.finished.then(done, done);
 }
 
 // ---------- usage ----------
@@ -16239,7 +16199,9 @@ function renderQuotas(lazy) {
     if (!first.user) card.dataset.card = first.provider;
     if (!first.user && first.balanceCard) card.dataset.balCard = first.balanceCard;
     const head = el("div", "subscription-head");
-    head.append(groups.length > 1 ? usageHandle(first, card) : icon(first.icon), el("b", "", quotaName(first)));
+    const name = el("b", "", quotaName(first));
+    name.title = name.textContent;
+    head.append(groups.length > 1 ? usageHandle(first, card) : icon(first.icon), name);
     // a card with no account's name (a plugin's ZCode): named in its head
     if (!first.user && first.alias) head.append(...quotaWho(first));
     if (!first.user && (first.plan || first.until)) head.append(planSpan(first));
@@ -16504,8 +16466,15 @@ function byUsageOrder(list) {
   const order = state.settings?.usageOrder || [];
   const rank = (k) => { const i = order.indexOf(k); return i < 0 ? order.length : i; };
   // a Remote magpie's card at the earlier of its own place and its
-  // computer's card's (remoteGroups); on that card, in its own order
-  const at = (q) => q.from ? Math.min(rank(q.provider), rank(q.provider.split("/")[0])) : rank(q.provider);
+  // computer's card's (remoteGroups); on that card, in its own order. One
+  // merged into another (usageBoundTo) likewise at the earlier of its own
+  // and its host's: a card made for a host with none of its own, dragged,
+  // is saved by the host's id, and went back to where the merged one was
+  // (义博Bioinfo on Discord)
+  const at = (q) => {
+    const to = usageBoundTo(q) || q.from && q.provider.split("/")[0];
+    return to ? Math.min(rank(q.provider), rank(to)) : rank(q.provider);
+  };
   return [...list].sort((a, b) => at(a) - at(b) || rank(a.provider) - rank(b.provider));
 }
 
@@ -16557,61 +16526,13 @@ async function moveUsage(key, to) {
   unpin($("#view-usage"));
   renderQuotas();
   try {
-    const s = await api("usage/arrange", { order });
+    const s = await writingPrefs(api("usage/arrange", { order }));
     state.settings = { ...state.settings, usageOrder: s.usageOrder || [] };
   } catch (e) {
     state.settings = prev;
     renderQuotas();
     statusErr(e);
   }
-}
-
-// creditDays: what a window used each day of the period, from magpie's
-// readings of the meter (a day before the first is unknown, not nothing).
-// named: the window's name by the head, for a card with several.
-function creditDays(daily, named) {
-  const box = el("div", "credit-days");
-  const { since, days, window: pool, unit } = daily;
-  const by = new Map(days.map((d) => [d.day, d.used]));
-  const key = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const today = new Date();
-  today.setHours(12, 0, 0, 0);
-  // the period's days, the first from when counting began for All, a
-  // picked range's own (#1492), its last 120 at most
-  const range = periodDays(period);
-  const last = range ? dayOfKey(range.to) : today;
-  let n = range ? Math.round((last - dayOfKey(range.from)) / 864e5) + 1 : { today: 1, "last:24h": 2, "7d": 7, "30d": 30 }[period] || (/^last:(\d+)h$/.test(period) ? Math.ceil(+period.slice(5, -1) / 24) + 1 : 0);
-  if (!n) n = Math.round((today - new Date(since + "T12:00:00")) / 864e5) + 1;
-  n = Math.min(120, Math.max(1, n));
-  const list = [];
-  for (let i = n - 1; i >= 0; i--) {
-    const d = new Date(last);
-    d.setDate(d.getDate() - i);
-    list.push({ day: key(d), date: d, used: by.get(key(d)) || 0, known: key(d) >= since });
-  }
-  const num = (v) => { try { if (unit) return new Intl.NumberFormat(intlLang(), { style: "currency", currency: unit.toUpperCase() }).format(v); } catch {} return (Math.round(v * 100) / 100).toLocaleString(intlLang()); };
-  const dayName = (d) => d.toLocaleDateString(intlLang(), { month: "short", day: "numeric" });
-  const sum = list.reduce((a, d) => a + d.used, 0);
-  const head = el("div", "cd-head");
-  const name = el("span", "", t(unit ? "Spent per day" : "Credits used per day") + (named && pool ? " · " + t(pool) : ""));
-  name.title = t("Counted from magpie's readings of the vendor's meter, since {date}: what is used while magpie isn't reading it is counted on the day it next does", { date: dayName(new Date(since + "T12:00:00")) });
-  head.append(name, el("b", "", n > 1 ? t("{n} in {days} days", { n: num(sum), days: n }) : range && range.to !== key(today) ? t("{n} on {date}", { n: num(sum), date: dayName(last) }) : t("{n} today", { n: num(sum) })));
-  box.append(head);
-  if (n > 1) {
-    const bars = el("div", "cd-bars");
-    const peak = Math.max(...list.map((d) => d.used), 0);
-    for (const d of list) {
-      const b = el("span", "cd-day" + (d.known ? "" : " unknown"));
-      const fill = el("i");
-      fill.style.height = d.known && peak ? Math.max(d.used ? 6 : 0, 100 * d.used / peak).toFixed(1) + "%" : "0%";
-      b.append(fill);
-      b.title = d.known ? t(unit ? "{date}: {n} spent" : "{date}: {n} credits", { date: dayName(d.date), n: num(d.used) }) : t("{date}: not counted — magpie began counting on {since}", { date: dayName(d.date), since: dayName(new Date(since + "T12:00:00")) });
-      bars.append(b);
-    }
-    box.append(bars);
-  }
-  if (since > list[0].day) box.append(el("div", "cd-note", t("Counted since {date}", { date: dayName(new Date(since + "T12:00:00")) })));
-  return box;
 }
 
 // windows left over time (#651), broken at each restart, dashed even burn;
@@ -16932,14 +16853,17 @@ function quotaCurve(sub) {
   const range = el("button", "text qc-range");
   range.type = "button";
   const key = usageAcctKey(sub);
-  const pace = el("span", "qc-pace");
-  head.append(el("span", "", t("Left over time")), pace, range);
+  head.append(el("span", "", t("Left over time")), range);
   const W = 300, H = 60;
   const g = sv("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", class: "qc-plot", role: "img" });
   curveZoom(box, g);
   const axis = el("div", "qc-axis");
   const legend = el("div", "qc-legend");
-  const drawLegend = (shown, now) => {
+  // each window's key says its own pace (#2079): one in the head, the
+  // window whose reset was furthest off, left a second week's out, Claude's
+  // Fable week beside its all-models one (TonyRL on Discord). A past cycle
+  // picked has none: it is over.
+  const drawLegend = (shown, now, picked) => {
     legend.replaceChildren();
     shown.forEach((l, i) => {
       const k = el("span", "qc-key");
@@ -16955,6 +16879,12 @@ function quotaCurve(sub) {
       k.append(sw, sample, el("span", "", l.label), el("b", "", Math.round(last.left) + "%"));
       k.title = [t("{name}: {n} left, read {when}", { name: l.label, n: Math.round(last.left) + "%", when: quotaTimeText(last.at, now) }),
         "", t("Latest readings:"), ...quotaReadings(l, now)].join("\n");
+      // the instant with its year behind a phrase that holds day and minute
+      const p = picked ? null : quotaEta(l, now), eta = p ? quotaEtaText(l, now) : "";
+      if (eta) {
+        const ps = k.appendChild(el("span", "qc-pace", eta));
+        ps.title = tipLines(l.label, eta, p.out != null ? new Date(p.out).toLocaleString(intlLang()) : "");
+      }
       legend.append(k);
     });
   };
@@ -16988,22 +16918,7 @@ function quotaCurve(sub) {
     };
     g.setAttribute("aria-label", t("Left over time") + " · " + r);
     axis.replaceChildren(el("span", "", picked ? quotaCycleDate(x0) : quotaTimeText(x0, now)), el("span", "", picked ? quotaCycleDate(x1) : quotaTimeText(x1, now)));
-    drawLegend(shown, now);
-    // The window whose deadline is furthest off answers for the card: the
-    // head has room for the pace a shape in 52px only hints at (#2079). It
-    // is the window the legend's last key is, and a window with no readings
-    // of the picked cycle carries a cycle of nothing to be asked about. A
-    // past cycle picked has no pace to tell: it is over.
-    let longest = null, latest = -Infinity;
-    if (!picked) shown.forEach((l) => {
-      const c = l.cycle || quotaCycle(l, now);
-      if (c?.reset != null && c.reset > latest) { latest = c.reset; longest = l; }
-    });
-    const p = longest ? quotaEta(longest, now) : null;
-    pace.textContent = p ? quotaEtaText(longest, now) : "";
-    // which window it is, and the instant with its year, behind a line
-    // that holds day and minute and is cut short rather than wrapped
-    pace.title = p ? tipLines(shown.length > 1 ? longest.label : "", pace.textContent, p.out != null ? new Date(p.out).toLocaleString(intlLang()) : "") : "";
+    drawLegend(shown, now, picked);
   };
   box.append(head, g, axis, legend);
   box.draw();
@@ -17595,11 +17510,15 @@ function renderPanelUse() {
 function renderPanelQuota(lazy) {
   const box = $("#panelQuota");
   if (mode !== "panel" || !box) return;
-  const drawn = JSON.stringify([quotas, quotaHistV, quotaLeft, quotaRange, [...panelOptsFolded], state?.settings, locale, panelTab, panelPeek, panelArranging, panelZeroOpen, window.panelCompact, usageArranging, panelAcctsKey(), Math.floor(Date.now() / 60e3)]);
+  // the spend caps and budgets after the subscriptions, spendcaps.js's
+  if (!window.spendCapsNow) return void import("./spendcaps.js").catch((e) => { statusErr(e); window.spendCaps = []; window.spendCapsNow = () => []; }).then(() => renderPanelQuota());
+  const caps = spendCapsNow();
+  const drawn = JSON.stringify([quotas, caps, quotaHistV, quotaLeft, quotaRange, [...panelOptsFolded], state?.settings, locale, panelTab, panelPeek, panelArranging, panelZeroOpen, window.panelCompact, usageArranging, panelAcctsKey(), Math.floor(Date.now() / 60e3)]);
   if (lazy && renderPanelQuota.drawn === drawn) return;
   renderPanelQuota.drawn = drawn;
   const subs = byUsageOrder(keyCards(quotas || []).filter((q) => q.balance || q.error || q.windows?.length));
-  const none = !!quotas && !subs.length;
+  // none only once both are read: the tab isn't left while they are
+  const none = !!(quotas && spendCaps) && !subs.length && !caps.length;
   const usageTab = $('#ptabs [data-ptab="usage"]');
   if (usageTab.hidden !== none) {
     usageTab.hidden = none;
@@ -17704,6 +17623,7 @@ function renderPanelQuota(lazy) {
     if (qs.length > 1 && !shut) g.append(usageMore(qs, "pq-more"));
     panelFrom(box, qs[0]).append(g);
   }
+  if (caps.length) panelSpend(box, caps);
   // the way to hide some and move them, and how many are hidden
   const foot = el("div", "pq-foot");
   const arrange = el("button", "pq-more pq-arrange", t("Arrange"));
@@ -19572,6 +19492,19 @@ function renderFonts(s) {
   window.drawFallbackFont?.(current); // General › Advanced, generalmore.js
 }
 
+// paintTheme shows the page in theme ("system" or none: the system's).
+// themePicked is the one picked on Settings while its save is out: a state
+// read meanwhile is from before it, and doesn't put the old one back.
+let themePicked = null;
+function paintTheme(theme) {
+  const root = document.documentElement;
+  if (params.get("theme")) return;
+  const want = !theme || theme === "system" ? undefined : theme;
+  if (root.dataset.theme === want) return;
+  if (want) root.dataset.theme = want; else delete root.dataset.theme;
+  if (applyPrefs.ready) themeSwap(); // not on the first paint
+}
+
 // applyPrefs paints and speaks as the saved settings say, costs at the
 // exchange rate given (rate, /api/state's fx) or the settings' own. A
 // ?theme= or ?locale= in the URL wins, so a forced look stays forced.
@@ -19579,18 +19512,7 @@ function applyPrefs(s, rate) {
   s = s || {};
   if (!prefsBusy) window.desktopFonts?.apply(s);
   const root = document.documentElement;
-  if (!params.get("theme")) {
-    const want = !s.theme || s.theme === "system" ? undefined : s.theme;
-    if (root.dataset.theme !== want) {
-      if (applyPrefs.ready) { // not on the first paint
-        root.classList.add("theming");
-        clearTimeout(applyPrefs.t);
-        applyPrefs.t = setTimeout(() => root.classList.remove("theming"), 450);
-      }
-      if (want) root.dataset.theme = want; else delete root.dataset.theme;
-      if (applyPrefs.ready) { tintPanel(450); tintTitleBar(460); }
-    }
-  }
+  paintTheme(themePicked ?? s.theme);
   if (!!s.reduceMotion !== (root.dataset.motion === "reduce")) window.holdStill(!!s.reduceMotion);
   if (!!s.noBird !== birdOff()) {
     if (s.noBird) root.dataset.bird = "off"; else delete root.dataset.bird;
@@ -19678,7 +19600,13 @@ async function loadSettings() {
   const since = prefsWrites;
   if (fontList === null && !fontListError) loadFonts();
   const s = await api("settings");
-  if (!prefsSettled(since) && prefs) return; // the save draws the page when it's in
+  // a write overlapped this read, so its answer may be older than the
+  // write's: read again in a moment, until a read no write overlapped
+  // draws the page. Returning alone left Settings blank when it was
+  // opened from a Hide's status line while the write was out (chen,
+  // 12-18), as those writes (Routing's Hides, the guide's x) don't draw
+  // Settings themselves
+  if (!prefsSettled(since) && prefs) return void setTimeout(() => loadSettings().catch(settingsUnread), 300);
   // the state's copy too, which the other pages draw from (#1433)
   prefs = state.settings = s;
   applyFeatures(s.builtins);
@@ -19948,7 +19876,13 @@ function renderSettings() {
   const keep = prefsKeep(s);
   prefsBase = keep;
   renderFonts(s);
-  $("#themeSegs").replaceChildren(segs(THEMES.map(([id, name]) => [id, t(name)]), s.theme, (theme) => savePrefs({ ...keep, theme })));
+  $("#themeSegs").replaceChildren(segs(THEMES.map(([id, name]) => [id, t(name)]), s.theme, (theme) => {
+    // shown at the click, not once saved: the save's reply, the whole
+    // settings state, took seconds with many providers (chen on Discord);
+    // one that fails is put back by savePrefs
+    paintTheme(themePicked = theme);
+    savePrefs({ ...keep, theme });
+  }));
   modDraw("drawLook", () => import("./appearance.js"), () => drawLook(s, keep));
   renderLangPick(s, keep);
   // magpie web's gateway mode switch, drawn by gatewaymodepref.js
@@ -20576,15 +20510,20 @@ function renderTrayUsage(s, keep) {
   const mac = document.body.classList.contains("mac");
   $("#trayUsageSub").textContent = mac ? t("Show your subscriptions' allowances, or the tokens and cost of today or the last 7 days, beside magpie's icon in the menu bar, side by side, refreshed every few minutes")
     : t("Show your subscriptions' allowances, or the tokens and cost of today or the last 7 days, when pointing at magpie's tray icon, refreshed every few minutes");
-  const ids = s.trayUsages || (s.trayUsage ? [s.trayUsage] : []);
-  const pill = el("button", "proto pick" + (ids.length ? " set" : ""));
+  let ids = s.trayUsages || (s.trayUsage ? [s.trayUsage] : []);
+  // its menu open on the pill drawn before: that pill stays, told what is
+  // saved now, so the ticks go on in the same menu
+  const held = protoMenu?.anchor.parentNode === $("#trayUsagePick") ? protoMenu.anchor : null;
+  held?.trayAgain(ids, keep);
+  const pill = held || el("button", "proto pick");
   pill.type = "button";
   const paint = () => {
+    pill.classList.toggle("set", !!ids.length);
     const card = (quotas || []).find((q) => trayCardID(q) === ids[0] || q.provider + IN_USE === ids[0]);
     const total = TRAY_TOTALS.find(([v]) => v === ids[0]);
     pill.replaceChildren(el("span", "", !ids.length ? t("Off")
-      : ids.length > 1 ? ids.some((id) => TRAY_TOTALS.some(([v]) => v === id)) ? t("{n} shown", { n: ids.length }) : t("{n} subscriptions", { n: ids.length })
-      : total ? t(total[1]) : card ? card.name : ids[0].split("|")[0]), svg(CHEV, 11, 1.6));
+      : ids.length > 1 ? ids.some((id) => /^(usage|spend):/.test(id)) ? t("{n} shown", { n: ids.length }) : t("{n} subscriptions", { n: ids.length })
+      : total ? t(total[1]) : card ? card.name : window.spendCaps?.find((c) => c.id === ids[0])?.name || ids[0].replace("spend:", "").split("|")[0]), svg(CHEV, 11, 1.6));
   };
   paint();
   if (ids.length === 1 && !quotas) loadQuotas().then(paint);
@@ -20592,30 +20531,15 @@ function renderTrayUsage(s, keep) {
     pill.classList.remove("busy");
     paint();
     if (!pill.isConnected) return;
-    // the Usage page's cards (keyCards, #1658), one row an id; not one
-    // whose windows are all text, with no figure to draw (LuckymanJC)
-    const cards = keyCards((quotas || []).filter((q) => !q.error && (q.windows?.some((w) => !w.text) || q.balance)))
-      .filter((q, i, all) => all.findIndex((c) => trayCardID(c) === trayCardID(q)) === i);
-    const opts = [{ v: "", name: "Off", note: "" }];
-    for (const q of cards) {
-      // a subscription with several accounts: the one in use, whichever
-      // it is now, before each by name
-      if (q.user && !opts.some((o) => o.v === q.provider + IN_USE) && cards.filter((c) => c.provider === q.provider).length > 1)
-        opts.push({ v: q.provider + IN_USE, name: q.name, note: "Account in use" });
-      opts.push({ v: trayCardID(q), name: q.name, note: [planName(q.plan), ...new Set([quotaShown(q).text, q.alias, q.user])].filter(Boolean).join(" · ") });
-    }
-    // magpie's own count of every agent's requests, as the Usage page's
-    // Overview has it: tokens over cost (#1984)
-    for (const [v, name] of TRAY_TOTALS) opts.push({ v, name, note: "Calls through magpie or not, as Usage › Requests counts them" });
-    // one ticked that isn't there now stays to be unticked
-    for (const id of ids) if (!opts.some((o) => o.v === id)) {
-      const q = (quotas || []).find((q) => trayCardID(q) === id || q.provider + IN_USE === id);
-      opts.push({ v: id, name: q?.name || id.split("|")[0], note: id.endsWith(IN_USE) ? "Account in use" : id.split("|")[1] || "" });
-    }
-    if (!cards.length) opts.push({ v: "\x00", name: "No subscriptions yet", note: "Sign in to one, or add a plan's key, and it shows on the Usage page" });
-    openProtoMenu(pill, opts, ids, (trayUsages) => savePrefs({ ...keep, trayUsages }), "Shown beside the icon");
+    // its rows, traywindows.js's: the subscriptions, the spend caps and
+    // budgets, and magpie's own totals
+    import("./traywindows.js").then(() => trayUsageOpts(ids)).then((opts) => pill.isConnected && !pill.classList.contains("open") && openProtoMenu(pill, opts, ids, (trayUsages) => {
+      savePrefs({ ...keep, trayUsages });
+      renderTrayUsage({ ...s, trayUsages }, keep);
+    }, "Shown beside the icon", "", "left", true), statusErr);
   };
-  pill.onclick = async (e) => {
+  if (!held) pill.trayAgain = (now, k) => { ids = now; keep = k; paint(); };
+  if (!held) pill.onclick = async (e) => {
     e.stopPropagation();
     if (pill.classList.contains("open")) return closeProtoMenu();
     if (quotas) return open();
@@ -20627,32 +20551,28 @@ function renderTrayUsage(s, keep) {
     loading.open();
   };
   if (trayUsageLoading) { trayUsageLoading.open = open; pill.classList.add("busy"); }
-  $("#trayUsagePick").replaceChildren(pill);
+  if (!held) $("#trayUsagePick").replaceChildren(pill);
   // how often it is asked for again, and whether it reads as used or left —
   // the Usage page's choice too (#122); none when allowances are read only
   // when asked and no total is shown: the cards then keep the last reading
-  $("#trayEveryRow").hidden = !ids.length || s.quotaReads === "asked" && !ids.some((id) => id.startsWith("usage:"));
+  $("#trayEveryRow").hidden = !ids.length || s.quotaReads === "asked" && !ids.some((id) => /^(usage|spend):/.test(id));
   $("#trayEverySegs").replaceChildren(segs(TRAY_EVERY.map((m) => [m, t("{n} min", { n: m })]), s.trayUsageEvery || 3,
     (trayUsageEvery) => savePrefs({ ...keep, trayUsageEvery })));
   // only the Mac's menu bar draws the cards, with their logos or without
   $("#trayLogosRow").hidden = !ids.length || !mac;
-  $("#trayLogosSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s.trayNoLogos ? "off" : "on",
-    (v) => savePrefs({ ...keep, trayNoLogos: v === "off" })));
+  $("#trayLogosSegs").replaceChildren(segsOO(!s.trayNoLogos, (on) => savePrefs({ ...keep, trayNoLogos: !on })));
   // and beside magpie's icon or alone
   $("#trayBirdRow").hidden = !ids.length || !mac;
-  $("#trayBirdSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s.trayNoBird ? "off" : "on",
-    (v) => savePrefs({ ...keep, trayNoBird: v === "off" })));
+  $("#trayBirdSegs").replaceChildren(segsOO(!s.trayNoBird, (on) => savePrefs({ ...keep, trayNoBird: !on })));
   // and each window's Pace number beside its figure (fflake33), off unless
   // asked for, as it widens every card; not where the tray shows no text
   $("#trayPaceRow").hidden = !ids.length || document.documentElement.classList.contains("win");
-  $("#trayPaceSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s.trayPace ? "on" : "off",
-    (v) => savePrefs({ ...keep, trayPace: v === "on" })));
+  $("#trayPaceSegs").replaceChildren(segsOO(s.trayPace, (on) => savePrefs({ ...keep, trayPace: on })));
   // a card's windows, Windows' figure and Claude's logo, each gone with no card (traywindows.js)
   modDraw("trayWindowsRow", () => import("./traywindows.js"), () => trayWindowsRow(s, keep, ids, mac));
   // and the cost beside magpie's own totals, in their cards and the
   // tooltip, which every OS shows with or without cards (BussanQ)
-  $("#trayCostSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")]], s.trayNoCost ? "off" : "on",
-    (v) => savePrefs({ ...keep, trayNoCost: v === "off" })));
+  $("#trayCostSegs").replaceChildren(segsOO(!s.trayNoCost, (on) => savePrefs({ ...keep, trayNoCost: !on })));
 }
 const TRAY_EVERY = [1, 3, 5, 10, 30];
 // the totals the menu bar can show beside the allowances (gui.trayTotal)
@@ -20953,7 +20873,9 @@ function renderAgentPrefs() {
   // Default window: each model's listed window, not the most it takes
   // (settings.DefaultWindow; Mahiro on Discord)
   const compactSegs = segs([["off", t("Compact at {n}", { n: at.toUpperCase() })], ["default", t("Default window")], ["on", t("Full window")]],
-    s.fullContext ? (s.defaultWindow ? "default" : "on") : "off", (v) => setCompact(v === "default" ? { on: true, default: true } : { on: v === "on" }));
+    // the size it says is picked, 272K too: kept apart from magpie's
+    // default, which gives way to a model's longer limit (Brian on Discord)
+    s.fullContext ? (s.defaultWindow ? "default" : "on") : "off", (v) => setCompact(v === "default" ? { on: true, default: true } : v === "on" ? { on: true } : { on: false, at: s.compactAt || 272000 }));
   const compactNum = input(s.compactAt ? at : "", "272k");
   compactNum.className = "words compact-num";
   compactNum.hidden = !!s.fullContext;
@@ -21295,6 +21217,7 @@ const REDACT_KINDS = [
   ["birthday", "Birthdays", "A date after birthday, DOB, born or 生日; a date alone stays", true],
   ["mac", "MAC addresses", "A network card's hardware address", true],
   ["serial", "Serial numbers", "After S/N, Serial or 序列号", true],
+  ["uscc", "China's Unified Social Credit Codes", "Labeled 18-character business codes with a valid checksum", false],
   ["home", "User name in home folders", "The name in /Users/name, /home/name and C:\\Users\\name. Off by default: agents send their folder with every request", false],
   ["userhost", "User and computer names", "user@host in a shell prompt or an ssh command, and hostname or user lines", false],
   ["ip", "Public IP addresses", "Private, local and documentation addresses stay. Off by default: logs and configs are full of them", false],
@@ -21405,11 +21328,11 @@ const MASK_KINDS = {
   EMAIL: "Emails", PHONE: "Phone numbers", ID_CARD: "ID numbers", BANK_CARD: "Bank cards",
   PERSON: "Names", ADDRESS: "Addresses", ACCOUNT: "Account numbers",
   SSN: "SSNs", PASSPORT: "Passports", IBAN: "IBANs", BIRTHDAY: "Birthdays", MAC: "MAC addresses", SERIAL: "Serial numbers",
+  USCC: "China's Unified Social Credit Codes",
   USERNAME: "User names", HOSTNAME: "Computer names", IP: "IP addresses", BUCKET: "Buckets", TERM: "Your words",
   IMAGE: "Images",
 };
-// who found a value (redact.By*)
-const MASK_BY = { rule: "Rules", yours: "Your rules", word: "Your words", model: "Local model", known: "Seen before" };
+// who found a value: MASK_BY, in plugins/redact/client.js
 const SHIELD = "M8 1.8 13 3.6v4.1c0 3-2.1 5.4-5 6.5-2.9-1.1-5-3.5-5-6.5V3.6Z";
 let maskSum = null;          // the summary Insights › Masking read last: its kinds' colours
 const maskValues = new Map(); // placeholder → what it stood for, as this magpie told it
@@ -21446,7 +21369,10 @@ function maskValue(p) {
   }).catch(() => null);
 }
 // maskTip shows what a masked value was beside it, while it is pointed at
-// or focused: its kind, who found it, and the value itself, asked for then
+// or focused: its kind, who found it, and the value itself, asked for then.
+// One no longer known says v.gone, the caller's words for why: Redact's
+// says a restart only for a value masked before this magpie started
+// (masking.go), and otherwise that memory let it go (sppp on Discord)
 let maskTipEl = null;
 function maskTip(anchor, v) {
   maskTipOff();
@@ -21471,7 +21397,7 @@ function maskTip(anchor, v) {
     if (maskTipEl !== tip) return;
     if (s === null) {
       val.className = "v gone";
-      val.textContent = t("Not in memory: magpie has restarted since. The value itself is never written to disk");
+      val.textContent = v.gone;
     } else val.textContent = s;
     place();
   });
@@ -21585,7 +21511,6 @@ function renderRedactRules(s, row) {
 // The secrets, the user's own rules' kinds and any kind already set are
 // shown; the rest wait behind "Show all kinds".
 const MASK_SECRET_KINDS = ["API_KEY", "PRIVATE_KEY", "TOKEN", "PASSWORD", "SECRET"];
-const MASK_PERSONAL_KINDS = ["EMAIL", "PHONE", "ID_CARD", "BANK_CARD", "PERSON", "ADDRESS", "ACCOUNT", "SSN", "PASSPORT", "IBAN", "BIRTHDAY", "MAC", "SERIAL", "USERNAME", "HOSTNAME", "IP", "BUCKET"];
 const MASK_ACT_SUB = {
   mask: "Goes to the vendor as a placeholder, and comes back as it was",
   warn: "Goes to the vendor as written, and is recorded below",
@@ -21886,6 +21811,7 @@ function savePrefs(body) {
     }
     if (--prefsQueued) return;
     // what is saved, a choice that failed put back
+    themePicked = null;
     const spoke = applyPrefs(prefs);
     renderSettings();
     if (spoke) { renderAgents(); providers = null; usage = null; }
@@ -22424,7 +22350,7 @@ if (mode === "window") for (const b of $("#nav").querySelectorAll("button[data-v
   b.onpointerdown = (e) => { if (e.button === 0) navTopGo(b, true); };
   b.onpointercancel = () => navTopGo(navTopOn(), true);
   b.onpointerleave = (e) => { if (e.buttons & 1) navTopGo(navTopOn(), true); };
-  b.onclick = () => { if (window.navFold?.(b.dataset.view)) return b.blur(); show(b.dataset.view).then((went) => { if (!went) navTopGo(navTopOn(), true); }); b.blur(); };
+  b.onclick = () => { if (window.navFold?.(b.dataset.view)) return b.blur(); if (b.dataset.view === "providers" && view === "providers" && adding && providers?.providers.length && editing === null && !importing && !importingApps) { closeAddSheet(); return b.blur(); } show(b.dataset.view).then((went) => { if (!went) navTopGo(navTopOn(), true); }); b.blur(); };
 }
 // gateway mode's pages' tabs; the page open, one of them, gives way to Providers
 function setGatewayMode(on, why) {
@@ -22994,6 +22920,7 @@ function navMorph(change) {
 }
 // each page's own tabs, listed in the sidebar (navSubs)
 var NAV_SUBS = {
+  // agents: This computer and Other computers, set by remoteagents.js
   usage: () => $("#usageTab"),
   library: () => $("#view-library .lib-tabs"),
   plugins: () => $("#view-plugins .lib-tabs"),
@@ -23487,6 +23414,10 @@ let providerWordsRead = false;
 // noteAccounts: an answer's user, account, route account (kind account),
 // or an API key as shown, masked: a provider's, a search vendor's, a
 // group's, magpie's own (#8165)
+// An alias is an account's only on an account's record, which names its
+// provider (a usage card, a key's window): a model option's alias is the
+// model id a dated one is another name of (claude-opus-4-5, #496), and
+// noted as an account it was blurred on every page (TonyRL on Discord)
 function noteAccounts(x, depth = 0) {
   if (!x || typeof x !== "object" || depth > 8) return;
   if (Array.isArray(x)) { for (const v of x) noteAccounts(v, depth + 1); return; }
@@ -23509,7 +23440,7 @@ function noteAccounts(x, depth = 0) {
       // an alias, not the user's own (named, #3656)
       // a key's card (key, its fingerprint) has the key's name or mask as
       // its user: the user's own label, or the mask noted with its key
-      if ((k === "user" && !(x.key && x.provider && !x.from)) || k === "account" || k === "masked" || (k === "alias" && !x.named) || (k === "who" && x.kind === "account")) noteAccount(v);
+      if ((k == "user" && !(x.key && x.provider && !x.from)) || k == "account" || k == "masked" || (k == "alias" && !x.named && x.provider) || (k == "who" && x.kind === "account")) noteAccount(v);
     } else if (k === "who" && x.kind === "account" && Array.isArray(v)) for (const w of v) noteAccount(w);
     else if (v && typeof v === "object") noteAccounts(v, depth + 1);
   }
@@ -23608,7 +23539,7 @@ window.noteAccounts = noteAccounts;
   // address only, not "Google" of "Google AI Pro" (#3656), and a named
   // key's masked value beside its name (.plan.mono) is hidden as a key;
   // TIPS, tooltips
-  const LABELS = ".own-name, .plan:not(.mono), .acct-plan, .model-value, .subscription-head > b", TIPS = ".plan, .acct-plan, .model-value, .pq-card:not(.bal)";
+  const LABELS = ".own-name, .plan:not(.mono), .acct-plan, .model-value, .subscription-head > b", TIPS = ".plan, .acct-plan, .model-value, .pq-card:not(.bal), .subscription-head > b";
   // A switch's chosen is the choice made here; till then accounts hide
   // while Privacy masks personal data (inaction). One switch for the whole
   // window and the tray panel: Routing's, Usage's and Providers' buttons

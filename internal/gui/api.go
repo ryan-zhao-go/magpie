@@ -573,6 +573,10 @@ type settingsJSON struct {
 	// Builtins are the built-in plugins: each one's switch, whether it
 	// runs and what of it is in use (builtins.go)
 	Builtins []builtinJSON `json:"builtins"`
+	// PrivacyGroups are the rule packs of the plugins that are on:
+	// Settings › Privacy lists each under Mask personal data, with a
+	// switch for every category (pluginrules.go).
+	PrivacyGroups []privacyGroupJSON `json:"privacyGroups,omitempty"`
 	// ImageReader is the reader masking reads the text in images with
 	// on this computer (imgmask.Available); "" when there is none, so
 	// Privacy says images go unread
@@ -1061,18 +1065,8 @@ func tokensSize(n int) string {
 }
 
 // codexKeysText names Codex's config keys as the Long conversations row
-// shows them, each with its profile and value.
-func codexKeysText(hs []agent.CodexCompactHold) string {
-	var b []string
-	for _, h := range hs {
-		k := h.Key + " = " + h.Value
-		if h.Profile != "" {
-			k = "[profiles." + h.Profile + "] " + k
-		}
-		b = append(b, k)
-	}
-	return strings.Join(b, ", ")
-}
+// shows them, each with its profile and value (agent.CodexCompactKeysText).
+func codexKeysText(hs []agent.CodexCompactHold) string { return agent.CodexCompactKeysText(hs) }
 
 // codexWindowUnder is model's window when Long conversations' threshold
 // doesn't come below it, so Codex compacts at 90% of the window instead
@@ -1103,6 +1097,7 @@ func settingsState() settingsJSON {
 	s.Log = tilde(applog.Current())
 	s.Builtins = builtinsState()
 	s.UseForHidden, s.UseForBack = useForHidden(s.Settings, s.Builtins)
+	s.PrivacyGroups = privacyGroupsState(privacyLang(s.Lang))
 	s.PanelKeys = panelKeysState()
 	s.OnNetwork = gateway.OnNetwork()
 	s.InContainer = s.OnNetwork && gateway.InContainer()
@@ -1784,6 +1779,12 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 	mux.HandleFunc("GET /api/agents/cli", func(rw http.ResponseWriter, r *http.Request) {
 		clis, pending := agent.CLIs(3 * time.Second)
 		writeJSON(rw, map[string]any{"agents": clis, "pending": pending})
+	})
+	// the updates of agents' CLIs running now, by agent id: the command,
+	// the last line it printed and for how long, which a row being
+	// updated asks every second (pota on Discord)
+	mux.HandleFunc("GET /api/agents/cli/running", func(rw http.ResponseWriter, r *http.Request) {
+		writeJSON(rw, agent.UpdatesRunning())
 	})
 	// the agents magpie knows that aren't here, with their vendors' install
 	// commands to copy and the package manager found on this machine (#4122)
@@ -5065,6 +5066,12 @@ func fail(rw http.ResponseWriter, err error) {
 	var un *agent.UninstallError
 	if errors.As(err, &un) {
 		out["code"], out["command"], out["output"] = "uninstall_failed", un.Command, un.Output
+	}
+	// an update whose command failed or left the CLI as it was: what it
+	// printed, for the row's Details
+	var up *agent.UpdateError
+	if errors.As(err, &up) {
+		out["code"], out["command"], out["output"] = "update_failed", up.Command, up.Output
 	}
 	// a bun this Windows or processor can't run at all: said, with what
 	// to do, in the reader's language (zgcwkj on Discord)

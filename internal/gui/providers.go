@@ -572,6 +572,9 @@ type providerJSON struct {
 	// ConnectAgents: a Remote magpie whose connected agents are
 	// connected here too, those installed here (agent.ConnectsAgents)
 	ConnectAgents bool `json:"connectAgents,omitempty"`
+	// ReportAgents: a Remote magpie told this computer's agents, for its
+	// Agents page (agent.ReportsAgents)
+	ReportAgents bool `json:"reportAgents,omitempty"`
 	// RemoteUpdate: a Remote magpie's word on its last ask to follow
 	// this magpie's version (remoteUpdateNote)
 	RemoteUpdate *remoteUpdateJSON `json:"remoteUpdate,omitempty"`
@@ -1449,7 +1452,9 @@ func providerInfoWith(p provider.Provider, ls provider.Listing, agents []agentUs
 	if site := provider.StepFunSite(p); site != "" {
 		out.StepPlan = &stepPlanJSON{site, provider.StepFunSignedIn(p.ID), provider.StepFunSignInURL(site), provider.StepFunBookmarklet(), false, provider.StepPlanByKey(p)}
 	}
-	if provider.QianwenPlan(p) {
+	// Alibaba Cloud's plan in Beijing given its account's access key is
+	// read with that (alibaba_usage.go): no sign-in to offer
+	if provider.QianwenPlan(p) && !provider.QianwenByAccessKey(p) {
 		out.QianwenPlan = &qianwenPlanJSON{provider.QianwenSignedIn(p.ID), provider.QianwenAccount(p.ID)}
 	}
 	if provider.OpenCodeAccountFor(p) {
@@ -2149,6 +2154,7 @@ func providersState() providersJSON {
 	have := map[string]bool{}
 	var remoteMCP map[string]bool // read once, at the first Remote magpie
 	var connects map[string]bool  // the same
+	var reports map[string]bool   // the same
 	all := provider.All()
 	// both lists made once at their size: each grown by append was 6 MB of
 	// what forty polls of the Providers page allocated with real accounts
@@ -2171,6 +2177,10 @@ func providersState() providersJSON {
 				connects = agent.ConnectsAgents()
 			}
 			info.ConnectAgents = connects[p.ID]
+			if reports == nil {
+				reports = agent.ReportsAgents()
+			}
+			info.ReportAgents = reports[p.ID]
 			info.RemoteUpdate = remoteUpdateNote(p.ID, time.Now())
 		}
 		s.Providers = append(s.Providers, info)
@@ -2723,6 +2733,9 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// connects here the agents it has connected
 			// (agent.SetConnectAgents)
 			ConnectAgents *bool `json:"connectAgents"`
+			// ReportAgents, on a Remote magpie, is the switch that tells
+			// it this computer's agents (agent.SetReportAgents)
+			ReportAgents *bool `json:"reportAgents"`
 			// CopyOf, with New, is the provider the new one is a copy of
 			// (#268): its key and what else the form doesn't carry are
 			// taken from it when left out
@@ -3727,6 +3740,14 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				if p, err := provider.Find(in.ID); err == nil && p.IsRemoteMagpie() && agent.ConnectsAgents()[in.ID] != *req.ConnectAgents {
 					agent.SetConnectAgents(in.ID, *req.ConnectAgents)
 					if *req.ConnectAgents {
+						go agent.FollowRemotePicks(context.Background())
+					}
+				}
+			}
+			if req.ReportAgents != nil {
+				if p, err := provider.Find(in.ID); err == nil && p.IsRemoteMagpie() && agent.ReportsAgents()[in.ID] != *req.ReportAgents {
+					agent.SetReportAgents(in.ID, *req.ReportAgents)
+					if *req.ReportAgents {
 						go agent.FollowRemotePicks(context.Background())
 					}
 				}
@@ -5095,18 +5116,28 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		provider.CancelMistralSignIn(r.PathValue("id"))
 		rw.WriteHeader(http.StatusNoContent)
 	})
-	// the Qwen AI platform's Token Plan windows: a sign-in to the
-	// platform, approved in the user's browser, the provider's own
-	qianwenOf := func(rw http.ResponseWriter, r *http.Request) (string, bool) {
+	// the Qwen AI platform's Token Plan windows (Alibaba Cloud Bailian's
+	// in Beijing too): a sign-in to the platform, approved in the user's
+	// browser, the provider's own, or a key's own with ?ref= its id; none
+	// for a Beijing plan given its account's access key, read with that
+	qianwenOf := func(rw http.ResponseWriter, r *http.Request, ref string) (string, bool) {
 		p, err := provider.Find(r.PathValue("id"))
-		if err != nil || !provider.QianwenPlan(*p) {
+		if err != nil || !provider.QianwenPlan(*p) || provider.QianwenByAccessKey(*p) {
 			http.NotFound(rw, r)
 			return "", false
 		}
-		return p.ID, true
+		if ref = cmp.Or(ref, r.URL.Query().Get("ref")); ref == "" {
+			return p.ID, true
+		}
+		entry, err := provider.QianwenKeyEntry(p.ID, ref)
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusNotFound)
+			return "", false
+		}
+		return entry, true
 	}
 	mux.HandleFunc("POST /api/qianwen/{id}/signin", func(rw http.ResponseWriter, r *http.Request) {
-		id, ok := qianwenOf(rw, r)
+		id, ok := qianwenOf(rw, r, "")
 		if !ok {
 			return
 		}
@@ -5122,7 +5153,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		}{u})
 	})
 	mux.HandleFunc("GET /api/qianwen/{id}/signin", func(rw http.ResponseWriter, r *http.Request) {
-		id, ok := qianwenOf(rw, r)
+		id, ok := qianwenOf(rw, r, "")
 		if !ok {
 			return
 		}
@@ -5133,7 +5164,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		}{state, why})
 	})
 	mux.HandleFunc("POST /api/qianwen/{id}/signin/cancel", func(rw http.ResponseWriter, r *http.Request) {
-		id, ok := qianwenOf(rw, r)
+		id, ok := qianwenOf(rw, r, "")
 		if !ok {
 			return
 		}
@@ -5141,7 +5172,13 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		rw.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /api/qianwen/{id}/signout", func(rw http.ResponseWriter, r *http.Request) {
-		id, ok := qianwenOf(rw, r)
+		// a key's ref in the body, as qianfan/{id}/signout takes it
+		var in struct{ Ref string }
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&in); err != nil && err != io.EOF {
+			fail(rw, err)
+			return
+		}
+		id, ok := qianwenOf(rw, r, in.Ref)
 		if !ok {
 			return
 		}

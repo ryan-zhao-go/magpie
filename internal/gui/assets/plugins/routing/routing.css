@@ -154,7 +154,7 @@
 .rt-accts li.rt-sub i { margin-left: auto; font-style: normal; font-size: 10.5px; font-weight: calc(560 + var(--ui-shift, 0)); padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--fg-2); white-space: nowrap; }
 /* it folds from its heading (Aiirobyte on Discord): folded, it says what
    it routes to together on a line of its own */
-.rt-accts li.rt-sub { flex-wrap: wrap; row-gap: 4px; cursor: pointer; user-select: none; }
+.rt-accts li.rt-sub { flex-wrap: wrap; row-gap: 4px; cursor: pointer; }
 .rt-accts li.rt-sub .n { white-space: nowrap; }
 .rt-accts li.rt-sub .n:empty, .rt-accts li.rt-sub em:empty, .rt-accts li.rt-sub i:empty { display: none; }
 /* a route's heading, when more than one route is on the stage: its provider's logo */
@@ -166,6 +166,16 @@
 .rt-accts li.rt-sub em { flex: 1 0 100%; min-width: 0; white-space: normal; padding-left: 21px; }
 .rt-accts li.rt-sub:focus { outline: none; }
 .rt-accts li.rt-sub:focus-visible { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
+/* an account's row on a request to a group of the user's: a click puts
+   it first in the group (Group.First), on the one first lets the group's
+   order go first again; the arrow beside its name marks it */
+.rt-accts li.jump { cursor: pointer; }
+.rt-accts li.jump:focus { outline: none; }
+.rt-accts li.jump:focus-visible { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
+@media (hover: hover) and (pointer: fine) {
+  .rt-accts li.jump:hover { border-color: var(--fg-2); }
+}
+.rt-accts b > span.rt-first { display: inline-flex; margin-left: 5px; vertical-align: -1px; color: var(--fg); }
 .rt-accts li.idle { display: block; color: var(--muted); border-style: dashed; text-align: center; }
 .rt-accts b { font-weight: calc(560 + var(--ui-shift, 0)); color: var(--fg); overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
 /* a row's and a fold's head: the name and the plan give up their room
@@ -195,9 +205,16 @@
 /* the session an account answers (connor_yang on Discord): one line cut
    short, also where a narrow stage lets the status wrap */
 .rt-accts :is(em, .pick) .ses { display: inline-block; max-width: 100%; overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
-/* an account's bar is Usage's .quota-track (app.css), its colours the
-   same in either theme (normalcoder_ on X: grey and black here, blue
-   there); only its size and place are the stage's */
+/* an account's bar is Usage's .quota-track (app.css), alike for every
+   account and in either theme (normalcoder_ on X: grey, black for the
+   one that answered); only its size and place are the stage's. A row's
+   long bar (> .bar, a fold's too) keeps Usage's blue; only the short bars
+   of its windows (.wins, and .wq in the accounts list) are filled neutral
+   grey, the light grey of the Groups page's plan bars (.rt-gplan .rt-pbar),
+   a full one darker (chen on Discord: the long bar blue, the short ones
+   grey; --fg-2 alone read nearly black) */
+:is(.rt-accts .wins, .rt-act .wq) .quota-track i { background: var(--fg-2); opacity: .5; }
+:is(.rt-accts .wins, .rt-act .wq) .quota-track.full i { background: var(--fg); }
 .rt-accts .bar { grid-column: 2 / 4; height: var(--px3); }
 .rt-accts .bar i { width: 0; transition: width .4s; }
 .rt-accts li.nobar .bar { display: none; }
@@ -275,7 +292,7 @@
 .rt-accts li.tagged .tag { opacity: 1; transform: none; }
 /* a provider's keys for one model, folded into one row (#1319): it opens
    to head them, as a group in the group heads its models */
-.rt-accts li.rt-fold { grid-template-columns: 10px minmax(0, max-content) minmax(min(14em, 40%), 1fr) auto; cursor: pointer; user-select: none; }
+.rt-accts li.rt-fold { grid-template-columns: 10px minmax(0, max-content) minmax(min(14em, 40%), 1fr) auto; cursor: pointer; }
 .rt-accts li.rt-fold em { text-align: right; }
 /* its bar runs from its name to the row's end, as its accounts' do. It
    stopped short of the chevron, and held to the name's column
@@ -816,7 +833,7 @@ button.rt-session { cursor: pointer; }
 .rt-act .bar { height: var(--px2); margin: 2px 0 -4px; }
 .rt-act:has(> .bar) { padding-bottom: 8px; }
 /* a provider's keys summed up in one row (#1319), opened to each */
-.rt-act.rt-keys { cursor: pointer; user-select: none; }
+.rt-act.rt-keys { cursor: pointer; }
 .rt-act.rt-keys .chev { display: inline-flex; align-self: center; margin-left: auto; color: var(--muted); transition: transform .2s; }
 .rt-act.rt-keys:hover .chev { color: var(--fg); }
 .rt-act.rt-keys.open .chev { transform: rotate(180deg); }
@@ -1668,6 +1685,14 @@ li.rt-gsmart-ghost { position: absolute; box-sizing: border-box; margin: 0; list
 .rt-gplan-list .bar { margin-left: auto; width: 36px; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .rt-gplan-list .bar > i { display: block; height: 100%; background: var(--muted); }
 .rt-gplan-list em { font-style: normal; color: var(--muted); white-space: nowrap; overflow: var(--line-clip, hidden); text-overflow: ellipsis; min-width: 0; margin-left: auto; padding-left: 8px; font-variant-numeric: tabular-nums; flex-shrink: 1; }
+/* a row whose account a click puts first in the group (Group.First) */
+.rt-gplan-list li.jump { cursor: pointer; margin: 0 -6px; padding: 0 6px; border-radius: 6px; transition: background-color .15s ease; }
+.rt-gplan-list li.jump:focus { outline: none; }
+.rt-gplan-list li.jump:focus-visible { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
+@media (hover: hover) and (pointer: fine) {
+  .rt-gplan-list li.jump:hover { background: var(--pill-hover); }
+}
+.rt-gplan-list .rt-first { display: inline-flex; flex: none; margin-left: -4px; color: var(--fg); }
 .rt-gplan-list .bar + em { margin-left: 0; }
 .rt-gplan > .hint { margin-top: 6px; }
 @media (max-width: 520px) {
@@ -1828,7 +1853,7 @@ button.rt-gal-sub[aria-expanded="true"] svg { transform: rotate(90deg); }
 .rt-gf .rt-src b::before { content: none; }
 .rt-gf-rows { position: relative; z-index: 1; min-width: 0; list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .rt-gf-rows li { position: relative; display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; column-gap: 10px; row-gap: 6px; padding: 7px 8px 7px 9px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; font-size: 12.5px; transition: border-color .2s ease, background-color .2s ease, opacity .3s ease; }
-.rt-gf:not(.sim) .rt-gf-rows li { cursor: pointer; user-select: none; }
+.rt-gf:not(.sim) .rt-gf-rows li { cursor: pointer; }
 .rt-gf-rows .no { width: 18px; height: 18px; box-sizing: border-box; border-radius: 50%; border: 1px solid var(--line); display: grid; place-items: center; font-style: normal; font-size: 10.5px; font-weight: calc(560 + var(--ui-shift, 0)); color: var(--muted); font-variant-numeric: tabular-nums; transition: background-color .2s ease, color .2s ease, border-color .2s ease; }
 .rt-gf-rows li > b { min-width: 0; font-weight: calc(500 + var(--ui-shift, 0)); overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
 .rt-gf-rows li > em { min-width: 0; max-width: 220px; display: flex; justify-content: flex-end; font-style: normal; font-size: 11.5px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }

@@ -1643,9 +1643,10 @@ func MaskJSON(body []byte, o Options) ([]byte, int) {
 	// requests the model masked nothing there the rules didn't.
 	defsO := o
 	defsO.Model = nil
+	defsO.ExtraModels = nil
 	// the strings the model's walk read, for the walk that masks them
 	var read []string
-	if o.Model != nil {
+	if o.Model != nil || len(o.ExtraModels) > 0 {
 		// the model is asked once, for all of the request's texts
 		var texts []string
 		if ok := walkFlags(body, &ri, 0, flagSigned|flagDefs, walkLog{read: &read}, func(flags uint8, key, s string) string {
@@ -1703,6 +1704,7 @@ func MaskJSON(body []byte, o Options) ([]byte, int) {
 		}
 		so := o
 		so.args = flags&flagArgs != 0 || key == "arguments"
+		so.usccField = so.args && o.covers("uscc") && usccKey(key)
 		t, n := mask(s, so, put, asJSON(key, ""))
 		total += n
 		return t
