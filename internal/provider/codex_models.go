@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -882,9 +883,10 @@ func buildCodexListTag(kind string) string {
 	}
 	ms = append(ms, codexWindowsTag()...)
 	// and where a model with no threshold of its own is compacted, when
-	// that isn't the working window
-	if n := settings.Load().ForAgent("codex").Compact(); n != settings.WorkingWindow {
-		ms = append(ms, catalog.Model{ID: "~compact", Context: n})
+	// that isn't magpie's default (a 272K typed is not: it holds where
+	// the default gives way)
+	if a := settings.Load().ForAgent("codex"); a.CompactAt > 0 || a.Compact() != settings.WorkingWindow {
+		ms = append(ms, catalog.Model{ID: "~compact", Context: a.Compact()})
 	}
 	// and the percent of that window Codex compacts at (AgentCompactPcts)
 	if p := settings.Load().CompactPercent("codex"); p > 0 {
@@ -1052,16 +1054,21 @@ func CodexWindow(user, slug string) int {
 
 // CodexNativeCompact is where Codex compacts one of the ChatGPT account's
 // own models, by the backend's slug: the threshold the user set on it on
-// the codex provider, else the one for all of its models (compactOf), at
-// the percent picked for Codex, as magpie's own entries take it. 0 when
+// the codex provider, else the one for all of its models (compactOf),
+// else the Compact at the user picked for Codex in Long conversations
+// (settings.CompactTyped, which holds where magpie's default gives way),
+// at the percent picked for Codex, as magpie's own entries take it. 0 when
 // none is set: Codex then compacts at its own share of the window.
 // ssuuuuooo on X set the codex provider to a 1M window with Compact at
 // 272K: the window reached Codex's own entries (CodexNativeWindow), the
 // threshold didn't, and a conversation ran past 744K without compacting.
+// hxy920830 on X picked 272K in Long conversations and an 872K window on
+// the codex provider, and Codex ran toward 90% of the 872K.
 func CodexNativeCompact() func(slug string) int {
 	s := settings.Shared()
+	typed := s.ForAgent("codex").CompactTyped()
 	pct := s.CompactPercent("codex")
-	return func(slug string) int { return settings.AtPercent(compactOf(s, "codex", slug), pct) }
+	return func(slug string) int { return settings.AtPercent(cmp.Or(compactOf(s, "codex", slug), typed), pct) }
 }
 
 // codexWindowsTag is the windows and thresholds the user set on the codex
@@ -1120,7 +1127,7 @@ func codexListedIf(shown []Entry, members func(id string) []Member, listed func(
 		// with the kinds its source lists, audio among them, which
 		// codexcat says to a Codex that knows the word (codexcat.inputKinds)
 		inputs, _ := e.Modalities()
-		m := catalog.Model{ID: e.ID, Name: labels[i], Efforts: CodexEfforts(e), Images: e.Images || seen, InputModalities: inputs, Context: e.Context, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i]}
+		m := catalog.Model{ID: e.ID, Name: labels[i], Efforts: CodexEfforts(e), Images: e.Images || seen, InputModalities: inputs, Context: e.Context, AgentsV1: e.AgentsV1, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i]}
 		if e.Group != "" {
 			// the group's members, as the ids they are served under here:
 			// codexcat gives the group its members' instructions when they

@@ -32,10 +32,12 @@ var held struct {
 	fgen uint64
 	// roots is the providers' and the settings' files as last looked at
 	roots [2]rootStamp
-	// stamp is StampNow's files as a request holding the catalog last
-	// looked at them, at stampAt (stampNowFiles)
-	stamp   [3]rootStamp
-	stampAt time.Time
+	// stamp and stampEnv are StampNow's files and environment as a
+	// request holding the catalog last looked at them, at stampAt
+	// (stampNowFiles)
+	stamp    [3]rootStamp
+	stampEnv uint64
+	stampAt  time.Time
 }
 
 // rootStamp is a file's time and size, or that it wasn't there.
@@ -172,7 +174,8 @@ func StampNow() Stamp {
 	held.Lock()
 	gen := held.gen
 	held.Unlock()
-	return Stamp{gen: gen, fgen: filememo.Gen(), env: environSum(), roots: stampNowFiles()}
+	roots, env := stampNowFiles()
+	return Stamp{gen: gen, fgen: filememo.Gen(), env: env, roots: roots}
 }
 
 // stampLooks counts StampNow's looks at its files, for a test.
@@ -184,22 +187,25 @@ var stampLooks atomic.Int64
 // provider, and its three stats a provider were most of what a
 // Providers page poll spent (~600 of them a poll with 200 providers).
 // Another process's write is seen by the next request, as Hold's look
-// sees it.
-func stampNowFiles() [3]rootStamp {
+// sees it. The environment's sum is taken with them: summing it copied
+// the whole environment each time, ~6 MB of what a minute of polls
+// allocated.
+func stampNowFiles() ([3]rootStamp, uint64) {
 	held.Lock()
-	roots, fresh := held.stamp, held.holds > 0 && !held.stampAt.IsZero() && time.Since(held.stampAt) < heldFor
+	roots, env, fresh := held.stamp, held.stampEnv, held.holds > 0 && !held.stampAt.IsZero() && time.Since(held.stampAt) < heldFor
 	held.Unlock()
 	if fresh {
-		return roots
+		return roots, env
 	}
 	stampLooks.Add(1)
+	env = environSum()
 	roots = [3]rootStamp{stampOf(Path()), stampOf(settings.Path()), stampOf(catalog.CachePath())}
 	held.Lock()
 	if held.holds > 0 {
-		held.stamp, held.stampAt = roots, time.Now()
+		held.stamp, held.stampEnv, held.stampAt = roots, env, time.Now()
 	}
 	held.Unlock()
-	return roots
+	return roots, env
 }
 
 // Held is what build gives, built once while a request holds it (Hold),
@@ -303,6 +309,66 @@ func heldOf[T any](key string, build func() T) T {
 	delete(heldFlight, key)
 	held.Unlock()
 	return v
+}
+
+// HeldAll is Held for many keys at once: build is given the indexes of
+// the keys not held, and gives their values in that order, so what
+// builds them can build them together (DetectedIn's looks, one goroutine
+// for every agent rather than one an agent). A key another caller is
+// building is waited on as Held waits on it, once build has returned.
+// The keys build is given aren't marked as being built: one asked for
+// meanwhile, by another caller or by build itself, is built by its
+// asker rather than waited on (an agent's look sees the same look out,
+// and waits on that). Outside a request every key is built, as Held
+// does.
+func HeldAll[T any](keys []string, build func(miss []int) []T) []T {
+	out := make([]T, len(keys))
+	held.Lock()
+	if held.holds == 0 {
+		held.Unlock()
+		all := make([]int, len(keys))
+		for i := range all {
+			all[i] = i
+		}
+		copy(out, build(all))
+		return out
+	}
+	heldFreshLocked(false)
+	var miss, other []int
+	for i, key := range keys {
+		if h, ok := held.built[key]; ok && time.Since(h.at) < heldFor {
+			out[i] = h.v.(T)
+		} else if heldFlight[key] != nil {
+			other = append(other, i)
+		} else {
+			miss = append(miss, i)
+		}
+	}
+	gen, fgen, env := held.gen, filememo.Gen(), held.env
+	held.Unlock()
+	if len(miss) > 0 {
+		vs := build(miss)
+		held.Lock()
+		keep := held.holds > 0 && held.gen == gen && filememo.Gen() == fgen && held.env == env
+		if keep && held.built == nil {
+			held.built = map[string]heldValue{}
+		}
+		now := time.Now()
+		for j, i := range miss {
+			out[i] = vs[j]
+			if keep {
+				held.built[keys[i]] = heldValue{vs[j], now}
+			}
+		}
+		if keep {
+			armStaleSweep()
+		}
+		held.Unlock()
+	}
+	for _, i := range other {
+		out[i] = heldOf(keys[i], func() T { return build([]int{i})[0] })
+	}
+	return out
 }
 
 // wait waits for the build to end, for d at most, and says whether it

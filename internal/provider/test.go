@@ -462,7 +462,9 @@ func (p Provider) ModelTest() string {
 	if p.isClaudeAccount() || p.testsTranslated() || p.IsVertex() {
 		return ""
 	}
-	for _, pr := range p.Speaks() {
+	// one protocol at a time: asked of each provider on every Providers
+	// poll, and the first that is one answers
+	for pr := range p.speaking {
 		if pr == Chat || pr == Responses || pr == Anthropic || pr == Gemini && p.Gemini != "" {
 			return ""
 		}
@@ -828,6 +830,17 @@ func (p Provider) testOneOn(ctx context.Context, client, model string, acct Prov
 		// Discord)
 		b, _ := json.Marshal(map[string]any{"model": model, "prompt": "a dot", "n": 1, "quality": "low"})
 		return probe(ctx, p, Chat, strings.TrimRight(p.Base(Responses), "/")+"/images/generations", b, model, drawWait)
+	}
+	if client == ClientClaudeCode {
+		// a model its vendor serves on no Messages API (DashScope's
+		// kimi/kimi-k3.1-pro, #10597) is what the gateway translates
+		// Claude Code's requests for, onto the API that serves it and
+		// without Claude Code's headers, which go on Messages alone: it is
+		// tested as the gateway asks it, not on Messages, where it is
+		// refused whatever its key
+		if apis := p.APIs(model); apis != nil && !slices.Contains(apis, Anthropic) {
+			client, ctx = "", TestAs(ctx, "")
+		}
 	}
 	if p.testsTranslated() || client == "" && p.pluginTranslated(model) {
 		return p.testTranslated(ctx, model)

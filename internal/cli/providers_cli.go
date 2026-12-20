@@ -223,6 +223,9 @@ const providerUsage = `usage:
   magpie provider this-device <id> yes|no
                                           yes: kept on this computer; sync neither sends it out nor lets
                                           another computer's copy replace or remove it
+  magpie provider report-agents <id> yes|no
+                                          a Remote magpie: yes lists this computer's connected agents and the
+                                          models they are set to on its Agents page (default: no)
   magpie provider off|on <id>             switch it off (kept, but no agent or request uses it), or on again
   magpie provider off <id> --for 1h       switch it off for a while (1h, 1d, 7d, 30d), then on again by itself
   magpie provider test <id> [--as codex|claude-code] [model…]
@@ -279,6 +282,10 @@ const providerUsage = `usage:
                                    (Settings' redaction leaves its requests as written, at any address: your call,
                                     so mind a relay that passes them on to a vendor; a subscription or a plugin's
                                     provider too, whose vendor gets them so; never another magpie)
+       magpie provider set local-model replay-reasoning=on
+                                   (a Chat upstream gets a conversation's reasoning_content back, for a local
+                                    or relayed thinking model whose host and model aren't known to want it;
+                                    turns that carry no reasoning are not filled with a space)
        magpie provider set claude fallback-for-others=no
                                    (no other model's fallback, nor a routing group's next after one:
                                     a local model that is down or full doesn't send its requests on to it)
@@ -932,6 +939,38 @@ func providerCmd(args []string) error {
 			fmt.Println(green.Render("✓"), p.Name, muted.Render("syncs with your other computers"))
 		}
 		return nil
+	case "report-agents":
+		// yes: this computer's connected agents, and the models they are
+		// set to, are told to the Remote magpie for its Agents page
+		// (#8318; AGI_on_the_way on X: a server with no window has no
+		// other way to turn it on)
+		if len(rest) != 2 || (rest[1] != "yes" && rest[1] != "no") {
+			return fmt.Errorf("magpie provider report-agents <id> yes|no")
+		}
+		p, err := provider.Find(rest[0])
+		if err != nil {
+			return err
+		}
+		if !p.IsRemoteMagpie() {
+			return fmt.Errorf("%s is no Remote magpie: only another magpie lists this computer's agents", p.Name)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*provider.RemoteAgentReportWait)
+		defer cancel()
+		if rest[1] == "no" {
+			if err := agent.StopReportingAgents(ctx, p.ID); err != nil {
+				fmt.Println(green.Render("✓"), p.Name, muted.Render("no longer told this computer's agents; it couldn't be told to forget them: "+err.Error()))
+				return nil
+			}
+			fmt.Println(green.Render("✓"), p.Name, muted.Render("no longer lists this computer's agents"))
+			return nil
+		}
+		agent.SetReportAgents(p.ID, true)
+		if err := agent.ReportAgentsNow(ctx, p.ID); err != nil {
+			fmt.Println(green.Render("✓"), p.Name, muted.Render("will list this computer's agents once magpie serve runs and reaches it; now: "+err.Error()))
+			return nil
+		}
+		fmt.Println(green.Render("✓"), p.Name, muted.Render("lists this computer's agents on its Agents page"))
+		return nil
 	case "off", "on":
 		// off: kept with its keys, but agents are given none of its
 		// models and no request goes to it; with --for, for that long,
@@ -1248,6 +1287,9 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 			why = "  but masked: no address"
 		}
 		kv("unmasked", "yes"+muted.Render(why))
+	}
+	if p.ReplayReasoning {
+		kv("replay-reasoning", "on"+muted.Render("  a Chat upstream gets the history's reasoning_content back; turns without reasoning stay without it"))
 	}
 	if p.NoStandIn {
 		kv("fallback-for-others", "no"+muted.Render("  never takes another model's request"))
@@ -1800,6 +1842,19 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 				return fmt.Errorf("unmasked=yes|no, not %q", v)
 			}
 			p.Unredacted = v == "yes"
+		case "replay-reasoning", "replayreasoning":
+			// on: a Chat upstream gets the history's reasoning_content
+			// back even when its host and model aren't known to want it
+			// (provider.ReplayReasoning); a tool turn with no reasoning
+			// still goes without one
+			switch strings.ToLower(v) {
+			case "on", "yes":
+				p.ReplayReasoning = true
+			case "off", "no", "default":
+				p.ReplayReasoning = false
+			default:
+				return fmt.Errorf("replay-reasoning=on|off, not %q", v)
+			}
 		case "image-size", "imagesize":
 			// the long edge every image of a request to it is fitted to
 			// before it is sent (loved0ln on X), off for as they came

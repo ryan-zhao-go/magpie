@@ -605,6 +605,15 @@ type Provider struct {
 	// SkipsRedaction.
 	Unredacted bool `json:"unredacted,omitempty"`
 
+	// ReplayReasoning has a Chat upstream given the reasoning_content a
+	// conversation already carries, even when its host and model aren't
+	// known to want it. A Responses history translated to Chat otherwise
+	// loses the thinking on a tool loop of a local or relayed model. Only
+	// reasoning the history has is sent: a tool turn without any is not
+	// filled with a space (chatWantsReasoning stays the upstream's own
+	// rule). Set with `magpie provider set <id> replay-reasoning=on|off`.
+	ReplayReasoning bool `json:"replayReasoning,omitempty"`
+
 	// InsecureTLS has magpie take the certificate of the provider's own
 	// HTTPS host as it is, unchecked (#2383, fangzhengjin: a vLLM on the
 	// LAN, Ollama behind a self-signed cert). Only a provider the user
@@ -1544,6 +1553,8 @@ func accountSettings(a, pk Provider) Provider {
 	// Send requests unmasked, the user's for a subscription and a
 	// plugin's provider too (isee1_1 on Discord)
 	a.Unredacted = pk.Unredacted
+	// Replay a conversation's reasoning_content to a Chat upstream
+	a.ReplayReasoning = pk.ReplayReasoning
 	a.Proxy, a.AccountProxies, a.AccountModels, a.AccountModelsAll, a.AccountModelsSeen = pk.Proxy, pk.AccountProxies, pk.AccountModels, pk.AccountModelsAll, pk.AccountModelsSeen
 	a.AccountAdded = pk.AccountAdded
 	a.AccountCaps, a.AccountWindowCaps, a.AccountWindowAmounts = pk.AccountCaps, pk.AccountWindowCaps, pk.AccountWindowAmounts
@@ -2243,6 +2254,7 @@ func AddCopy(p Provider, from string) (string, error) {
 	p.Searches = p.Searches || src.Searches
 	p.NativeFetch = p.NativeFetch || src.NativeFetch
 	p.Unredacted = p.Unredacted || src.Unredacted
+	p.ReplayReasoning = p.ReplayReasoning || src.ReplayReasoning
 	p.NoStandIn = p.NoStandIn || src.NoStandIn
 	p.CountFree = p.CountFree || src.CountFree
 	if p.Billing == "" {
@@ -3028,8 +3040,14 @@ var speaksLooked atomic.Int64
 
 // Speaks lists the protocols the vendor serves natively, preferred first.
 func (p Provider) Speaks() []Protocol {
+	return p.speaksTo(nil)
+}
+
+// speaksTo is Speaks appended to dst, for a caller that keeps none of it
+// past the call and passes a buffer of its own.
+func (p Provider) speaksTo(dst []Protocol) []Protocol {
 	speaksLooked.Add(1)
-	return slices.Collect(p.speaking)
+	return slices.AppendSeq(dst, p.speaking)
 }
 
 // speaking is Speaks one protocol at a time, for a look that wants only
@@ -3093,7 +3111,8 @@ func (p Provider) ResponsesFirst(model string) bool {
 // ResponsesTellsCache is a provider whose Responses API says how much of
 // the prompt its cache answered (input_tokens_details.cached_tokens) and
 // what the model reasoned, while its Chat API, served by the same cache,
-// says neither: ModelScope's API-Inference, by its preset or its host
+// says neither: ModelScope's API-Inference, by its preset or its host,
+// China's or the global site's
 // (#1578, sparrowbits: Claude Desktop, translated to Chat, read 0 of 34.9M
 // tokens from cache; Codex on Responses, 94%). A translated request goes
 // there on Responses, and an agent that asks each model on one API is
@@ -3105,7 +3124,14 @@ func (p Provider) ResponsesTellsCache() bool {
 	if p.Responses == "" || p.Chat == "" {
 		return false
 	}
-	return p.Preset == "modelscope" || HostOf(p.Responses) == "api-inference.modelscope.cn"
+	return p.Preset == "modelscope" || IsModelScopeHost(HostOf(p.Responses))
+}
+
+// IsModelScopeHost is ModelScope's API-Inference host, China's
+// (modelscope.cn) or the global site's (modelscope.ai), which serve the
+// same API.
+func IsModelScopeHost(h string) bool {
+	return h == "api-inference.modelscope.cn" || h == "api-inference.modelscope.ai"
 }
 
 // MessagesFirst: a Claude model where the provider has Anthropic's Messages
@@ -3285,11 +3311,14 @@ func openCodeAt(h string) bool {
 // Responses first. What only the runtime does (no list of models) is the
 // preset's; what only Mantle does is IsBedrockMantle's.
 func (p Provider) IsBedrock() bool {
-	if p.Preset == "bedrock" || p.IsBedrockMantle() {
+	if p.Preset == "bedrock" || p.Preset == "bedrock-mantle" {
 		return true
 	}
+	// the host once: IsBedrockMantle's and the runtime's are the same
+	// one, and Host walks every protocol's base (the providers' page asks
+	// this several times for each model)
 	h := p.Host()
-	return strings.HasPrefix(h, "bedrock-runtime.") && strings.HasSuffix(h, ".amazonaws.com")
+	return mantleHost(h) || strings.HasPrefix(h, "bedrock-runtime.") && strings.HasSuffix(h, ".amazonaws.com")
 }
 
 // IsBedrockMantle reports whether the provider is Amazon Bedrock's Mantle

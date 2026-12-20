@@ -126,17 +126,30 @@
     const ringSeed = (side) => seeded(c.id + (side ? "/back" : "") + "/rosette");
 
     // microprint, as a banknote's: a hairline that is words when you look
-    // close. Card units, so on a card 500px wide it is ~3px tall
+    // close. Card units, so on a card 500px wide it is ~3px tall. As many
+    // whole repeats as fit from margin to margin, the room left over spread
+    // evenly between every letter, so it starts and ends on a whole word at
+    // both margins in any font and for any id (cxzlw: it ran off the right
+    // edge, sometimes a sliver of a letter)
     function micro(x, py, ink) {
-      const s = `MAGPIE CONTRIBUTOR NO.${no} USEMAGPIE.AI/C/${c.id.toUpperCase()} \u00b7 `;
+      const one = `MAGPIE CONTRIBUTOR NO.${no} USEMAGPIE.AI/C/${c.id.toUpperCase()}`, sep = " \u00b7 ";
       x.save();
       x.beginPath();
-      x.rect(M, py - 6, W - 2 * M, 8);
+      x.rect(M - 2, py - 6, W - 2 * M + 4, 8);
       x.clip();
       x.font = `500 5.4px ${MONO}`;
       x.fillStyle = ink;
-      const sw = x.measureText(s).width;
-      for (let at = M; at < W - M && sw > 0; at += sw) x.fillText(s, at, py);
+      x.textAlign = "left";
+      const room = W - 2 * M, uw = x.measureText(one).width, gw = x.measureText(sep).width;
+      if (uw > 0) {
+        const n = Math.max(1, Math.floor((room + gw) / (uw + gw)));
+        const chars = Array.from(Array(n).fill(one).join(sep)), width = {};
+        for (const ch of chars) if (!(ch in width)) width[ch] = x.measureText(ch).width;
+        const used = chars.reduce((a, ch) => a + width[ch], 0);
+        const track = chars.length > 1 ? (room - used) / (chars.length - 1) : 0;
+        let at = M;
+        for (const ch of chars) { if (ch !== " ") x.fillText(ch, at, py); at += width[ch] + track; }
+      }
       x.restore();
     }
 
@@ -746,6 +759,20 @@ void main() { vec4 k = texture2D(m, u); gl_FragColor = vec4(foilLight(k, u * siz
     return bz(t, 0, 1);
   };
   let a = 0, tx = RX, ty = RY, anim = 0;
+  // at rest the card lies flat, out of 3D (.cc-rest): lifted by its
+  // thickness under the stage's perspective, the face showed 0.14% wider
+  // than it was drawn, at a subpixel offset, and Chrome resampled the
+  // whole drawing, blurred (cxzlw). It goes 3D again to tilt or turn,
+  // and lies flat once the tilt has eased back (.3s)
+  let resting = 0;
+  function rest(on) {
+    clearTimeout(resting);
+    if (!on) return stage.classList.remove("cc-rest");
+    resting = setTimeout(() => {
+      if (!card.classList.contains("cc-lit") && !card.classList.contains("cc-turning")) stage.classList.add("cc-rest");
+    }, 320);
+  }
+  stage.classList.add("cc-rest");
   function light() {
     const b = (a + ty) * D, x = tx * D;
     // the front's normal under rotateX(x) rotateY(b); the back's is opposite
@@ -783,6 +810,7 @@ void main() { vec4 k = texture2D(m, u); gl_FragColor = vec4(foilLight(k, u * siz
     if (still.matches) { a = to; light(); flip.style.transform = ""; return; }
     const from = a, ms = TURN * Math.max(0.4, Math.abs(to - from) / 180);
     let t0 = 0;
+    rest(false);
     card.classList.add("cc-turning");
     const step = (now) => {
       if (!t0) t0 = now;
@@ -790,7 +818,7 @@ void main() { vec4 k = texture2D(m, u); gl_FragColor = vec4(foilLight(k, u * siz
       a = p < 1 ? from + (to - from) * ease(p) : to;
       pose();
       if (p < 1) anim = requestAnimationFrame(step);
-      else card.classList.remove("cc-turning");
+      else { card.classList.remove("cc-turning"); rest(true); }
     };
     anim = requestAnimationFrame(step);
   }
@@ -815,6 +843,7 @@ void main() { vec4 k = texture2D(m, u); gl_FragColor = vec4(foilLight(k, u * siz
     card.style.setProperty("--ry", `${ty.toFixed(2)}deg`);
     card.style.setProperty("--mx", `${((px + 1) * 50).toFixed(1)}%`);
     card.style.setProperty("--my", `${((py + 1) * 50).toFixed(1)}%`);
+    rest(false);
     card.classList.add("cc-lit");
     light();
   });
@@ -824,6 +853,7 @@ void main() { vec4 k = texture2D(m, u); gl_FragColor = vec4(foilLight(k, u * siz
     card.style.removeProperty("--rx");
     card.style.removeProperty("--ry");
     card.classList.remove("cc-lit");
+    rest(true);
     light();
   });
 

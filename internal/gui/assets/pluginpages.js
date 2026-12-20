@@ -251,6 +251,8 @@
     b.append(el("span", "", titled(e)));
     b.onclick = () => { if (b.dataset.dragged) return; show(e.key); b.blur(); };
     b.addEventListener("pointerdown", (ev) => hold(b, ev));
+    // its plugin removed from here (chen on Discord): pluginpagemenu.js
+    b.oncontextmenu = (ev) => { ev.preventDefault(); import("./pluginpagemenu.js").then((m) => m.open(b, pages.get(e.key)?.entry || e, ev, titled)).catch(statusErr); };
     return b;
   }
 
@@ -346,12 +348,11 @@
     window.renderNavPages?.();
     // a reload of a plugin's page, or the one the window was left on,
     // comes back to it once its tab is there; the one left on not when
-    // it is left out of the sidebar, as a built-in page (start.js)
-    if (view === "agents" && !opened) {
+    // it is left out of the sidebar, as a built-in page (start.js's
+    // startWant, from the page the window started on)
+    if (view === startView && !opened) {
       opened = true;
-      let want = params.get("view") || "";
-      if (!want) { try { want = localStorage.getItem("magpie.lastView") || ""; } catch { /* none kept */ } if (navMine().includes(want)) want = ""; }
-      if (pages.has(want)) show(want);
+      if (pages.has(startWant)) show(startWant);
     }
   }
   let opened = false;
@@ -409,7 +410,14 @@
     return /^https?:$/.test(location.protocol) ? url + (url.includes("?") ? "&" : "?") + "_o=" + encodeURIComponent(location.origin) : url;
   }
 
-  // a panel's frame in body, told context once it says hello
+  // a panel's frame in body, told context once it says hello. It loads
+  // once it is laid out with a width: a frame in a hidden slot (Settings'
+  // Plugins tab before it is opened) has none in WebKit, so a panel that
+  // measures itself by its document's scrollHeight, which is never less
+  // than the frame's own height, was told every character was a line and
+  // stayed that tall (Gray's panel, a card over the whole tab). Loaded at
+  // its real width it is as tall as what it draws. The frame is there at
+  // once, at its size, so nothing around it moves while it waits.
   function panelFrame(e, context, body) {
     const f = document.createElement("iframe");
     f.className = "plugin-frame plugin-panel-frame";
@@ -417,10 +425,15 @@
     f.setAttribute("referrerpolicy", "no-referrer");
     f.setAttribute("allow", "");
     f.title = titled(e);
-    f.src = framed(e.url);
     const p = { entry: e, frame: f, context, body, hello: false, broken: false };
-    p.timer = setTimeout(() => { if (!p.hello) panelBroke(p, t("{name}'s page didn't answer", { name: titled(e) })); }, HELLO_MS);
     panels.set(f, p);
+    const wait = new ResizeObserver(([r]) => {
+      if (!r.contentRect.width) return;
+      wait.disconnect();
+      f.src = framed(e.url);
+      p.timer = setTimeout(() => { if (!p.hello) panelBroke(p, t("{name}'s page didn't answer", { name: titled(e) })); }, HELLO_MS);
+    });
+    wait.observe(f);
     body.replaceChildren(f);
   }
 

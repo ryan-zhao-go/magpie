@@ -542,11 +542,8 @@ type model struct {
 	// a model with effort levels; a true the user put in for another stays
 	// (Keep).
 	Summaries bool `json:"supports_reasoning_summaries" keep:"true"`
-	// "v1" only with settings.CodexAgentsV1, on an OpenAI model's
-	// entry (see V1); "v2" on a model offering Ultra that no ChatGPT
-	// account answers for (catalog.Model.AgentsV2), as Codex's own
-	// entry for it says: Ultra hands work to Codex's agents in V2
-	// alone, and a magpie-served lead writes their tasks as text.
+	// A plugin model can request V1 directly. Otherwise the user's V1
+	// setting for OpenAI models and the model's defaults decide.
 	MultiAgent string `json:"multi_agent_version,omitempty"`
 	// the effort Codex's Ultra sends the model, as Codex's own entry
 	// for the same model says it (see agentsEffort); without it Codex
@@ -684,9 +681,21 @@ func entriesAt(ms []catalog.Model, after int, effort string, audio bool) []any {
 			// magpie last handed Codex (#674)
 			Window(e, m.Context, 0)
 			// and where the user has Codex compact it, at the percent
-			// picked for Codex, as the entries magpie makes say it
-			Compacts(e, settings.AtPercent(m.Compact, work.CompactPercent("codex")), true)
-			if v1 {
+			// picked for Codex, as the entries magpie makes say it: the
+			// threshold set on the model or its provider, else the Compact
+			// at picked for Codex, which holds on Codex's own models too;
+			// under magpie's default another magpie's model keeps the
+			// limit that magpie gave it, as listedEntry keeps it.
+			// hxy920830 on X: a Remote magpie's codex/gpt-6.2-astra, 872K
+			// window, took this branch from the local Codex's cache and
+			// lost both the remote's 272K and the local 272K picked, so
+			// Codex ran it toward 90% of 872K
+			at := cmp.Or(m.Compact, work.CompactTyped())
+			if at == 0 && !strings.HasPrefix(m.ID, "codex/") {
+				at = listedLimit(m.Codex)
+			}
+			Compacts(e, settings.AtPercent(at, work.CompactPercent("codex")), true)
+			if v1 || m.AgentsV1 {
 				Stamp(e)
 			}
 			AutoReview(e, autoReview)
@@ -739,7 +748,7 @@ func madeEntry(own map[string]map[string]any, m catalog.Model, priority int, wor
 	// in (Fast, see provider.codexListed), or one a provider that seals
 	// a V2 lead's subagent tasks serves (Seals: a relay of the ChatGPT
 	// backend)
-	if v1 && (strings.HasPrefix(m.ID, "codex/") || m.Fast || m.Seals) {
+	if m.AgentsV1 || v1 && (strings.HasPrefix(m.ID, "codex/") || m.Fast || m.Seals) {
 		e.MultiAgent = "v1"
 	} else if m.AgentsV2 {
 		e.MultiAgent = "v2"
@@ -810,7 +819,7 @@ func madeEntry(own map[string]map[string]any, m catalog.Model, priority int, wor
 		e.DetailOriginal = m.Images && strings.HasPrefix(m.ID, "deepseek/")
 	}
 	levels := Levels(m)
-	if ultraHere(m) {
+	if e.MultiAgent == "" && ultraHere(m) {
 		// Codex's Ultra on a model of another vendor's (pingqipai3
 		// on X): Codex sends the model its own top level for it, max
 		// or the highest it lists below (ModelInfo::
@@ -1981,7 +1990,7 @@ func listedEntry(m catalog.Model, priority int, work settings.Settings, autoRevi
 			e["additional_speed_tiers"] = append(slices.Clone(sp), "fast")
 		}
 	}
-	if _, own := OwnSlug(m); v1 && (m.Fast || m.Seals || own) {
+	if _, own := OwnSlug(m); m.AgentsV1 || v1 && (m.Fast || m.Seals || own) {
 		Stamp(e)
 	} else if _, ok := e["multi_agent_version"]; !ok && m.AgentsV2 {
 		e["multi_agent_version"] = "v2"
@@ -2059,6 +2068,18 @@ func Window(e map[string]any, n, most int) {
 	} else if cur, ok := e["max_context_window"].(int); ok && cur < n {
 		e["max_context_window"] = n
 	}
+}
+
+// listedLimit is the auto_compact_token_limit in raw, another magpie's (or
+// a relay's) entry for a model as it lists it; 0 for none.
+func listedLimit(raw json.RawMessage) int {
+	var e struct {
+		Limit float64 `json:"auto_compact_token_limit"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &e) != nil || e.Limit <= 0 {
+		return 0
+	}
+	return int(e.Limit)
 }
 
 // Compacts has one of Codex's own entries compact at n tokens

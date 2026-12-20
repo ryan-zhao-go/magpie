@@ -43,7 +43,7 @@ matchMedia(PHONE_NAV).addEventListener?.("change", fit);
 // Library's Skills or Settings' Network is one tap from anywhere
 // (gaubeebangeel on X). It scrolls when it is taller than the window.
 import("./navicons.js").catch(() => {}); // the tabs' marks (navSubIc)
-const STRIPS = { library: "#view-library .lib-tabs", usage: "#usageTab", plugins: "#view-plugins .lib-tabs", settings: "#setTabs" };
+const STRIPS = { agents: "#view-agents > .ra-head > .lib-tabs", library: "#view-library .lib-tabs", usage: "#usageTab", plugins: "#view-plugins .lib-tabs", settings: "#setTabs" };
 const subKey = (v) => (v === "settings" ? "set" : "seg");
 // a page's tabs, [id, name, open]: its strip's as drawn, or, for a page not
 // opened yet, the ones it would draw (its tabs hook); counts are left off
@@ -97,6 +97,10 @@ more.onclick = () => {
     (k) => { const r = items.find((x) => key(x) === k); if (r) go(r.v, r.sub); }, "More pages", "nav-more-menu", "right");
   const box = document.querySelector(".nav-more-menu");
   if (!box) return;
+  // A scroll behind the fixed bar cannot move More. Keep the menu
+  // under the finger until the touch ends or is cancelled.
+  const touch = (e) => { box.touching = Array.from(e.touches).some((t) => box.contains(t.target)); };
+  for (const type of ["touchstart", "touchend", "touchcancel"]) box.addEventListener(type, touch, { capture: true, passive: true });
   const els = [...box.querySelectorAll(".pm-item")];
   let i = 0;
   for (const r of all) {

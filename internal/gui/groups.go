@@ -659,6 +659,18 @@ func groupsState() groupsJSON {
 						break
 					}
 				}
+				// a group magpie found stays linked to its model when it
+				// finds the model under other ids since (a release told
+				// apart, a provider gone): those count here too
+				if strings.HasPrefix(gid, "auto-") {
+					if lg, on, ok := provider.LinkedGroup(gid); ok && on > 0 && (!m.Ready || on > m.On) {
+						if !m.Ready {
+							m.Ready, m.Name = true, lg.Name
+							gj.Ready = gj.Ready || !g.IsOff(id)
+						}
+						m.On = on
+					}
+				}
 				if m.Name == "" {
 					m.Name = gid
 				}
@@ -907,6 +919,11 @@ func groupRoutes(mux *http.ServeMux) {
 			// a Manual group's member every request goes to, and nothing
 			// else of it (#2489: the tray panel switches it)
 			err = provider.PickGroup(in.ID, in.Pick)
+		case "first":
+			// the account a click on the Routing page put ahead of the
+			// group's own order, "" to let that order go first again
+			// (xiaoyumuxi on Discord), and nothing else of it
+			err = provider.FirstInGroup(in.ID, in.First)
 		default:
 			http.NotFound(rw, r)
 			return

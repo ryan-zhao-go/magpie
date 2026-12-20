@@ -907,7 +907,12 @@ func failureOf(c candidate, status int, body []byte) string {
 	if dashScopeRate(c.p, status, body) {
 		return failRate
 	}
-	if grokBalanceOut(c.p, status, body) || copilotQuotaOut(c.p, status, body) {
+	if arkAccountOut(c.p, status, body) {
+		// Volcengine Ark's plan expired or its balance overdue: the
+		// account's money, not the model or the request (ark_subscription.go)
+		return failCredit
+	}
+	if grokBalanceOut(c.p, status, body) || copilotQuotaOut(c.p, status, body) || vercelPassOut(c.p, status, body) != "" {
 		return failQuota
 	}
 	f := failure(status, body)
@@ -956,6 +961,49 @@ func copilotQuotaOut(p provider.Provider, status int, body []byte) bool {
 	return status == http.StatusPaymentRequired && copilotAccount(p)
 }
 
+// Vercel AI Gateway's refusals of a key scoped to Vercel Token Pass
+// (vercel.com/docs/ai-gateway/token-pass, Errors, as of 2026-12-17):
+// a 429 rate_limit_exceeded "Your Vercel Token Pass 5-hour limit is used
+// up." with the reset time in UTC after it and Retry-After the seconds
+// till then, and a 403 no_providers_available "Your Vercel Token Pass
+// credits are used up until your next billing cycle." Both are the
+// pass's allowance spent, not the key's sign-in, nor a rate (justacati
+// on X).
+var (
+	vercelWindowWords = lazyre.New(`(?i)token pass 5-hour limit is used up`)
+	vercelSpentWords  = lazyre.New(`(?i)token pass credits are used up`)
+)
+
+// vercelWindow is how long a Token Pass's window runs: a Retry-After it
+// sends is trusted up to this, past longestWait's hour.
+const vercelWindow = 5 * time.Hour
+
+// vercelPassOut says p, a key at Vercel AI Gateway, was refused because
+// its Token Pass is used up: "window" for the 5-hour limit (a 429),
+// "month" for the credits until the next billing cycle (a 403); "" for
+// any other reply, or another vendor's same words. Out of quota either
+// way: the window's rests until the time it names, else its Retry-After
+// (up to vercelWindow); the month's names no day the key can read (a
+// scoped key is refused /v1/credits, where the pass's resets_at is told),
+// so it climbs copilotQuotaLadder, asked again at most a day after the
+// cycle renews. Read as out of credit before, the month's rested half an
+// hour "until someone tops it up", which no top-up does for a scoped key;
+// the window's Retry-After was cut to an hour when its words named no
+// time magpie reads, and it was asked again and refused each hour.
+func vercelPassOut(p provider.Provider, status int, body []byte) string {
+	if p.Account != nil || !catalog.VercelGateway(p.Base(provider.Chat)) {
+		return ""
+	}
+	w := wordsOf(body)
+	switch {
+	case status == http.StatusTooManyRequests && vercelWindowWords.Match(w):
+		return "window"
+	case status == http.StatusForbidden && vercelSpentWords.Match(w):
+		return "month"
+	}
+	return ""
+}
+
 // copilotQuotaLadder is how long a Copilot account refused 402 sits out
 // when neither GitHub (Retry-After, a reset) nor its reading (a window
 // full) says when it is back (copilotBackoff): its allowance is a
@@ -965,7 +1013,8 @@ func copilotQuotaOut(p provider.Provider, status int, body []byte) bool {
 var copilotQuotaLadder = []time.Duration{quotaRest, time.Hour, 4 * time.Hour, 12 * time.Hour, 24 * time.Hour}
 
 // copilotBackoff is the rest of c, a Copilot account refused 402 with no
-// time named, and its rung on copilotQuotaLadder: the same rung while
+// time named (or a Vercel key its Token Pass's month used up,
+// vercelPassOut), and its rung on copilotQuotaLadder: the same rung while
 // the last rest still runs, one up once it has ended, kept under the
 // account or its model alike. An answer, or "Try now", starts it over.
 func copilotBackoff(c candidate, now time.Time) (time.Duration, int) {
@@ -2079,11 +2128,12 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 		// nowhere
 		return Rest{Why: why, Status: status, By: "off", Until: now}
 	}
-	if status == http.StatusBadRequest && signatureRefused.Match(wordsOf(body)) {
+	if status == http.StatusBadRequest && signatureRefused.Match(wordsOf(body)) || historyRefused(status, body) {
 		// Google turned a thought signature away as one it didn't give
-		// (signatureRefused): the history's doing, not the account's. A
-		// group that moved from Vertex AI to AI Studio was refused on every
-		// account alike (mimi001234); none is set aside
+		// (signatureRefused), or a relay a signed turn as not the one it
+		// signed (historyRefused, #9566): the history's doing, not the
+		// account's. A group that moved from Vertex AI to AI Studio was
+		// refused on every account alike (mimi001234); none is set aside
 		return Rest{Why: why, Status: status, By: "off", Until: now}
 	}
 	if wbModelState(c.p, status, body) {
@@ -2265,6 +2315,17 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 			// daily quota's Retry-After of an hour or more had the seat
 			// asked again every hour, whatever rest the user set)
 			d, r.By = w, "retry-after"
+		}
+		if out := vercelPassOut(c.p, status, body); out == "window" && (r.By == "quota" || r.By == "retry-after") {
+			// the 5-hour window's Retry-After is when it renews: trusted
+			// past the hour a header is held to (vercelPassOut)
+			if w := retryAfterSaid(header, now); w > 0 && own <= w {
+				d, r.By = min(w, vercelWindow), "retry-after"
+			}
+		} else if out == "month" && r.By == "quota" && own <= 0 {
+			// the pass's credits until the next billing cycle, which
+			// the key can't read: the ladder's next rung (vercelPassOut)
+			d, r.Failures = copilotBackoff(c, now)
 		}
 		if r.By == "quota" && own <= 0 && copilotQuotaOut(c.p, status, body) {
 			// GitHub's 402 is the account's allowance spent, for the
@@ -2512,7 +2573,9 @@ func (s *Server) restAfterMarked(c candidate, status int, header http.Header, bo
 	if id == c.restID() {
 		r.Model = c.model
 	}
-	r.Rate = rateUntilSaid(why, r.By, body)
+	// Token Pass's 5-hour window used up is its allowance, not a rate,
+	// whatever its type says (vercelPassOut)
+	r.Rate = rateUntilSaid(why, r.By, body) && vercelPassOut(c.p, status, body) == ""
 	r.Probed = probeable(c, r, header, now) && !probeMissed(id, now)
 	restingUntil.Lock()
 	if why == failQuota || why == failCredit {
@@ -2649,7 +2712,28 @@ func modelLimited(c candidate, why string, body []byte) bool {
 // Resets in 3h22m19s.", which the agy-cli plugin relays) or Code Assist's
 // ("You have exhausted your capacity on this model. Your quota will reset
 // after 3h19m30s.").
-var antigravityPoolQuota = lazyre.New(`(?i)\b(?:individual|third-party) quota reached\b|\bexhausted your capacity on this model\b`)
+//
+// The agy plugins frame each quota refusal of a model as "Antigravity
+// quota reached: …" or "Antigravity quota or rate limit reached: …", and
+// agy words the third-party pool's newer notice by its window ("5-hour
+// third-party usage limit reached. Switch to Gemini models …",
+// plugins#2371). CNYellowMaster on X (magpie 0.1.6650, agy-tui 0.1.86):
+// the 首选账号's Gemini pool at 0%, its "agy-tui: Antigravity quota or rate
+// limit reached: RESOURCE_EXHAUSTED (code 429): Resource has been
+// exhausted (e.g. check quota)." matched none of these, so it rested the
+// whole account, Claude and GPT with 86% left too. Google has no
+// allowance of the whole Antigravity account to run out, so each of them
+// is the model's pool; the one account-wide refusal, AI credits too low,
+// is worded apart and still rests the account.
+//
+// agy-tui 0.1.92 (plugins#2702) words a bare RESOURCE_EXHAUSTED, one with
+// no reset, as "agy-tui: Antigravity rate limited (RESOURCE_EXHAUSTED, no
+// reset given)", without "quota", so it reads as a rate limit's short rest
+// and not a quota's (one conversation Antigravity turned away swept 8
+// accounts, each rested 15 minutes). It is the same 429 of the model's
+// pool, so it rests the model for that short time, not the account
+// (#10633).
+var antigravityPoolQuota = lazyre.New(`(?i)\b(?:individual|third-party) quota reached\b|\bexhausted your capacity on this model\b|\bantigravity quota (?:or rate limit )?reached\b|\bantigravity rate limited\b|\b\d+-(?:hour|day|week|month) (?:[a-z-]+ ){0,3}usage limit reached\b`)
 
 // antigravityPoolSpent says a quota refusal is Antigravity's for the
 // model's pool, not the account's: Google counts an Antigravity account's
@@ -2689,8 +2773,12 @@ func antigravityPoolSpent(c candidate, why string, body []byte) bool {
 // on ("agy bridge: Antigravity quota reached: Individual quota reached. …
 // Resets in 115h…"), the agy-tui plugin's ("agy-tui: Antigravity quota
 // reached: Third-party quota reached. …", plugins#2093), or Code Assist's,
-// which names the model itself.
-var agyBridgeQuota = lazyre.New(`(?i)\bagy(?: bridge|-tui): antigravity quota reached: (?:individual|third-party) quota reached\b|\bexhausted your capacity on this model\b`)
+// which names the model itself. Each plugin's framing of a model's 429
+// ("… Antigravity quota or rate limit reached: RESOURCE_EXHAUSTED …", or
+// a quota notice in agy's newer words) is the pool's as well, and so is
+// agy-tui's bare 429 with no reset, "agy-tui: Antigravity rate limited
+// (RESOURCE_EXHAUSTED, no reset given)" (plugins#2702, #10633).
+var agyBridgeQuota = lazyre.New(`(?i)\bagy(?: bridge|-tui): antigravity (?:quota (?:or rate limit )?reached|rate limited)\b|\bexhausted your capacity on this model\b`)
 
 // modelLimitedBy is modelLimited, and a Claude account's plain rate limit
 // (claudeModelRate) too, which the reply's headers help tell.

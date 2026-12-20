@@ -325,9 +325,15 @@ button.row.lib-hubfolded:hover { background: var(--pill); }
 .lib-sets .lib-cardhead { padding-bottom: 8px; }
 .lib-set.on .name { font-weight: calc(600 + var(--ui-shift, 0)); }
 /* a set's name gives way to its chips, with All ahead of them, so its
-   switch and chevron stay on the row's line in a narrow window */
+   switch and chevron stay on the row's line in a narrow window; empty tags
+   take no flex gap, and at narrow widths quick delete stays inside the
+   expanded set so the chips, switch and chevron fit on one line (#10814) */
+.lib-set > .lib-tags:empty { display: none; }
 .lib-set.with-agents > .who { flex-basis: 0; }
-@media (max-width: 560px) { .lib-set.with-agents > .who { min-width: min(140px, 24%); } }
+@media (max-width: 560px) {
+  .lib-set.with-agents > .who { min-width: min(140px, 24%); }
+  .lib-set > .lib-rowacts { display: none; }
+}
 .lib-sets .lib-detail { padding-left: 11px; }
 .lib-setagents { padding: 0; min-height: 0; }
 .lib-sets > .lib-cardhead + .row, .lib-sets .lib-detail + .row, .lib-sets .lib-detail + .lib-setadd, .lib-sets .row + .lib-setadd { border-top: 1px solid var(--line-2); }
@@ -420,16 +426,13 @@ input.lib-setname:focus { border-color: var(--accent); box-shadow: 0 0 0 3px col
    (agentChips), so it slides k times the difference. Fanning moves only
    translate, which the compositor does on its own, never margins, which
    lay the row out again on every frame; the strip, All and the name beside
-   it never move. The cards are dealt out one after another, the one with
-   the furthest to go first, so none passes over another, and go back
-   together, quicker. Transform stays free for the press. */
+   it never move. All cards start together. Transform stays free for the press. */
 .lib-row > .lib-agents .lib-ag[data-agent], .lib-row > .lib-agents .lib-ag[data-members] { translate: calc(var(--k, 0) * (var(--lib-fan) - var(--lib-stack))) 0; }
-.lib-row > .lib-agents:hover .lib-ag[data-agent], .lib-row > .lib-agents:focus-within .lib-ag[data-agent], .lib-row > .lib-agents:hover .lib-ag[data-members], .lib-row > .lib-agents:focus-within .lib-ag[data-members] { translate: 0 0; transition-delay: 0s, 0s, 0s, 0s, 0s, calc((var(--lib-agent-count, 1) - 1 - var(--k, 0)) * var(--lib-step)); }
-.lib-row > .lib-agents .lib-ag { flex: none; width: 24px; min-width: 0; height: 24px; padding: 0 0 0 4px; justify-content: flex-start; background: var(--card); border-color: var(--line-2); box-shadow: none; transition: background .14s, border-color .14s, transform .14s var(--ease), outline-color .2s, box-shadow .2s, translate .22s cubic-bezier(.32, .72, 0, 1); }
-.lib-row > .lib-agents:hover .lib-ag, .lib-row > .lib-agents:focus-within .lib-ag { transition-duration: .14s, .14s, .14s, .2s, .2s, .3s; transition-timing-function: ease, ease, var(--ease), ease, ease, cubic-bezier(.23, 1, .32, 1); }
-.lib-row > .lib-agents { --lib-step: min(16ms, calc(120ms / max(1, var(--lib-agent-count, 1) - 1))); }
+.lib-row > .lib-agents.fanned .lib-ag[data-agent], .lib-row > .lib-agents.fanned .lib-ag[data-members] { translate: 0 0; }
+.lib-row > .lib-agents .lib-ag { flex: none; width: 24px; min-width: 0; height: 24px; padding: 0 0 0 4px; justify-content: flex-start; background: var(--card); border-color: var(--line-2); box-shadow: none; transition: background .14s, border-color .14s, transform .14s var(--ease), outline-color .14s, box-shadow .14s, translate .14s cubic-bezier(.32, .72, 0, 1); }
+.lib-row > .lib-agents.fanned .lib-ag { transition-duration: .14s, .14s, .14s, .14s, .14s, .16s; transition-timing-function: ease, ease, var(--ease), ease, ease, cubic-bezier(.23, 1, .32, 1); }
 @media (prefers-reduced-motion: reduce) {
-  .lib-row > .lib-agents .lib-ag[data-agent], .lib-row > .lib-agents:hover .lib-ag[data-agent], .lib-row > .lib-agents:focus-within .lib-ag[data-agent], .lib-row > .lib-agents .lib-ag[data-members], .lib-row > .lib-agents:hover .lib-ag[data-members], .lib-row > .lib-agents:focus-within .lib-ag[data-members] { transition-duration: .14s, .14s, .14s, .2s, .2s, 0s; transition-delay: 0s; }
+  .lib-row > .lib-agents .lib-ag[data-agent], .lib-row > .lib-agents .lib-ag[data-members] { transition-duration: .14s, .14s, .14s, .14s, .14s, 0s; }
 }
 .lib-row > .lib-agents .lib-ag .ic { width: 14px; height: 14px; }
 /* the ring in the card's colour that cuts each chip out of the one under
@@ -454,12 +457,12 @@ input.lib-setname:focus { border-color: var(--accent); box-shadow: 0 0 0 3px col
 }
 .lib-row > .lib-agents .lib-ag.on { border-color: var(--line); box-shadow: 0 1px 2px rgba(0, 0, 0, .08); }
 .lib-row > .lib-agents .lib-ag.via { border-style: dashed; }
-.lib-row > .lib-agents:hover .lib-ag, .lib-row > .lib-agents:focus-within .lib-ag { box-shadow: none; }
-.lib-row > .lib-agents:hover .lib-ag:not(:focus-visible), .lib-row > .lib-agents:focus-within .lib-ag:not(:focus-visible) { outline-color: transparent; }
+.lib-row > .lib-agents.fanned .lib-ag { box-shadow: none; }
+.lib-row > .lib-agents.fanned .lib-ag:not(:focus-visible) { outline-color: transparent; }
 .lib-row > .lib-agents .lib-ag:hover { background: var(--pill); z-index: 1; }
 .lib-row.click:hover > .lib-agents .lib-ag { box-shadow: none; }
 .lib-row.click:hover > .lib-agents .lib-ag:not(:focus-visible) { outline-color: var(--card-2); }
-.lib-row.click:hover > .lib-agents:hover .lib-ag:not(:focus-visible) { outline-color: transparent; }
+.lib-row.click:hover > .lib-agents.fanned .lib-ag:not(:focus-visible) { outline-color: transparent; }
 /* All, ahead of the hand: a word, apart from the chips it lights */
 .lib-row > .lib-agents .lib-ag.all { width: auto; padding: 0 7px; margin-right: 6px; justify-content: center; font-size: 11px; font-weight: calc(500 + var(--ui-shift, 0)); color: var(--muted); }
 .lib-row > .lib-agents .lib-ag.all.on { color: var(--fg); }
@@ -874,6 +877,9 @@ input.lib-setname:focus { border-color: var(--accent); box-shadow: 0 0 0 3px col
 .lib-toolfoot .note { font-size: 11px; color: var(--faint); }
 .lib-toolfoot button.text { height: 22px; font-size: 11.5px; }
 .lib-health.checking::before { animation: lib-health-pulse 1s ease-in-out infinite alternate; }
+/* explicit Test button on each MCP server row (#10802) */
+.lib-server > .lib-test { flex: none; align-self: center; height: 24px; padding: 0 8px; font-size: 12px; white-space: nowrap; }
+.lib-server > .lib-test:disabled { color: var(--faint); cursor: default; }
 @keyframes lib-health-pulse { to { opacity: .25; } }
 @media (prefers-reduced-motion: reduce) { .lib-health.checking::before { animation: none; } }
 .lib-tag.lib-dot::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--muted); }
@@ -931,6 +937,8 @@ input.lib-setname:focus { border-color: var(--accent); box-shadow: 0 0 0 3px col
   body.web #view-library .row-head:is(.lib-skillshead, .lib-serverhead) .lib-updall { position: relative; min-height: 0; height: 32px; padding: 0 10px; border-radius: 8px; font-size: 13px; }
   body.web #view-library .row-head:is(.lib-skillshead, .lib-serverhead) .lib-barmore { padding: 0 8px; }
   body.web #view-library .row-head:is(.lib-skillshead, .lib-serverhead) .lib-updall::before { content: ""; position: absolute; left: 0; right: 0; top: -6px; bottom: -6px; }
+  body.web .lib-server > .lib-test { position: relative; min-height: 0; height: 28px; padding: 0 8px; border-radius: 7px; font-size: 12px; }
+  body.web .lib-server > .lib-test::before { content: ""; position: absolute; left: 0; right: 0; top: -8px; bottom: -8px; }
   body.web #view-library .row-head:is(.lib-skillshead, .lib-serverhead) > .lib-select,
   body.web #view-library .row-head:is(.lib-skillshead, .lib-serverhead):not(:has(> .lib-select)) > .lib-barmore { margin-left: auto; }
 }
@@ -1092,9 +1100,9 @@ input.lib-setname.lib-routername { width: min(220px, 100%); }
 .lib-groups .lib-row:is(.lib-grouphead, .lib-subhead) > .lib-agents .lib-ag:not(.on):not(.some):not(.all):not(.more) { background: var(--bg); }
 .lib-groups .lib-row > .lib-agents .lib-ag:not(.on):not(.some):not(.all):not(.more) .ic { opacity: .22; }
 .lib-groups .lib-row > .lib-agents .lib-ag:not(.on):not(.some):not(.all):not(.more):hover .ic { opacity: .7; }
-.lib-groups .lib-row > .lib-agents:is(:hover, :focus-within) .lib-ag:not(.on):not(.some):not(.all):not(.more) { border-color: var(--line-2); }
+.lib-groups .lib-row > .lib-agents.fanned .lib-ag:not(.on):not(.some):not(.all):not(.more) { border-color: var(--line-2); }
 .lib-groups .lib-row > .lib-agents .lib-ag.on:not(.all) { background: var(--card); border-color: var(--line); border-color: color-mix(in srgb, var(--fg) 18%, var(--line)); box-shadow: 0 1px 2px rgba(0, 0, 0, .07); }
-.lib-groups .lib-row > .lib-agents:is(:hover, :focus-within) .lib-ag.on:not(.all) { box-shadow: none; }
+.lib-groups .lib-row > .lib-agents.fanned .lib-ag.on:not(.all) { box-shadow: none; }
 .lib-pickbar .lib-groupname { flex: 1 1 140px; min-width: 100px; max-width: 240px; margin: 0; }
 .lib-grouphead .lib-grouprename-in { height: 24px; margin: 0; max-width: 260px; font-weight: calc(500 + var(--ui-shift, 0)); }
 
@@ -1102,9 +1110,9 @@ input.lib-setname.lib-routername { width: min(220px, 100%); }
    above: there they go by :focus */
 @supports not selector(:focus-visible) {
   .lib-row > .lib-agents .lib-ag:not(:focus) { outline: 1.5px solid var(--card); outline-offset: 0; }
-  .lib-row > .lib-agents:hover .lib-ag:not(:focus), .lib-row > .lib-agents:focus-within .lib-ag:not(:focus) { outline-color: transparent; }
+  .lib-row > .lib-agents.fanned .lib-ag:not(:focus) { outline-color: transparent; }
   .lib-row.click:hover > .lib-agents .lib-ag:not(:focus) { outline-color: var(--card-2); }
-  .lib-row.click:hover > .lib-agents:hover .lib-ag:not(:focus) { outline-color: transparent; }
+  .lib-row.click:hover > .lib-agents.fanned .lib-ag:not(:focus) { outline-color: transparent; }
   .lib-grouphead > .lib-agents .lib-ag:not(:focus) { outline-color: var(--card-2); }
 }
 

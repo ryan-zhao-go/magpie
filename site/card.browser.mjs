@@ -76,8 +76,10 @@ async function fakePictures(ctx) {
 }
 
 // one of each finish (card.js tierOf): black gold at ten lines or more,
-// platinum at three, gold below
-const GH = all.get("xiaozhu1337"), XP = all.get("tmr11235"), CJK = [...all.values()].find((c) => c.name === "小八");
+// platinum at three, gold below. The CJK one is found by what it needs,
+// a Chinese name and id on a platinum card, not by name: 小八 was it until
+// b751729b6a joined them to isdoge
+const GH = all.get("xiaozhu1337"), XP = all.get("tmr11235"), CJK = [...all.values()].find((c) => /^[\u3400-\u9fff]+$/.test(c.id) && c.name === c.id && !c.count && c.lines.length >= 3 && c.lines.length < 10);
 const GOLD = [...all.values()].find((c) => c.github && c.lines.length === 1 && !c.count);
 assert.ok(GH && XP && CJK && GOLD, "the cards this test reads aren't in the data");
 const TIERS = new Map([[GH, "black"], [XP, "black"], [CJK, "plat"], [GOLD, "gold"]]);
@@ -120,6 +122,12 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           const dims = await page.$eval(".cc-front canvas", (cv) => ({ w: cv.width, h: cv.height, cw: cv.clientWidth, ch: cv.clientHeight }));
           assert.ok(Math.abs(dims.w - dims.cw * 2) <= 1, `canvas not at the screen's pixels: ${JSON.stringify(dims)}`);
           assert.ok(Math.abs(dims.cw / dims.ch - 1000 / 631) < 0.01, `not a card's ratio: ${JSON.stringify(dims)}`);
+          // and shown at that size at rest, pixel for pixel: lifted by its
+          // thickness under the stage's perspective, the face showed 0.14%
+          // wider, and Chrome resampled the whole drawing, blurred (cxzlw)
+          const atRest = () => page.$eval(".cc-front canvas", (cv) => cv.getBoundingClientRect().width / cv.clientWidth);
+          let shown = await atRest();
+          assert.ok(Math.abs(shown - 1) < 1e-4, `the card at rest shows at ${shown} of its size`);
           // the corner is cut round
           assert.equal((await pixel(page, ".cc-front canvas", 2, 2))[3], 0, "the corner isn't round");
           // and so is every layer over it: WebKit composites a canvas and
@@ -280,6 +288,11 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector(".cc-flip")).transform).m11 > 0.999, null, { timeout: 15000 });
           seen = await side();
           assert.equal(seen, "front", `turned back, the screen shows the ${seen}`);
+          // and lies flat again once the mouse has left it
+          await page.mouse.move(1, 1);
+          await page.waitForFunction(() => document.querySelector(".cc-stage").classList.contains("cc-rest"), null, { timeout: 5000 });
+          shown = await atRest();
+          assert.ok(Math.abs(shown - 1) < 1e-4, `turned and back, the card at rest shows at ${shown} of its size`);
           // saves both sides as one picture
           const [dl] = await Promise.all([page.waitForEvent("download"), page.click(".cc-save")]);
           assert.equal(dl.suggestedFilename(), `magpie-card-${who.id}.png`);

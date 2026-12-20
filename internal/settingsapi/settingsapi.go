@@ -40,7 +40,7 @@ var Keys = []string{
 	"proxy", "pluginProxy", "updateProxy", "syncProxy", "updateSource",
 	// privacy
 	"redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape", "redactImagesOff", "redactImagesStrict",
-	"hideRequestText", "showRequestText", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB",
+	"hideRequestText", "showRequestText", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB", "skillCheckOff",
 	// warm-ups and check-ins
 	"codexWarmup", "claudeWarmup", "codexWarmAt", "claudeWarmAt", "codexWarmAts", "claudeWarmAts",
 	"workbuddyCheckin", "traeCheckin", "minimaxCheckin", "qoderCheckin", "checkinAt",
@@ -404,6 +404,11 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 		}
 		in.MemberModel = false
 	}
+	// nor whether plugins and skills are checked (gandli on X): a page
+	// from before the switch leaves the user's choice as it is
+	if _, sent := fields["skillCheckOff"]; !sent {
+		in.SkillCheckOff = cur.SkillCheckOff
+	}
 	// nor whether a value masked for the first time is told (Must2333)
 	if _, sent := fields["maskAlert"]; !sent {
 		in.MaskAlert = cur.MaskAlert
@@ -515,6 +520,8 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.ProviderGroups = cur.ProviderGroups       // the Providers page's own groups (providers/groups)
 	// and where its Ungrouped goes among them, folded or not (the same route)
 	in.ProviderUngroupedAt, in.ProviderUngroupedFolded = cur.ProviderUngroupedAt, cur.ProviderUngroupedFolded
+	// and the Gateway page's keys' usage lines hidden, set there (gateway-key-usage)
+	in.GatewayKeysUsageHidden = cur.GatewayKeysUsageHidden
 	// and what the tray panel's Allowances tab leaves out, set there
 	in.PanelUsageHidden = cur.PanelUsageHidden
 	// and the clients the Usage page's Agents list leaves out, set there
@@ -563,7 +570,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// and the tray panel's newest artifacts hidden, from the section itself
 	in.PanelArtHidden = cur.PanelArtHidden
 	// and what the user uses magpie for, picked in its own sheet (usefor)
-	in.UseFor, in.UseForChosen, in.UseForShown, in.UseForHintOff = cur.UseFor, cur.UseForChosen, cur.UseForShown, cur.UseForHintOff
+	in.UseFor, in.UseForChosen, in.UseForShown, in.UseForHintOff, in.UseForLeft = cur.UseFor, cur.UseForChosen, cur.UseForShown, cur.UseForHintOff, cur.UseForLeft
 
 	in.CodexTitles = cur.CodexTitles             // set on its own (codex-titles)
 	in.CodexDescriptions = cur.CodexDescriptions // set on its own (codex-descriptions)

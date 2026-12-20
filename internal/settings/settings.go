@@ -350,7 +350,7 @@ type Settings struct {
 	// AstrLink Guard user on X found 0.85 to 0.95 right for it). A model
 	// not in it has its own default (pii.Model.MinScore); this
 	// computer's too. RedactModelOff is the user turning the model off
-	// (Settings → Privacy's Off, a download cancelled, the model deleted):
+	// (Settings → Privacy & Security's Off, a download cancelled, the model deleted):
 	// since 2026-10-28 it is on by default (masking.ModelWanted), and
 	// RedactModel says the user turned it on. RedactModelAuto says the
 	// default downloaded AstrLink Guard: a user who had a model on disk
@@ -393,7 +393,7 @@ type Settings struct {
 	RedactImagesStrict bool `json:"redactImagesStrict,omitempty"`
 	// ImageReaderSystem reads images with this system's own reader
 	// (Vision, Windows OCR, Tesseract; none in Docker) while a local one
-	// (PP-OCR, pii.DownloadOCR) is on disk: Settings › Privacy's "Read
+	// (PP-OCR, pii.DownloadOCR) is on disk: Settings › Privacy & Security's "Read
 	// images with a local model" turned off (rigentei on X). Off, the
 	// default, a downloaded local model reads them, as it did before
 	// there was a switch. This computer's, as the download is.
@@ -507,7 +507,7 @@ type Settings struct {
 	Port int `json:"port,omitempty"`
 	// LANKeyID remembers the default named key created when sharing is enabled.
 	LANKeyID string `json:"lanKeyId,omitempty"`
-	// HideRequestText is Settings › Privacy's Show request content turned
+	// HideRequestText is Settings › Privacy & Security's Show request content turned
 	// off (llxth1 on X): the gateway keeps no request's text or bodies in
 	// memory, and the Routing and Gateway pages show none
 	// (gateway/request_text.go). The request archive is apart from it.
@@ -856,6 +856,13 @@ type Settings struct {
 	// plugin whose own CLI opens its page (Grok Build on macOS and
 	// Windows) still does: magpie can't stop that.
 	SignInLinkOnly bool `json:"signInLinkOnly,omitempty"`
+	// SkillCheckOff turns the skill check off (gandli on X): Settings ›
+	// Privacy & Security › Advanced's "Check plugins and skills". Off,
+	// internal/skillscan reads nothing, so no plugin, skill, MCP server,
+	// subagent, slash command, rule or set of instructions is tagged, and
+	// no install is held back for what it would have found. On, as by
+	// default, they are checked again from what is there then.
+	SkillCheckOff bool `json:"skillCheckOff,omitempty"`
 	// NoStats stops the one event a day that counts magpie's users (see
 	// internal/stats).
 	NoStats bool `json:"noStats,omitempty"`
@@ -1448,12 +1455,25 @@ type Settings struct {
 	// opened from More and kept, or come back by themselves once the user
 	// started using them (one toast each). A new pick starts it again.
 	UseForShown []string `json:"useForShown,omitempty"`
+	// UseForLeft are pages in use when the user picked that the picks
+	// left out. Leaving them out was the user's own call, so they wait
+	// under More like the rest instead of coming back by themselves; only
+	// a page that comes into use after the pick does. A new pick starts
+	// it again.
+	UseForLeft []string `json:"useForLeft,omitempty"`
 	// UseForHintOff: a user from before the pick put away the Agents
 	// page's line that offers it.
 	UseForHintOff bool `json:"useForHintOff,omitempty"`
 	// CompactAt is the window told for a longer one when FullContext is
-	// off, in tokens: 0 is WorkingWindow (#876: 272K was the only one).
-	// A provider's or a model's own (ModelCompacts) comes before it.
+	// off, in tokens (#876: 272K was the only one). A provider's or a
+	// model's own (ModelCompacts) comes before it. 0 is magpie's default,
+	// the user never having typed a size: WorkingWindow, which gives way
+	// to a window Codex's own catalog holds an OpenAI model to
+	// (codexcat.Working), a window the user typed (provider.CompactFor),
+	// another magpie's or a vendor's own limit and an agent's own
+	// setting. A size typed, WorkingWindow's 272000 too, gives way to
+	// none of them (Brian and cxzlw on Discord: 272K picked, a Remote
+	// magpie's GPT-6.1 Sol still compacted at 500K).
 	CompactAt int `json:"compactAt,omitempty"`
 	// ContextCap is the longest context window any model is told, in
 	// tokens, for every model that has no window of its own set by the user
@@ -1555,6 +1575,12 @@ type Settings struct {
 	// headings, by name: work, models, insights, extend (chen in #help,
 	// 12-06). Kept here for the same reason; Plugins' stays above.
 	NavFolded []string `json:"navFolded,omitempty"`
+	// GatewayKeysUsageHidden leaves each gateway key's usage line (today,
+	// this month and in all) off the Gateway page's list, so it reads
+	// clean (chen on Discord). Only that page's: a key's limits, the
+	// Usage page and the key's own page still count and show it. Kept
+	// here for the same reason as the folds above.
+	GatewayKeysUsageHidden bool `json:"gatewayKeysUsageHidden,omitempty"`
 	// ProviderGroups are the groups the user made on the Providers page to
 	// tidy a long list (#7230), each folded or open as it was left. They
 	// change how that page shows the list and nothing else: routing, the
@@ -2445,8 +2471,9 @@ func (s Settings) Working(n int) int {
 }
 
 // AgentCompact is one agent's Long conversations: Full its FullContext,
-// Default its DefaultWindow (with Full), At its CompactAt (0 is
-// WorkingWindow).
+// Default its DefaultWindow (with Full), At its CompactAt. Without Full it
+// is a size the user picked, so an At of 0 is WorkingWindow as typed, not
+// magpie's default (ForAgent).
 type AgentCompact struct {
 	At      int  `json:"at,omitempty"`
 	Full    bool `json:"full,omitempty"`
@@ -2492,6 +2519,11 @@ func AtPercent(n, p int) int {
 // ForAgent is s as the agent of that kind reads Long conversations: its
 // own AgentCompact in CompactAt and FullContext, when it has one.
 //
+// An agent's own Long conversations is the user's choice: Compact at,
+// with no size typed, is WorkingWindow as if typed (CompactAt), not
+// magpie's default, so it holds on a model Codex's own catalog runs
+// longer and over another magpie's limit, as the 272K it says.
+//
 // Grok Build with none of its own, under magpie's default for every agent
 // (no size typed, so WorkingWindow), runs to the whole window, where Grok
 // Build compacts at a percent of its own (GrokOwnCompact). WorkingWindow
@@ -2503,6 +2535,9 @@ func AtPercent(n, p int) int {
 func (s Settings) ForAgent(kind string) Settings {
 	if c, ok := s.AgentCompacts[kind]; ok {
 		s.CompactAt, s.FullContext, s.DefaultWindow = c.At, c.Full, c.Full && c.Default
+		if !c.Full && c.At == 0 {
+			s.CompactAt = WorkingWindow
+		}
 	} else if (kind == "grok" || kind == "kigi") && s.CompactAt == 0 {
 		s.FullContext = true
 	}
@@ -2540,6 +2575,18 @@ func (s Settings) FullWindowChosen(kind string) bool {
 	return s.FullContext && !s.DefaultWindow
 }
 
+// CompactTyped is the Compact at the user picked (CompactAt under no
+// FullContext), 0 for magpie's default, which gives way to a model's own
+// limit, and for a whole window. A picked size holds where the default
+// gives way: on Codex's own models (a ChatGPT account's, another magpie's
+// too) as on every other.
+func (s Settings) CompactTyped() int {
+	if s.FullContext {
+		return 0
+	}
+	return s.CompactAt
+}
+
 // Compact is where a conversation on a longer window is compacted when
 // neither its model nor its provider says (ModelCompacts): CompactAt,
 // else WorkingWindow, and 0 under FullContext, the model's whole window.
@@ -2566,9 +2613,13 @@ func (s Settings) Compact() int {
 // (it is downloaded on this computer alone), how many Claude Code processes may run (its memory),
 // whether magpie downloads Claude Code here,
 // whether every agent's telemetry is off (in this computer's files),
-// and what the menu bar or tray shows beside magpie's icon (yoooo on
+// what the menu bar or tray shows beside magpie's icon (yoooo on
 // Discord: usage turned off on a Mac came back from a Windows box that
-// shows it; Lullaby: sharing turned on at home came on at work).
+// shows it; Lullaby: sharing turned on at home came on at work), and
+// which lines the routing groups' cards show: Routing savings and its
+// cards and panel, each group's saving line and Tokens row, and whether
+// the names open their settings (chen on Discord: the two lines hidden
+// with Hide this line came back, and On didn't bring the line back).
 func (s *Settings) KeepOwn(cur Settings) {
 	s.GatewayConversations = cur.GatewayConversations
 	s.GatewayKeepDays, s.GatewayKeepMB = cur.GatewayKeepDays, cur.GatewayKeepMB
@@ -2611,6 +2662,10 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.RequestArchiveLocal, s.RequestArchiveLocalMB = cur.RequestArchiveLocal, cur.RequestArchiveLocalMB
 	s.AgentsHere = cur.AgentsHere
 	s.ClientLooks = cur.ClientLooks // the clients' words and icons are this computer's
+	// the routing cards' lines, hidden or shown here for this computer's
+	// screen (Hide this line, Settings › General › Advanced)
+	s.NoSavings, s.NoSavingsCard, s.NoSavingsPanel = cur.NoSavings, cur.NoSavingsCard, cur.NoSavingsPanel
+	s.NoGroupSavings, s.NoGroupTokens, s.NoNameLinks = cur.NoGroupSavings, cur.NoGroupTokens, cur.NoNameLinks
 	// the agents' telemetry is in this computer's files, turned off by
 	// this computer's switch
 	s.AgentTelemetryOff = cur.AgentTelemetryOff
@@ -2866,6 +2921,31 @@ func SharedModelIDs() map[string]string {
 		return nil
 	}
 	return Shared().ModelIDs
+}
+
+// SharedModelSameAs is Shared().ModelSameAs, which the catalog asks for
+// each model it gives a spec of (catalog.UserSame): only that field is
+// parsed, once per change of the file, and a missing file has none. A
+// copy of all the settings each time was ~13% of what a read of the
+// Providers page cost. Unreadable or unparsable, it is what Shared says.
+// It is shared: the caller must not change it.
+func SharedModelSameAs() map[string]string {
+	fileMu.RLock()
+	same, err := filememo.Read("settings-model-same-as", pathNow(), func(b []byte) (map[string]string, error) {
+		var s struct {
+			ModelSameAs map[string]string `json:"modelSameAs"`
+		}
+		err := json.Unmarshal(b, &s)
+		return s.ModelSameAs, err
+	})
+	fileMu.RUnlock()
+	if err == nil {
+		return same
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return Shared().ModelSameAs
 }
 
 // pathNow is Path, built again only when what it is built from changed:
@@ -3414,7 +3494,7 @@ func EditPluginOptions(edit func(map[string]map[string]bool) (map[string]map[str
 }
 
 // SetRedactModel turns the local masking model on or off, on its own, as
-// Settings → Privacy does once the model is downloaded; off is the
+// Settings → Privacy & Security does once the model is downloaded; off is the
 // user's own (RedactModelOff), which the default never turns on again.
 func SetRedactModel(on bool) error {
 	defer lockFile()()
