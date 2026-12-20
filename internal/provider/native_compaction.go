@@ -5,6 +5,13 @@ import (
 	"slices"
 )
 
+// openCodeGoResponses reports whether p's Responses API is OpenCode Go's,
+// which serves normal inference but rejects Codex native compaction with
+// HTTP 400 "Context compaction is not enabled for this application." (#10561).
+func (p Provider) openCodeGoResponses() bool {
+	return p.Account == nil && (p.Preset == "opencode-go" || openCodeGateway(p.Base(Responses)) == "go")
+}
+
 // CarriesCompaction says whether p's wire can carry Codex's own
 // compaction (NativeCompaction, #1099): a compaction_trigger asked and a
 // sealed compaction item given back, on the Responses API, as Codex sent
@@ -17,8 +24,8 @@ func (p Provider) CarriesCompaction() bool {
 	if p.Account != nil {
 		return !p.IsPlugin() && (p.Account.Agent == "codex" || p.Account.Agent == "copilot") && p.Base(Responses) != ""
 	}
-	// Mistral's Responses API takes no compaction item (mistral_responses.go)
-	return p.Base(Responses) != "" && !p.MistralResponses()
+	// Mistral's and OpenCode Go's Responses APIs take no compaction item
+	return p.Base(Responses) != "" && !p.MistralResponses() && !p.openCodeGoResponses()
 }
 
 // CompactsOn says whether a Codex compaction for model at p goes to it as
