@@ -51,6 +51,67 @@ function serve(lang, posts) {
   };
 }
 
+async function reachControl(page, loc, width) {
+  await loc.waitFor();
+  const inFoot = await loc.evaluate((el) => !!el.closest(".view-foot"));
+  await page.mouse.move(width / 2, 600);
+  let settled = 0;
+  for (let i = 0; i < 30; i++) {
+    const position = await loc.evaluate((el, inFoot) => {
+      const box = el.getBoundingClientRect();
+      const headingBottom = Math.max(0, ...[...document.querySelectorAll(".rt-gedit .ehead.stuck")]
+        .map((heading) => heading.getBoundingClientRect())
+        .filter((heading) => heading.bottom > 0 && heading.top < innerHeight && heading.right > box.left && heading.left < box.right)
+        .map((heading) => heading.bottom));
+      const footTop = inFoot ? 2000 : document.querySelector(".view-foot")?.getBoundingClientRect().top ?? 2000;
+      const bottom = Math.min(footTop, innerHeight, 2000);
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      return {
+        above: box.top < headingBottom,
+        below: box.bottom > bottom,
+        clear: hit === el || el.contains(hit),
+      };
+    }, inFoot);
+    if (!position.above && !position.below && position.clear) {
+      if (++settled === 2) return loc;
+      await page.waitForTimeout(50);
+      continue;
+    }
+    settled = 0;
+    await page.mouse.wheel(0, position.above ? -400 : position.below ? 400 : -80);
+    await page.waitForTimeout(50);
+  }
+  return loc;
+}
+
+test("a reached narrow control is not under a sticky editor heading", async (t) => {
+  const browser = await chromium.launch({ channel: "chromium" });
+  t.after(() => browser.close());
+  const page = await (await browser.newContext({ viewport: { width: 420, height: 800 }, reducedMotion: "reduce" })).newPage();
+  page.setDefaultTimeout(1000);
+  await page.setContent(`
+    <style>
+      body { height: 2000px; margin: 0 }
+      .rt-gedit .ehead { position: fixed; inset: 0 0 auto; height: 100px; z-index: 2; background: white }
+      #target { position: absolute; top: 220px; left: 120px }
+      .view-foot { position: fixed; top: 700px }
+    </style>
+    <div class="rt-gedit"><div class="ehead folds stuck"></div><button id="target">Target</button></div>
+    <div class="view-foot"></div>
+    <script>target.addEventListener("click", () => target.dataset.clicked = "yes")</script>
+  `);
+  await page.evaluate(() => scrollTo(0, 190));
+  const target = page.locator("#target");
+  await reachControl(page, target, 420);
+  assert.equal(await target.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    return hit === el || el.contains(hit);
+  }), true, "the target's centre is clear of the sticky heading");
+  await target.click();
+  assert.equal(await target.getAttribute("data-clicked"), "yes");
+});
+
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of languages) for (const width of [1100, 420]) {
     test(`${engine} ${lang} ${width}: a group moves on when no answer comes`, async (t) => {
@@ -76,19 +137,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         tag: new RegExp(tagText.split("__DURATION__").map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".+")),
         waits: await tr("Every member is waited for, however long it reasons before answering."),
       };
-      const reach = async (loc) => {
-        await loc.waitFor();
-        const inFoot = await loc.evaluate((el) => !!el.closest(".view-foot"));
-        await page.mouse.move(width / 2, 600);
-        for (let i = 0; i < 30; i++) {
-          const b = await loc.boundingBox();
-          const foot = inFoot ? 2000 : await page.evaluate(() => document.querySelector(".view-foot")?.getBoundingClientRect().top ?? 2000);
-          if (b && b.y >= 0 && b.y + b.height <= Math.min(foot, 2000)) return loc;
-          await page.mouse.wheel(0, b && b.y < 0 ? -400 : 400);
-          await page.waitForTimeout(50);
-        }
-        return loc;
-      };
+      const reach = (loc) => reachControl(page, loc, width);
       const open = async () => (await reach(card.locator("button", { hasText: w.edit }))).click();
       const save = async () => {
         await (await reach(page.locator(".rt-gedit button.primary", { hasText: w.save }))).click();
