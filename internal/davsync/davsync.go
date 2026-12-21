@@ -205,8 +205,8 @@ type Config struct {
 // Manual is AutoEvery's never: sync runs only when asked.
 const Manual = -1
 
-// AutoChoices are the minutes SetAuto takes, Manual first.
-var AutoChoices = []int{Manual, 3, 15, 30, 60}
+// AutoChoices are the minutes SetAuto takes, Manual first (#847, #10960).
+var AutoChoices = []int{Manual, 3, 15, 30, 60, 360, 720}
 
 // auto is how often c syncs by itself; 0 when it doesn't.
 func (c Config) auto() time.Duration {
@@ -1324,7 +1324,7 @@ func hashes(b backup.Bundle) map[string]string {
 			settingsHash = h([]any{s, *b.GatewayKeys, *b.AccountGroups})
 		}
 	}
-	providers := []any{syncedProviders(b.Providers), b.Icons, b.Groups}
+	providers := []any{syncedProviders(b.Providers), b.Icons, syncedGroups(b.Groups)}
 	if b.Searches != nil && len(*b.Searches) > 0 { // as before them, without one
 		providers = append(providers, *b.Searches)
 	}
@@ -1333,6 +1333,9 @@ func hashes(b backup.Bundle) map[string]string {
 	}
 	if len(b.GroupOrder) > 0 { // as before it, when never arranged
 		providers = append(providers, map[string][]string{"groupOrder": b.GroupOrder})
+	}
+	if b.AutoGroups != nil && !b.AutoGroups.Zero() { // as before them, when left as they come
+		providers = append(providers, map[string]provider.AutoGroupChoices{"autoGroups": *b.AutoGroups})
 	}
 	if b.Plugins != nil && len(*b.Plugins) > 0 { // as before them, without one
 		providers = append(providers, map[string][]plugin.Entry{"plugins": *b.Plugins})
@@ -1412,6 +1415,17 @@ func syncedProviders(ps []provider.Provider) []provider.Provider {
 	return ps
 }
 
+// syncedGroups is gs as they are compared and uploaded: this computer's
+// own Routing-stage pin (First) and local reroute stamp (RoutedAt), kept
+// by Mirror and never synced, left out.
+func syncedGroups(gs []provider.Group) []provider.Group {
+	gs = slices.Clone(gs)
+	for i := range gs {
+		gs[i].First, gs[i].RoutedAt = "", time.Time{}
+	}
+	return gs
+}
+
 // unset says whether b holds nothing of its own in part p: no provider,
 // routing group, proxy, search API or plugin, settings as a new magpie
 // has them with no gateway key or account group, no profile, a library
@@ -1479,8 +1493,16 @@ func libraryUnset(l *library.Bundle) bool {
 		return true
 	}
 	in := l.Instructions
+	// a set's sub-rules are the user's, empty or not (library/instr_pack.go)
+	for _, m := range l.Subs {
+		if len(m) > 0 {
+			return false
+		}
+	}
 	return blank(l.Texts) && blank(l.Extra) && !in.NoMemory &&
-		!slices.ContainsFunc(in.Sets, func(s library.InstrSet) bool { return s.ID != "" && s.ID != "default" || s.Name != "" || s.File != "" }) &&
+		!slices.ContainsFunc(in.Sets, func(s library.InstrSet) bool {
+			return s.ID != "" && s.ID != "default" || s.Name != "" || s.File != "" || len(s.Subs) > 0
+		}) &&
 		len(l.MCP) == 0 && len(l.Skills) == 0 && lenOf(l.SkillGroups) == 0 &&
 		lenOf(l.Subagents) == 0 && lenOf(l.Commands) == 0 && lenOf(l.Rules) == 0 && lenOf(l.Hooks) == 0 &&
 		lenOf(l.Env) == 0 && lenOf(l.Plugins) == 0 &&
@@ -1551,7 +1573,8 @@ func take(to *backup.Bundle, from backup.Bundle, part string) {
 			}
 			searches = &ss
 		}
-		to.Providers, to.Icons, to.Groups, to.Searches, to.Order, to.GroupOrder = ps, from.Icons, from.Groups, searches, from.Order, from.GroupOrder
+		to.Providers, to.Icons, to.Groups, to.Searches, to.Order, to.GroupOrder = ps, from.Icons, syncedGroups(from.Groups), searches, from.Order, from.GroupOrder
+		to.AutoGroups = from.AutoGroups
 		to.Plugins = from.Plugins
 		if from.Proxies != nil { // the saved proxies the providers name, their passwords as the keys are
 			px := slices.Clone(*from.Proxies)
@@ -1699,6 +1722,11 @@ func bring(b backup.Bundle, part string, own map[string]bool) error {
 		}
 		if err := provider.MirrorGroupOrder(b.GroupOrder); err != nil {
 			return err
+		}
+		if b.AutoGroups != nil { // nil from a magpie before them: the choices here stay
+			if err := provider.MirrorAutoGroupChoices(*b.AutoGroups); err != nil {
+				return err
+			}
 		}
 		// the plugins the providers come from, added here; never taken
 		// away, and one that can't be added is said, not a failed sync
