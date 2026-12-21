@@ -415,8 +415,14 @@ func buildModels(agent string) []catalog.Model {
 	}
 	// a model magpie describes images to takes them (provider.Described)
 	seen := describedNow()
-	// the agent's own Long conversations, if it has one (ForAgent)
-	st, find := settings.Load().ForAgent(agent), provider.FoundOnce(provider.GroupFinder())
+	// the agent's own Long conversations, if it has one (ForAgent); T3 Code's
+	// magpie-codex-models.json runs Codex, so it follows Codex's Long
+	// conversations as codexcat.entriesAt does (#10904)
+	compactAgent := agent
+	if codexCatalog {
+		compactAgent = "codex"
+	}
+	st, find := settings.Load().ForAgent(compactAgent), provider.FoundOnce(provider.GroupFinder())
 	priceOf := provider.AgentPricer(st, find)
 	members := func(id string) []provider.Member {
 		_, ms, _ := find(id)
@@ -428,7 +434,7 @@ func buildModels(agent string) []catalog.Model {
 	ultra := sync.OnceValue(provider.UltraModels)
 	// dsh's picker heads its models by route, so with Provider before
 	// model names it gets a route per provider (dshRouteOf)
-	headed := (agent == "dsh" || agent == dsbotID) && provider.SuffixModeFor(agent) == provider.SuffixFirst
+	headed := isDshList(agent) && provider.SuffixModeFor(agent) == provider.SuffixFirst
 	// one heading per name the prefix says: a vendor added twice, by its
 	// OpenAI-compatible URL and by its Anthropic one, under one name, is
 	// one heading, keyed by the first of them (Kanade_01022 on X)
@@ -482,7 +488,7 @@ func buildModels(agent string) []catalog.Model {
 		// own content where possible (entryAPIs)
 		m.APIs, m.AsksAdaptively = entryAPIs(agent, e, members)
 		m.Interactions = entryInteractions(e)
-		if agent == "dsh" || agent == dsbotID {
+		if isDshList(agent) {
 			// what moves a model off the route dsh has it on (dshStays)
 			m.APIsSet = apisSet(e, find, modelAPIsSet())
 		}
@@ -551,6 +557,10 @@ func entryInteractions(e provider.Entry) bool {
 	return e.Group == "" && e.Provider != nil && e.Provider.ServesInteractions(e.Model)
 }
 
+func isDshList(agent string) bool {
+	return agent == "dsh" || agent == dsbotID || agent == dshDesktopID
+}
+
 func entryAPIs(agent string, e provider.Entry, members func(string) []provider.Member) ([]string, bool) {
 	if e.Group == "" {
 		return modelAPIs(e.Provider, e.Model), false
@@ -558,7 +568,7 @@ func entryAPIs(agent string, e provider.Entry, members func(string) []provider.M
 	if api := provider.GroupAPI(members(e.ID)); api != "" {
 		return []string{string(api)}, false
 	}
-	if agent == "dsh" || agent == dsbotID {
+	if isDshList(agent) {
 		// dsh has a route per API, so a group every member of which is
 		// best on Messages or Gemini's goes on that route, as each member
 		// alone would (01huadalang on Discord)

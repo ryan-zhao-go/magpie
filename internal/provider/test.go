@@ -242,6 +242,9 @@ func (p Provider) test(ctx context.Context) []Result {
 		}
 		cur := model
 		ask := func(a Provider, m string) Result {
+			if proto == CodeAssist && translatedProbe != nil && a.IsPlugin() {
+				return a.testTranslated(p.askedAs(ctx, a), m)
+			}
 			sent := UpstreamName(p, m)
 			url, body := tiny(ctx, a, proto, sent)
 			actx, b := a.tested(p.askedAs(ctx, a), sent, url, body)
@@ -308,7 +311,7 @@ func tiny(ctx context.Context, q Provider, proto Protocol, model string) (url, b
 		model = q.GeminiURLModel(q.modelOf(ctx), model) // its URL names it, nothing else
 	}
 	url, body = tinyBody(q, proto, model)
-	if q.Account != nil && q.Account.Stream && body != "" {
+	if q.Account != nil && q.Account.Stream && body != "" && proto != Gemini {
 		body = strings.TrimSuffix(body, "}") + `,"stream":true}`
 	}
 	if q.OpenCodeShaped(model) && body != "" {
@@ -1787,8 +1790,16 @@ func restrictedHinted(b []byte) bool {
 // A firewall's block page is put in plain words (BlockedHint); Google's
 // "verify your account" refusal also says what to do about it, with the
 // link it gave.
+//
+// Those are read from what the vendor said, never the request a relay
+// echoes in its error (Unechoed): the session's own words are no block
+// page, verification or plan's refusal, and an echo of ~590KB read by
+// each of them took seconds a call under -race, long enough for the
+// gateway's keepalives to commit a 200 before the refusal was told
+// (#10873). The message itself is the body's, whole.
 func APIError(b []byte, fallback string) string {
-	if edgeBlocked.Match(b) && !restrictedHinted(b) {
+	said := Unechoed(b)
+	if edgeBlocked.Match(said) && !restrictedHinted(b) {
 		if said, ok := WebPage(b); ok && fallback != "" {
 			return fallback + ": " + said + " — " + BlockedHint
 		}
@@ -1797,13 +1808,13 @@ func APIError(b []byte, fallback string) string {
 		}
 		return fallback + " — " + BlockedHint
 	}
-	if link, ok := Verification(b); ok {
+	if link, ok := Verification(said); ok {
 		return VerifyMessage(apiError(b, fallback), link)
 	}
-	if cmdGoNoAPI.Match(b) {
+	if cmdGoNoAPI.Match(said) {
 		return apiError(b, fallback) + " — " + CommandCodeGoHint
 	}
-	if harnessOnly.Match(b) && !bytes.Contains(b, []byte(HarnessOnlyHint)) {
+	if harnessOnly.Match(said) && !bytes.Contains(b, []byte(HarnessOnlyHint)) {
 		return apiError(b, fallback) + " — " + HarnessOnlyHint
 	}
 	return apiError(b, fallback)

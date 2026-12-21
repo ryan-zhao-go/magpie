@@ -19,7 +19,6 @@ import (
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/probelog"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // A plugin's provider (see internal/plugin) is a subscription like the
@@ -198,6 +197,13 @@ func PluginAtForTest(id, pluginID, api string) Provider {
 // Another plugin's provider is sent them declared (#7350).
 func (p Provider) PluginTakesDeferred() bool {
 	return p.IsPlugin() && p.Account.plugin.DeferredTools
+}
+
+// PluginSeals is whether p is a plugin's provider whose config hook says
+// its upstream seals a Codex lead's subagent tasks as the ChatGPT backend
+// does and opens them again (plugin.Provider.Seals, #10456).
+func (p Provider) PluginSeals() bool {
+	return p.IsPlugin() && p.Account.plugin.Seals
 }
 
 // PluginPassesThrough is whether p is a plugin's provider whose config
@@ -387,7 +393,7 @@ func pluginModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 			}
 		}
 	}
-	if len(settings.SharedModelIDs()) == 0 {
+	if len(sharedModelIDs()) == 0 {
 		return plugin.Model{}, false
 	}
 	if own := modelIDsOf(PluginID(pp.ID)).ownOf(id); own != id {

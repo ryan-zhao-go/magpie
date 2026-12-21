@@ -385,10 +385,19 @@ func DshAppHome(dir string) bool { return genBase(dshListFor(dir)) != "dsh" }
 
 // dshProfiles are the profiles' patch lists (dsh 0.1.5 on), web's first.
 func dshProfiles(dir string) []string {
-	files, _ := filepath.Glob(filepath.Join(dir, "profiles", "*", "cordis.patch.yml"))
+	profilesDir := filepath.Join(dir, "profiles")
+	entries, err := os.ReadDir(profilesDir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
 	var web, rest []string
-	for _, f := range files {
-		if filepath.Base(filepath.Dir(f)) == "web" {
+	for _, e := range entries {
+		name := e.Name()
+		f := filepath.Join(profilesDir, name, "cordis.patch.yml")
+		if _, err := os.Stat(f); err != nil {
+			continue
+		}
+		if name == "web" {
 			web = append(web, f)
 		} else {
 			rest = append(rest, f)
@@ -3879,10 +3888,10 @@ func dshModelsStale(at, now time.Time) bool {
 }
 
 // dshHomesRounds are a round for each dsh home magpie keeps wired: dsh's
-// own, and DS Bot's, whose app runs its own dsh on a home of its own
-// (dsbotHome) and reads its patch list live as dsh does.
+// own, DataElement's DSH Desktop, and DS Bot's, each running its own dsh
+// on a home of its own and reading its patch list live as dsh does.
 func dshHomesRounds() []*dshRounds {
-	return []*dshRounds{{}, {home: dsbotDataDir, list: dsbotID}}
+	return []*dshRounds{{}, {home: dshDesktopDataDir, list: dshDesktopID}, {home: dsbotDataDir, list: dsbotID}}
 }
 
 // dshRoundsOnce does each of rounds once, and says what any could not write.
@@ -4007,7 +4016,21 @@ func dshModelsSum(models []catalog.Model) uint64 {
 // is not what magpie would write now, in each dsh home, and says what could
 // not be written.
 func dshWiredOnce() string {
-	return dshRoundsOnce(dshHomesRounds())
+	rounds := [3]dshRounds{
+		{},
+		{home: dshDesktopDataDir, list: dshDesktopID},
+		{home: dsbotDataDir, list: dsbotID},
+	}
+	var trouble []string
+	for i := range rounds {
+		if t := rounds[i].once(); t != "" {
+			trouble = append(trouble, t)
+		}
+	}
+	if len(trouble) == 0 {
+		return ""
+	}
+	return strings.Join(trouble, "; ")
 }
 
 // once is dshWiredOnce, done only when something the round reads changed
@@ -4087,9 +4110,14 @@ func (r *dshRounds) once() string {
 // (Howard on Discord: 获取模型列表之后 cordis.patch.yml 会被修改).
 func dshHandWired(list string) bool {
 	home, _ := homes()
-	a := dsh(home)
-	if list == dsbotID {
+	var a *Agent
+	switch list {
+	case dshDesktopID:
+		a = dshDesktop(home)
+	case dsbotID:
 		a = dsbot(home)
+	default:
+		a = dsh(home)
 	}
 	return a.handWired()
 }

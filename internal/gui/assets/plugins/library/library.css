@@ -76,6 +76,27 @@ body:not(.side-nav) :is(#view-library, #view-plugins) { scroll-padding-top: calc
 /* the MCP hub's switch, under the servers (#2679) */
 .lib-hublist { margin-top: 16px; }
 .lib-intro + .lib-hublist { margin-top: 4px; }
+/* the MCP servers and Skills tabs' parts (the router with the tab's
+   settings, the library's list, the agents' own, Discover): a segment over
+   the part shown, as Memory's statuses; a narrow window scrolls it
+   sideways rather than wrap one label over two lines */
+.lib-parts { margin: 8px 0 2px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.lib-parts::-webkit-scrollbar { display: none; }
+.lib-parts .opt { flex: none; display: inline-flex; align-items: center; gap: 5px; padding-left: 8px; }
+/* a part's mark, the sidebar's own (client.js PART_IC); it plays on hover
+   as the sidebar's does (navmotion.js) */
+.lib-parts .opt > .lib-partic { flex: none; overflow: visible; }
+@supports (text-box: trim-both cap alphabetic) { .lib-parts .opt > span { text-box: trim-both cap alphabetic; } }
+.lib-parts ~ .lib-hublist { margin-top: 10px; }
+.lib-parts ~ .row-head.lib-foundhead, .lib-parts ~ .row-head.lib-found-wait { margin-top: 6px; }
+/* in a part of its own the note has the room: it wraps, never cut off */
+#view-library .lib-parts ~ .row-head.lib-foundhead > .note, #view-library .lib-parts ~ .row-head.lib-found-wait > .note { white-space: normal; flex: 1 1 200px; }
+/* Discover is a part of its own there: the segment names it, the
+   market's heading keeps only its note */
+.lib-parts ~ .mk > .row-head { margin-top: 10px; }
+.lib-parts ~ .mk > .row-head > .label { display: none; }
+.lib-emptyacts { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.lib-tofoundrow { margin-top: 12px; }
 /* a router over a tab's list (the Skill router, the MCP router) keeps the
    same room under it, before the card that follows: a .list has no margin,
    so the install card sat on the router's (the owner, 11-23). The room
@@ -352,6 +373,21 @@ input.lib-setname:focus { border-color: var(--accent); box-shadow: 0 0 0 3px col
 .lib-lab { font-size: 11.5px; color: var(--muted); }
 .lib-detail .lib-aside { margin: 0; }
 .lib-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+/* a set's main rule and sub-rules, one editor between them (instr_pack.go) */
+.lib-subtabs { display: flex; align-items: center; gap: 2px; flex-wrap: wrap; min-width: 0; }
+.lib-subtab { height: 24px; padding: 0 9px; border-radius: 6px; font-size: 12px; color: var(--fg-2); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: background-color .15s ease, color .15s ease; }
+.lib-subtab.on { color: var(--fg); background: var(--pill); }
+.lib-subtab.unsaved::after { content: ""; display: inline-block; width: 5px; height: 5px; margin-left: 5px; border-radius: 50%; background: var(--amber); vertical-align: 2px; }
+.lib-subtab.lib-subplus { padding: 0 8px; color: var(--faint); }
+@media (hover: hover) and (pointer: fine) { .lib-subtab:hover:not(.on) { color: var(--fg); } }
+input.lib-setname.lib-subnew { height: 24px; max-width: 200px; font-size: 12px; }
+input.lib-setname.lib-subname { font-family: var(--code-font, var(--code)); font-size: 12px; }
+.lib-linkissues { display: flex; gap: 6px; flex-wrap: wrap; }
+.lib-preview { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--line); padding-top: 8px; }
+.lib-prevfile > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12px; min-height: 24px; list-style: none; }
+.lib-prevfile > summary::-webkit-details-marker { display: none; }
+.lib-prevfile > summary .lib-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-prevtext { margin: 4px 0 6px; font: var(--code-style, normal) var(--code-weight, 400) 11.5px/1.5 var(--code-font, var(--code)); font-stretch: var(--code-stretch, 100%); padding: 8px 10px; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--card); white-space: pre-wrap; word-break: break-word; }
 .lib-warn { font-size: 12px; line-height: 1.5; color: var(--fg); background: var(--amber-soft); border-radius: 8px; padding: 8px 10px; }
 .lib-warn .lib-path { display: inline; }
 /* what the last change couldn't write: for which agent, and why */
@@ -593,7 +629,7 @@ input.lib-setname:focus { border-color: var(--accent); box-shadow: 0 0 0 3px col
 .lib-editor .lib-copy { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--line-2); }
 .lib-editor .ehead + .lib-copy { border-top: 0; padding-top: 0; }
 .lib-copy .who { flex: 1 1 220px; min-width: 0; }
-.lib-copy .name { font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
+.lib-copy .name { font-size: 12.5px; font-weight: calc(600 + var(--ui-shift, 0)); overflow-wrap: anywhere; }
 .lib-copy .action { flex: none; }
 .lib-editor .lib-diffwrap { grid-column: 1 / -1; max-height: min(46vh, 380px); overflow: auto; }
 .lib-diffkey { font-size: 11px; color: var(--muted); }
@@ -889,6 +925,8 @@ input.lib-setname:focus { border-color: var(--accent); box-shadow: 0 0 0 3px col
 .lib-projopts .lib-projinstr-with { max-width: 100%; }
 .lib-projinstr-with > span:first-child { overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
 .lib-projcopy { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-2); cursor: default; }
+.lib-project .lib-projagents { border-top: 1px solid var(--line-2); padding-top: 7px; padding-bottom: 7px; padding-left: 49px; background: var(--card-2); }
+.lib-projagents-label { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .lib-project .lib-projskill { border-top: 1px solid var(--line-2); }
 .lib-projfoot { margin: 0; padding: 8px 12px 10px 49px; border-top: 1px solid var(--line-2); }
 .lib-projfoot + .lib-projfoot { border-top: 0; padding-top: 0; }
@@ -1126,6 +1164,11 @@ input.lib-setname.lib-routername { width: min(220px, 100%); }
 /* its words wrapped, the hook's name stays beside its glyph: the text's
    whole length is not what the row lays out by */
 .lib-hook > .who { flex-basis: 240px; }
+/* the hooks under their event's heading, a grouped list's (normalcoder_
+   on X): a short label over each card, the first close under the tab's head */
+#view-library .row-head.lib-hookgroup { min-height: 20px; margin: 14px 0 6px; }
+#view-library :is(.lib-hookhead, .lib-bundleonly) + .row-head.lib-hookgroup { margin-top: 4px; }
+#view-library .row-head.lib-hookgroup > .label { min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
 .lib-hook .lib-hookdesc { font-size: 12px; line-height: 1.45; color: var(--fg); white-space: normal; overflow-wrap: anywhere; margin-top: 1px; }
 .lib-hookedit .lib-hookdescin { width: 100%; box-sizing: border-box; resize: none; font: inherit; font-size: 12.5px; line-height: 1.45; }
 
@@ -1326,6 +1369,9 @@ body.window .lib-list .lib-row { --lib-indent: 38px; }
 
 /* Memory: the digest switch, a search with its filters, and the memories */
 .lib-memcard { margin-bottom: 12px; }
+/* the Advanced fold between the card and the search bar keeps the card's
+   space to the bar (12-20: open, its list sat on the search field) */
+.lib-memmore { margin-bottom: 12px; }
 .lib-membar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 2px 8px; }
 .lib-membar .lib-memq { flex: 1 1 180px; min-width: 0; max-width: 320px; height: 28px; }
 .lib-membar .lib-menu { height: 28px; max-width: 220px; color: var(--fg); }

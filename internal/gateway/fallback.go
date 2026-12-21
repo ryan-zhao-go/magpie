@@ -35,6 +35,7 @@ import (
 
 	"github.com/tidwall/gjson"
 
+	"github.com/yetone/magpie/internal/lazy"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
@@ -873,26 +874,40 @@ func planGroupAs(g provider.Group, ms []provider.Member, from provider.Protocol,
 }
 
 // jumpFirst is out, a group's candidates as its routing planned them,
-// with those on account first ("<provider>/<account id>", Group.First)
-// moved ahead of the rest, and order, what the trace says of each, kept
-// with them (xiaoyumuxi on Discord). Every routing's order is so
-// jumped: the user picked the account by hand, over what Smart, a turn
-// or a weight would choose. The others keep their order, and those of
-// account in theirs (a model of each member it serves). It runs before
-// the rules that move one behind (peakBehind, sinkPlanned, restLast)
-// and leaves the used up and set aside where they are, so an account
-// put first that is out of its allowance, rate limited or resting goes
-// behind as any other would, and a request it fails goes on to the
-// next as planned. account "" or of no candidate leaves out as it is.
+// with what the user pinned first (Group.First) moved ahead of the rest,
+// and order, what the trace says of each, kept with them. Group.First is
+// either one account/key ("<provider>/<account id>", xiaoyumuxi on
+// Discord) or a folded parent member group ("member:<provider>/<model>"
+// or with ":<effort>", chen on Discord), which puts every account/key of
+// that member first in its planned order so routing stays within that
+// member's accounts while any can answer. Every routing's order is so
+// jumped: the user picked it by hand, over what Smart, a turn or a weight
+// would choose. The others keep their order, and the pinned ones keep
+// theirs among themselves. It runs before the rules that move one behind
+// (peakBehind, sinkPlanned, restLast) and leaves the used up and set aside
+// where they are, so a pinned seat (or every seat of a pinned member) that
+// is out of its allowance, rate limited or resting goes behind as any other
+// would, and a request it fails goes on to the next as planned. account ""
+// or of no candidate leaves out as it is.
 func jumpFirst(account string, out []candidate, order []Weighed) ([]candidate, []Weighed) {
 	if account == "" || len(order) < len(out) {
 		return out, order
 	}
 	// matched as the trace names it, which is what the Routing page
-	// sends back (its row's provider and accountId)
-	first := func(i int) bool {
-		w := order[i]
-		return w.AccountID != "" && strings.EqualFold(w.Provider+"/"+w.AccountID, account)
+	// sends back (either "<provider>/<accountId>" for one row, or
+	// "member:<provider>/<model>[:<fixed>]" for a folded parent group)
+	var first func(int) bool
+	if prov, model, fixed, ok := provider.FirstMember(account); ok {
+		first = func(i int) bool {
+			w := order[i]
+			return !w.Fallback && strings.EqualFold(w.Provider, prov) &&
+				strings.EqualFold(w.Model, model) && strings.EqualFold(w.Fixed, fixed)
+		}
+	} else {
+		first = func(i int) bool {
+			w := order[i]
+			return w.AccountID != "" && strings.EqualFold(w.Provider+"/"+w.AccountID, account)
+		}
 	}
 	cs, ws := make([]candidate, 0, len(out)), make([]Weighed, 0, len(order))
 	for i, c := range out {
@@ -2523,9 +2538,10 @@ func imageLimitRefused(status int, body []byte) bool {
 }
 
 // promptRefused says a vendor answered with that refusal: the agent's
-// prompt, not the account, is at fault.
+// prompt, not the account, is at fault. The prompt a relay echoes in its
+// error is no such answer (provider.Unechoed, #10873).
 func promptRefused(status int, body []byte) bool {
-	return status >= 400 && refusedWords.Match(body)
+	return status >= 400 && refusedWords.Match(provider.Unechoed(body))
 }
 
 // shapeWords are how a vendor says it can't read the request's shape — an
@@ -2807,7 +2823,7 @@ func elsewhereWeighed(left []candidate, w []Weighed, c candidate) ([]candidate, 
 // that failed this way: the vendor was busy, out of quota or failing, or
 // this key or provider can't serve it — not the request itself at fault.
 func retryable(status int, body []byte) bool {
-	if bodyArrivalTimeout(status, body) {
+	if bodyArrivalTimeout(status, body) || sessionIDRequired(status, body) {
 		return true
 	}
 	raw := body
@@ -3255,6 +3271,21 @@ func bodyArrivalTimeout(status int, body []byte) bool {
 		e.Error.Message == "The request body did not arrive in time."
 }
 
+// sessionIDRequired is Command Code's 400 when a request reaches its
+// Provider API without a session id header (#10934): another provider in
+// the group may answer, while retrying the same one cannot fix it and
+// neither the key nor the account is at fault.
+func sessionIDRequired(status int, body []byte) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	code := strings.TrimSpace(topGet(body, "error.code").String())
+	if strings.EqualFold(code, "session_id_required") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(topGet(body, "error.type").String()), "session_id_required")
+}
+
 // passing says whether a failure is one that may be gone a moment later,
 // and how long to wait before trying the same one again, the again'th time.
 // An upstream that answered a stream request with a whole reply
@@ -3392,7 +3423,7 @@ func withRoom(left []candidate, c candidate, tokens int) []candidate {
 // holds is whether c's model may hold a request of about tokens: its
 // window isn't known, or the most it takes (roomIn) is larger.
 func holds(c candidate, tokens int) bool {
-	w := roomIn(sync.OnceValue(provider.Served), c.p, c.model)
+	w := roomIn(lazy.Value(provider.Served), c.p, c.model)
 	return w <= 0 || tokens < w
 }
 
@@ -3425,7 +3456,7 @@ func roomy(cs []candidate, pl planned, from provider.Protocol, body []byte) (out
 	if len(cs) < 2 {
 		return cs, pl, nil, nil
 	}
-	served := sync.OnceValue(provider.Served) // the catalog, read once
+	served := lazy.Value(provider.Served) // the catalog, read once
 	least, windows := 0, map[string]int{}
 	key := func(c candidate) string { return c.p.ID + "\x00" + c.model }
 	for _, c := range cs {
@@ -3719,6 +3750,11 @@ type holdWriter struct {
 	// the agent's shape, was WorkBuddy's 400 11133 (wbModelState): the
 	// told body no longer has the code (writeVendorErrorFrom)
 	modelState bool
+	// sessionRequired says the vendor's own 400 body, before magpie told it
+	// in the agent's shape, was session_id_required (#10934)
+	sessionRequired bool
+	// echoFrom is the body errBody last read, echoCut it unechoed
+	echoFrom, echoCut []byte
 	// arrivalError keeps an upload timeout's original code and message for
 	// retry classification before writeVendorErrorFrom adds context
 	arrivalError []byte
@@ -3774,6 +3810,9 @@ type holdWriter struct {
 	// upstreamKeys are the headers of the vendor's reply heardUpstream put
 	// in header (#4145)
 	upstreamKeys []string
+	// there: what a Remote magpie's reply said of its own routing
+	// (setThere), for the try's Try.Remote; under mu
+	there RemoteRoute
 	// tierStamp, on a try for another magpie, says on the reply's header
 	// the tier the request went out at (stampTier), once it has a status
 	tierStamp func(http.Header)
@@ -4048,6 +4087,7 @@ func (h *holdWriter) letGoLoop(b []byte) (int, error) {
 		h.alive.sent = true
 	} else {
 		h.held.Reset()
+		h.echoFrom = nil
 	}
 	h.relooped = true
 	if h.stop != nil {
@@ -4744,12 +4784,14 @@ func (h *holdWriter) flow() {
 	if h.overActive() {
 		held := bytes.Clone(h.held.Bytes())
 		h.held.Reset()
+		h.echoFrom = nil
 		h.passOver(held)
 		return
 	}
 	h.sent(h.held.Bytes())
 	h.w.Write(h.held.Bytes())
 	h.held.Reset()
+	h.echoFrom = nil
 	h.flush()
 }
 
@@ -4774,8 +4816,25 @@ func (h *holdWriter) code() int {
 	return h.status
 }
 
-// errBody is what the vendor said of the failure.
+// errBody is what the vendor said of the failure, as the classifiers read
+// it: without the request a relay echoes in it (provider.Unechoed), worked out once
+// for each body held, and only for a failed reply, so a passing one is
+// never scanned.
 func (h *holdWriter) errBody() []byte {
+	raw := h.errRaw()
+	if h.code() < 400 || len(raw) == 0 {
+		return raw
+	}
+	if len(h.echoFrom) == len(raw) && &h.echoFrom[0] == &raw[0] {
+		return h.echoCut
+	}
+	h.echoFrom, h.echoCut = raw, provider.Unechoed(raw)
+	return h.echoCut
+}
+
+// errRaw is what the vendor said of the failure, whole: what the call's
+// record keeps and the agent is shown.
+func (h *holdWriter) errRaw() []byte {
 	if h.failure != 0 {
 		return []byte(h.failMsg)
 	}
@@ -4878,7 +4937,7 @@ func (h *holdWriter) failed() bool {
 	if h.refused {
 		return true
 	}
-	return h.code() >= 400 && (retryableOn(h.p, h.code(), h.errBody()) || h.modelState || wbModelState(h.p, h.code(), h.errBody()) || h.listedOnly())
+	return h.code() >= 400 && (retryableOn(h.p, h.code(), h.errBody()) || h.modelState || wbModelState(h.p, h.code(), h.errBody()) || h.sessionRequired || h.listedOnly())
 }
 
 // listedOnly says a held error is asked again only at the user's word:
@@ -6000,8 +6059,10 @@ var magpieRefusedLine = lazyre.New(`(?:^|\n)magpie: [^\n]* refused this request 
 // the request: Azure's content_filter, OpenAI's content_policy_violation,
 // bio_policy and invalid_prompt flagged as against its usage policy. It is
 // not the request at fault, as another 400 is: another account or model
-// may answer it (#248).
+// may answer it (#248). It reads what the vendor said, not the request
+// a relay echoes in its error (provider.Unechoed, #10873).
 func policyRefusal(raw []byte) (string, bool) {
+	raw = provider.Unechoed(raw)
 	if said, ok := nimScreened(raw); ok {
 		return refusedNote("content_safety") + " — " + said, true
 	}

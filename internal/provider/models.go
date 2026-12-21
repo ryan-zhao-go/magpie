@@ -311,7 +311,7 @@ func (p Provider) live() ([]catalog.Model, time.Time, bool) {
 	}
 	// the list read, not a copy: every caller only reads it, as one held
 	// is shared by a request's callers anyway
-	l := heldOf("fetched:"+p.ID, func() live { ms, at, ok := catalog.LiveShared(p.ID); return live{ms, at, ok} })
+	l := heldOf(heldKey("fetched:", p.ID), func() live { ms, at, ok := catalog.LiveShared(p.ID); return live{ms, at, ok} })
 	return l.ms, l.at, l.ok
 }
 
@@ -382,7 +382,7 @@ func (p Provider) liveAll() ([]catalog.Model, bool) {
 		ms []catalog.Model
 		ok bool
 	}
-	l := heldOf("fetched-all:"+p.ID, func() live { ms, ok := catalog.LiveAll(p.ID); return live{ms, ok} })
+	l := heldOf(heldKey("fetched-all:", p.ID), func() live { ms, ok := catalog.LiveAll(p.ID); return live{ms, ok} })
 	return l.ms, l.ok
 }
 
@@ -2245,7 +2245,7 @@ func (p Provider) exposedOf(avail []catalog.Model) []catalog.Model {
 	// Free only: every model the list marks free, none of them cut at
 	// manyModels, as the picks the editor's Free only button made weren't
 	if p.FreeOnly {
-		return p.FreeOf(settings.Shared(), avail)
+		return p.FreeOf(heldSettings(), avail)
 	}
 	return p.firstMany(avail)
 }
@@ -2353,9 +2353,123 @@ func (p Provider) NoAPI() func(model string) bool {
 	if len(speaks) == 0 {
 		return func(string) bool { return false }
 	}
-	return func(model string) bool {
-		apis := p.apisAmong(speaks, model)
+	// Read the provider's live list, effort families and model API overrides
+	// once for the whole provider rather than once per model in exposedOf.
+	isPlugin := p.IsPlugin()
+	isVertex := p.IsVertex()
+	isBedrock := p.IsBedrock()
+	isOpenCode := p.IsOpenCode()
+	isCopilot := p.ID == "copilot"
+	dashScope := p.Chat != "" && p.DashScope()
+	var modelAPIs map[string]string
+	if len(speaks) >= 2 && !isVertex && len(p.modelAPIs) == 0 {
+		modelAPIs = heldSettings().ModelAPIs
+	}
+	hasAPIOverride := len(speaks) >= 2 && !isVertex && (len(p.modelAPIs) > 0 || len(modelAPIs) > 0)
+	var byID map[string][]catalog.Model
+	var fams *relayFamilies
+	var modelIDs localIDs
+	hasLiveAPIs := false
+	if !isPlugin && p.lists() {
+		byID = catalog.LiveByIDs(p.ID)
+		for _, ms := range byID {
+			for _, m := range ms {
+				if len(m.APIs) > 0 {
+					hasLiveAPIs = true
+					break
+				}
+			}
+			if hasLiveAPIs {
+				break
+			}
+		}
+		if hasLiveAPIs && p.foldsEfforts() {
+			if fams = p.relayFamilies(); fams != nil {
+				modelIDs = modelIDsOf(p.ID)
+			}
+		}
+	}
+	if !hasAPIOverride && !isPlugin && !hasLiveAPIs && !dashScope && !isCopilot && !isVertex && !isBedrock && !isOpenCode {
+		return func(string) bool { return false }
+	}
+	prefix := p.ID + "/"
+	speaksAny := func(apis []Protocol) bool {
 		return len(apis) > 0 && !slices.ContainsFunc(speaks, func(s Protocol) bool { return slices.Contains(apis, s) })
+	}
+	return func(model string) bool {
+		if hasAPIOverride {
+			var proto Protocol
+			if len(p.modelAPIs) > 0 {
+				proto = p.modelAPIs[model]
+			} else {
+				proto = Protocol(modelAPIs[prefix+model])
+			}
+			if proto != "" {
+				if resolved, ok := p.modelAPIAmong(len(speaks), proto); ok {
+					return !slices.Contains(speaks, resolved)
+				}
+			}
+		}
+		if isPlugin {
+			return speaksAny(p.pluginAPIs(model))
+		}
+		if hasLiveAPIs {
+			own := p.OwnModelID(model)
+			ms := byID[own]
+			if len(ms) == 0 && own == model && fams != nil {
+				if f := fams.by[model]; f != nil && !f.bare && familyFolds(f, modelIDs) {
+					ms = byID[f.def()]
+				}
+			}
+			for _, m := range ms {
+				if len(m.APIs) > 0 {
+					for _, a := range m.APIs {
+						if slices.Contains(speaks, Protocol(a)) {
+							return false
+						}
+					}
+					return true
+				}
+			}
+		}
+		if dashScope && strings.Contains(model, "/") {
+			return !slices.Contains(speaks, Chat)
+		}
+		if isCopilot {
+			if apis := copilotSeenAPIs(model); len(apis) > 0 {
+				return speaksAny(apis)
+			}
+		}
+		if isVertex {
+			if VertexPartner(model) {
+				return !slices.Contains(speaks, Chat)
+			}
+			if VertexClaude(model) {
+				return !slices.Contains(speaks, Anthropic)
+			}
+			return !slices.Contains(speaks, Gemini)
+		}
+		if isBedrock {
+			if bedrockClaude(model) {
+				return !slices.Contains(speaks, Anthropic)
+			}
+			if bedrockGPT(model) && p.Responses != "" {
+				return !slices.Contains(speaks, Responses) && !slices.Contains(speaks, Chat)
+			}
+			return !slices.Contains(speaks, Chat)
+		}
+		if isOpenCode {
+			cats := p.openCodeCatalogs()
+			if p.ZenFreeOnGo(model) {
+				cats = []string{"opencode"}
+			}
+			for _, c := range cats {
+				if a := catalog.APIOf(c, model); a != "" {
+					return !slices.Contains(speaks, Protocol(a))
+				}
+			}
+		}
+		return false
 	}
 }
 
@@ -2508,7 +2622,7 @@ func (p Provider) Efforts(model string) []string {
 	if all := p.Known(model); len(all) > 0 {
 		return all
 	}
-	return effortsKept(nil, settings.Shared().ModelEfforts[p.ID+"/"+model])
+	return effortsKept(nil, heldSettings().ModelEfforts[p.ID+"/"+model])
 }
 
 // Thinks reports whether the model reasons: it has levels, its list says
@@ -3808,9 +3922,11 @@ func (p Provider) PriceAtFree(s settings.Settings, model string, at time.Time, f
 }
 
 // tariffOf is a price without a rate window's rate: what the user set
-// for the model as they set it, else the provider's list price, else its
-// maker's, each at the price rate. Either is doubled in the peak hours of
-// a vendor that bills by the hour (PeakOf).
+// for the model as they set it, else, for a key of a new-api relay whose
+// prices were read, the relay's own price at the key's group and top-up
+// rate (relayPriced), else the provider's list price, else its maker's,
+// each at the price rate. Either of those two is doubled in the peak
+// hours of a vendor that bills by the hour (PeakOf).
 func tariffOf(s settings.Settings, p Provider, known bool, model string) (catalog.Price, bool) {
 	id := p.ID
 	if pr, ok := userPrice(s, p, model); ok {
@@ -3851,6 +3967,15 @@ func tariffOf(s settings.Settings, p Provider, known bool, model string) (catalo
 			pr = withoutOneHour(pr)
 		}
 		return pr, ok
+	}
+	if p.relayPriced {
+		// a new-api relay's own price for the model, read from it, times
+		// the key's group ratio and top-up rate: what the relay bills,
+		// which its list's or maker's price times a rate is not (cheez_ai
+		// on X)
+		if pr, ok := relayPriceOf(p.ID, model); ok {
+			return pr.Times(p.relayRate), true
+		}
 	}
 	pr, ok := p.ListPrice(model)
 	if !ok {
@@ -4228,6 +4353,14 @@ func grokBuildBase(l string) (string, bool) {
 // 2026-12-18, $1.50 in, $7.50 out, $0.075 cached, as Gemini 4 Hydrogen).
 var agyGeminiNames = map[string]string{
 	"gemini-4-helium": "gemini-helium",
+}
+
+// AntigravityGeminiName is the Gemini API's id of the Gemini model id is
+// Antigravity's name of (gemini-4-helium is gemini-helium), and whether it
+// is one: usage reads a reply naming one for a request of the other as the
+// model asked for, not another swapped in (NT51014991 on X, 12-21).
+func AntigravityGeminiName(id string) (string, bool) {
+	return agyGeminiName(strings.ToLower(strings.TrimSpace(id)))
 }
 
 // agyGeminiName is the Gemini API's id of the Gemini model the
@@ -4818,7 +4951,7 @@ func heldOffEntries() []Entry {
 // entriesOf is the catalog of the providers of, less the models off reports.
 func entriesOf(of func(Provider) bool, off func(pid, model string) bool) []Entry {
 	var out []Entry
-	s := settings.Shared()
+	s := heldSettings()
 	gone := retiredNow() // its vendor said it is retired (retired.go)
 	for _, p := range All() {
 		if !of(p) || p.DecideOnly() { // a dedicated decision API only routes
@@ -5283,7 +5416,7 @@ func ListedWindow(m catalog.Model) int {
 // is the user's word on it, larger or not. The catalog's entries and the
 // Providers page's model lists both read it, so the page shows the window
 // agents are told.
-func (p Provider) WindowOf(m catalog.Model) int { return p.windowIn(m, settings.Shared()) }
+func (p Provider) WindowOf(m catalog.Model) int { return p.windowIn(m, heldSettings()) }
 
 // WindowIn is WindowOf with the settings s already read.
 func (p Provider) WindowIn(m catalog.Model, s settings.Settings) int { return p.windowIn(m, s) }

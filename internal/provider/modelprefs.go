@@ -361,6 +361,9 @@ func setModelReasonless(ref string, on bool) (bool, error) {
 // Reasonless reports whether the user said pid's model takes no reasoning
 // ask (SetModelReasonless).
 func Reasonless(pid, model string) bool {
+	if s := heldSettingsRef(); s != nil {
+		return s.ModelReasonless[pid+"/"+model]
+	}
 	return heldSettings().ModelReasonless[pid+"/"+model]
 }
 
@@ -588,7 +591,12 @@ func (p Provider) apiSet(model string) (Protocol, bool) {
 	if proto, ok := p.modelAPIs[model]; ok {
 		return proto, proto != ""
 	}
-	proto := Protocol(heldSettings().ModelAPIs[p.ID+"/"+model])
+	var proto Protocol
+	if s := heldSettingsRef(); s != nil {
+		proto = Protocol(s.ModelAPIs[p.ID+"/"+model])
+	} else {
+		proto = Protocol(heldSettings().ModelAPIs[p.ID+"/"+model])
+	}
 	return proto, proto != ""
 }
 
@@ -878,7 +886,7 @@ func setModelSame(ref, same string) (bool, error) {
 // (StudyingPython on X). It is in KeyRatesKey, as the request index's own
 // files are what its disk cache is named by (rowSource).
 func priceLinksKey() string {
-	same := settings.Shared().ModelSameAs
+	same := heldSettings().ModelSameAs
 	if len(same) == 0 {
 		return ""
 	}
@@ -928,7 +936,7 @@ func SetPriceLike(model, like string) error {
 
 // ImageOverride is the user's answer for whether pid's model takes images.
 func ImageOverride(pid, model string) (bool, bool) {
-	return ImageOverrideIn(settings.Shared(), pid, model)
+	return ImageOverrideIn(heldSettings(), pid, model)
 }
 
 // ImageOverrideIn is ImageOverride from settings s already read: a list of

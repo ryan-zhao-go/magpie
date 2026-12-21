@@ -20,6 +20,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexcat"
+	"github.com/yetone/magpie/internal/lazy"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
@@ -724,11 +725,7 @@ func codexFetchSaved(ctx context.Context) {
 // but is not that provider's.
 func CodexListed() []catalog.Model {
 	shown, _ := CatalogFor("codex")
-	find := GroupFinder()
-	return codexListed(shown, func(id string) []Member {
-		_, ms, _ := find(id)
-		return ms
-	}, false)
+	return codexListed(shown, GroupFinder(), false)
 }
 
 // CodexListedBeside is CodexListed for a Codex whose sign-in's list, from
@@ -741,11 +738,7 @@ func CodexListed() []catalog.Model {
 // (codexPoolModels) and routing sends them to that account.
 func CodexListedBeside(backend map[string]bool) []catalog.Model {
 	shown, _ := CatalogFor("codex")
-	find := GroupFinder()
-	return codexListedIf(shown, func(id string) []Member {
-		_, ms, _ := find(id)
-		return ms
-	}, func(e Entry) bool { return !CodexOwn(e) || !backend[e.Model] })
+	return codexListedIf(shown, GroupFinder(), func(e Entry) bool { return !CodexOwn(e) || !backend[e.Model] })
 }
 
 // CodexCatalog is shown as a Codex that names magpie its model_provider is
@@ -753,11 +746,7 @@ func CodexListedBeside(backend map[string]bool) []catalog.Model {
 // account's own among them, since that Codex reaches them through magpie's
 // /v1 by magpie's id, not through the ChatGPT backend's list.
 func CodexCatalog(shown []Entry) []catalog.Model {
-	find := GroupFinder()
-	return codexListed(shown, func(id string) []Member {
-		_, ms, _ := find(id)
-		return ms
-	}, true)
+	return codexListed(shown, GroupFinder(), true)
 }
 
 // CodexNativeHidden is the ChatGPT account's own model slugs the user took
@@ -1114,22 +1103,28 @@ func codexWindowsTag() []catalog.Model {
 // it, so Codex offers /fast there too; the tier goes out only to that
 // account (buildResponses). own keeps a ChatGPT account's own models in,
 // which a signed-in Codex has from the backend already.
-func codexListed(shown []Entry, members func(id string) []Member, own bool) []catalog.Model {
-	return codexListedIf(shown, members, func(e Entry) bool { return own || !CodexOwn(e) })
+func codexListed(shown []Entry, find func(id string) (Group, []Member, bool), own bool) []catalog.Model {
+	return codexListedIf(shown, find, func(e Entry) bool { return own || !CodexOwn(e) })
 }
 
 // codexListedIf is codexListed for the entries of shown listed says.
-func codexListedIf(shown []Entry, members func(id string) []Member, listed func(Entry) bool) []catalog.Model {
+func codexListedIf(shown []Entry, find func(id string) (Group, []Member, bool), listed func(Entry) bool) []catalog.Model {
 	var ms []catalog.Model
 	// named among all shown: the account's own, which the backend lists,
 	// are in Codex's picker beside these
 	labels := LabelsFor("codex", shown)
 	seen := described()
 	s := settings.Load().ForAgent("codex")
-	find := func(id string) (Group, []Member, bool) { return Group{}, members(id), true }
+	if find == nil {
+		find = func(string) (Group, []Member, bool) { return Group{}, nil, false }
+	}
+	members := func(id string) []Member {
+		_, ms, _ := find(id)
+		return ms
+	}
 	apart := codexApart(shown, labels, listed)
 	// read once a list, and only where a model may need it (UltraOn)
-	ultra := sync.OnceValue(UltraModels)
+	ultra := lazy.Value(UltraModels)
 	for i, e := range shown {
 		if !listed(e) {
 			continue
@@ -1246,7 +1241,7 @@ func codexApart(shown []Entry, labels []string, listed func(Entry) bool) []strin
 // the /v1/models another magpie that has this one as its provider reads
 // them from (RemoteTiers, #1234).
 func CodexTiers(m *catalog.Model, e Entry, members func(id string) []Member) {
-	CodexTiersWith(m, e, members, sync.OnceValue(UltraModels))
+	CodexTiersWith(m, e, members, lazy.Value(UltraModels))
 }
 
 // CodexTiersWith is CodexTiers with UltraModels read through ultra, once
@@ -1328,11 +1323,12 @@ func CodexSeals(m *catalog.Model, e Entry, members func(id string) []Member) {
 }
 
 // CodexMaySeal says p is a no-sign-in Responses relay that can seal a
-// Codex lead's subagent task. OpenCode Go speaks Responses too, but its
-// gateway serves other vendors' models and does not use ChatGPT's task
-// encryption.
+// Codex lead's subagent task, or a plugin's provider whose config hook
+// says its upstream seals them (PluginSeals, #10456). OpenCode Go speaks
+// Responses too, but its gateway serves other vendors' models and does
+// not use ChatGPT's task encryption.
 func CodexMaySeal(p Provider) bool {
-	return p.Account == nil && p.ID != "" && p.Base(Responses) != "" && p.Preset != "opencode-go" && !p.atOpenCodeGo()
+	return (p.Account == nil || p.PluginSeals()) && p.ID != "" && p.Base(Responses) != "" && p.Preset != "opencode-go" && !p.atOpenCodeGo()
 }
 
 // codexFastTier is Fast's service tier as Codex sends it.

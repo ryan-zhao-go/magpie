@@ -709,7 +709,7 @@ body.side-nav #nav .nav-gl-fold:active { transform: none; }
   .navlamp body.side-nav :is(#nav button[data-view], #prefs) > span { --lo: var(--fg-2); }
   .navlamp .side-gw:hover { color: var(--muted); }
   .side-gw > span { --lo: var(--muted); }
-  :is(.nav-s, #nav button, #prefs, .side-gw) > span.lit {
+  :is(.nav-s:not(.cur), #nav button:not(.on), #prefs:not(.on), .side-gw) > span.lit {
     --hi: var(--fg);
     --hot: color-mix(in oklab, var(--hi) calc(var(--si) * 100%), var(--lo, var(--ctl-fg)));
     --far: color-mix(in oklab, var(--fg) calc(var(--si) * 15%), var(--lo, var(--ctl-fg)));
@@ -719,7 +719,7 @@ body.side-nav #nav .nav-gl-fold:active { transform: none; }
   /* the row's icon takes the light too, from its own ink: as bright as the
      word would be at its middle (--iw, navlamp.js), and with no lag of its
      own, since the light already moves */
-  :is(.nav-s, #nav button, #prefs) > :is(svg, .nav-ic, .nav-s-ic).lit {
+  :is(.nav-s:not(.cur), #nav button:not(.on), #prefs:not(.on)) > :is(svg, .nav-ic, .nav-s-ic).lit {
     --lo: var(--muted);
     --hi: var(--fg);
     --hot: color-mix(in oklab, var(--hi) calc(var(--si) * 100%), var(--lo));
@@ -728,7 +728,7 @@ body.side-nav #nav .nav-gl-fold:active { transform: none; }
     transition: none;
   }
 }
-@supports (color: oklch(from red round(l) c h)) { :is(.nav-s, #nav button, #prefs, .side-gw) > span.lit, :is(.nav-s, #nav button, #prefs) > :is(svg, .nav-ic, .nav-s-ic).lit { --hi: oklch(from var(--fg) round(l) 0 h); } }
+@supports (color: oklch(from red round(l) c h)) { :is(.nav-s:not(.cur), #nav button:not(.on), #prefs:not(.on), .side-gw) > span.lit, :is(.nav-s:not(.cur), #nav button:not(.on), #prefs:not(.on)) > :is(svg, .nav-ic, .nav-s-ic).lit { --hi: oklch(from var(--fg) round(l) 0 h); } }
 /* a row pressed darkens, as a Mac sidebar's does: it never shrinks the way a
    button does (.seg button:active, .icon:active below) */
 body.side-nav #side button:active { transform: none; }
@@ -745,14 +745,14 @@ body.side-nav :is(#nav button[data-view], #prefs, .side-gw):active:not(.on) { ba
    the tools still drags the window. A page moving in only fades: a moving
    ancestor would carry the pinned tools off the bar while it moves */
 body.side-nav .view { animation-name: fade-in; }
-body.side-nav :is(#view-library .lib-head, #view-plugins .pm-head, #view-settings .set-head) {
+body.side-nav :is(#view-library .lib-head, #view-plugins .pm-head, #view-settings .set-head, #view-agents > .ag-head) {
   position: fixed; z-index: 11; top: 0; left: var(--tools-l, 50%); right: var(--tools-r, 64px);
   height: var(--top-h, 46px); min-height: 0; margin: 0; padding: 0;
   display: flex; flex-wrap: nowrap; align-items: center; justify-content: flex-end; gap: 10px;
   pointer-events: none; --wails-draggable: drag;
 }
-body.side-nav.mac :is(#view-library .lib-head, #view-plugins .pm-head, #view-settings .set-head) { padding-top: calc(2px / var(--zoom, 1)); }
-body.side-nav :is(#view-library .lib-head, #view-plugins .pm-head, #view-settings .set-head) > * { pointer-events: auto; --wails-draggable: no-drag; min-width: 0; }
+body.side-nav.mac :is(#view-library .lib-head, #view-plugins .pm-head, #view-settings .set-head, #view-agents > .ag-head) { padding-top: calc(2px / var(--zoom, 1)); }
+body.side-nav :is(#view-library .lib-head, #view-plugins .pm-head, #view-settings .set-head, #view-agents > .ag-head) > * { pointer-events: auto; --wails-draggable: no-drag; min-width: 0; }
 body.side-nav :is(#view-library .lib-head, #view-plugins .pm-head)::before { display: none; }
 body.side-nav :is(#view-library .lib-headacts) { flex-wrap: nowrap; }
 /* a narrow window (#2625): the buttons keep their size and the fields
@@ -784,7 +784,7 @@ body.side-nav .crumb { display: flex; align-items: baseline; gap: 7px; min-width
    away however far the page is scrolled */
 .crumb > .crumb-up { padding: 0; color: var(--muted); cursor: pointer; transition: color .15s ease; --wails-draggable: no-drag; }
 @media (hover: hover) and (pointer: fine) { .crumb > .crumb-up:hover { color: var(--fg); } }
-body.side-nav :is(#usageTab, #view-library .lib-tabs, #view-plugins .lib-tabs, #setTabs, #view-agents > .ra-head) { display: none !important; }
+body.side-nav :is(#usageTab, #view-library .lib-tabs, #view-plugins .lib-tabs, #setTabs, #view-agents .ra-head) { display: none !important; }
 /* the sidebar's button (app.js toggleSideNav), in the title bar where a Mac
    app has it: the drawing's left pane filled while the sidebar shows */
 .side-toggle { flex: none; }
@@ -1270,7 +1270,7 @@ body.window .field.solo { grid-column: auto; }
    (the owner, 11-10), so it is rounded as the list is inside its border */
 .row.pref.flash { border-radius: 11px; }
 body.panel .row.pref.flash { border-radius: 10px; }
-@keyframes flash { 0%, 35% { box-shadow: inset 0 0 0 1px var(--green); background: var(--green-soft); } 100% {} }
+@keyframes flash { 0%, 35% { box-shadow: inset 0 0 0 1px var(--green); background: var(--lit-bg, var(--green-soft)); } 100% {} }
 
 /* ---- usage ---------------------------------------------------------------- */
 .usage-head { display: flex; align-items: center; gap: 10px; height: 34px; margin: 4px 0 6px; flex: none; }
@@ -1295,7 +1295,7 @@ body.panel .row.pref.flash { border-radius: 10px; }
 .qt th, .qt td { padding: 8px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
 .qt tbody tr:last-child td { border-bottom: 0; }
 .qt th { padding-block: 4px; font-size: 10.5px; font-weight: calc(500 + var(--ui-shift, 0)); color: var(--muted); white-space: nowrap; }
-.qt .qt-sub { position: sticky; left: 0; z-index: 1; min-width: 118px; background: var(--card); }
+.qt .qt-sub { position: sticky; left: 0; z-index: 1; min-width: 118px; background: var(--qt-sub-bg, var(--card)); }
 /* a window's bar is one length in every column (chen on Discord: each
    filled its column, and a wide 1 day column drew a longer bar than 7 days) */
 .qt .qt-w { min-width: 116px; width: 15%; }
@@ -1728,10 +1728,13 @@ body.masked :hover > .acct-eye, body.masked .pq-card:hover .acct-eye, body.maske
 .usage-head.tight .usage-refresh .sess-pick { padding: 0 7px; }
 .usage-head.tight .usage-refresh .sess-pick svg { display: none; }
 .usage-head.tight .range-opt:not(.on) > span { display: none; }
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; flex: none; }
+/* one --card ground and hairline dividers via clipped shadows, not a
+   var(--line) slab behind the cells, so a background image shows through
+   the KPI strip like the cards around it (chen on Discord) */
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; flex: none; }
 .stats.empty { display: block; background: var(--card); }
 .stats .none { padding: 18px 16px; color: var(--muted); text-align: center; line-height: 1.5; }
-.kpi { background: var(--card); padding: 12px 14px 11px; display: flex; flex-direction: column; min-width: 0; }
+.kpi { padding: 12px 14px 11px; display: flex; flex-direction: column; min-width: 0; box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line); }
 .kpi b { font-size: 20px; font-weight: calc(600 + var(--ui-shift, 0)); letter-spacing: -.01em; font-variant-numeric: tabular-nums; line-height: 1.15; white-space: nowrap; overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; }
 .kpi b .u { font-style: normal; font-size: 13px; font-weight: calc(500 + var(--ui-shift, 0)); letter-spacing: 0; color: var(--muted); margin: 0 3px 0 2px; }
 .kpi b .u:last-child { margin-right: 0; }
@@ -2944,10 +2947,36 @@ body.panel .foot { min-height: 0; padding: 5px 8px 7px 14px; border-top: 1px sol
 .remote-agents { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; flex: none; min-width: 0; }
 /* the Agents page's tabs (remoteagents.js agentTabs): This computer's list,
    or Other computers' */
-#view-agents > .ra-head { display: flex; flex: none; margin: 0 0 10px; min-width: 0; }
-#view-agents.ra-others > :not(.ra-head, .remote-agents, .view-room),
+#view-agents .ra-head { display: flex; flex: none; min-width: 0; }
+#view-agents.ra-others > :not(.ag-head, .remote-agents, .view-room),
+#view-agents.ra-others .ag-q,
 #view-agents:not(.ra-others) > .remote-agents { display: none !important; }
 #view-agents > .remote-agents { margin-top: 0; }
+/* the page's head (#agHead): the tabs, and the search at its end once the
+   list is long (app.js agentsBox); beside the sidebar the tabs are the
+   sidebar's and the search is in the title bar, as Settings' is. With the
+   tabs across the top it stays at the top as the list scrolls, on the
+   frosted strip Settings' head has, a hairline once something is under */
+#view-agents > .ag-head { gap: 8px; height: auto; min-height: 26px; margin: 0 0 10px; flex: none; min-width: 0; }
+#view-agents .ag-q { flex: 0 1 200px; margin-left: auto; min-width: 120px; }
+body:not(.side-nav) #view-agents > .ag-head { position: sticky; top: 0; z-index: 5; }
+body.window:not(.side-nav) #view-agents > .ag-head { top: -2px; }
+body:not(.side-nav) #view-agents > .ag-head::before {
+  content: ""; position: absolute; z-index: -1; pointer-events: none;
+  top: -6px; bottom: -6px; left: -13px; right: -6px; border-radius: 0 0 13px 13px;
+  background: var(--frost, color-mix(in srgb, var(--bg) 92%, transparent));
+  -webkit-backdrop-filter: saturate(1.6) blur(16px); backdrop-filter: saturate(1.6) blur(16px);
+  box-shadow: 0 1px 0 transparent; opacity: 0; transition: opacity .18s var(--ease-out), box-shadow .18s var(--ease);
+}
+body:not(.side-nav) #view-agents > .ag-head.stuck::before { opacity: 1; box-shadow: 0 1px 0 var(--line-2); }
+@supports not (color: color-mix(in srgb, red 50%, blue)) { body:not(.side-nav) #view-agents > .ag-head::before { background: var(--bg); } }
+/* a row brought into view, or reached with Tab, stops under the held head */
+body:not(.side-nav) #view-agents > #agents * { scroll-margin-top: calc(var(--head-h, 0px) + 12px); }
+#view-agents .ag-none { margin: 18px 2px; }
+#view-agents > #agents.ag-finding:empty { display: none; }
+/* narrow: the search takes a line of its own under the tabs */
+#view-agents > .ag-head { flex-wrap: wrap; row-gap: 8px; }
+@media (max-width: 560px) { body:not(.side-nav) #view-agents .ag-q { flex: 1 1 100%; margin-left: 0; } }
 .remote-agents > .usage-note, .ra-device > .usage-note { margin: 0; }
 /* its head, each device's name and Profiles' after it start on one line,
    the one every section's head over its card keeps (Guanran928 on X: the
@@ -3050,7 +3079,7 @@ body.window .profiles.detailed > #save { margin-top: 4px; }
    (yogurt36 on Discord). A line said there floats as the pill does, over
    the page's foot, and goes with it. The panel's footer is as it was. */
 body.window footer.foot { position: fixed; left: 0; bottom: 0; width: 0; height: 0; min-height: 0; padding: 0; overflow: visible; z-index: 21; }
-body.window .foot .status:not(:empty):not(.lift) { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); max-width: calc(100vw - 32px); font-size: 12.5px; line-height: 16px; font-weight: calc(500 + var(--ui-shift, 0)); padding: 3px 10px; border-radius: 11px; background: color-mix(in srgb, currentColor 16%, var(--card)); box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent), 0 6px 20px rgba(0, 0, 0, .28); animation: fade-in .2s var(--ease); }
+body.window .foot .status:not(:empty):not(.lift) { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); max-width: calc(100vw - 32px); font-size: 12.5px; line-height: 16px; font-weight: calc(500 + var(--ui-shift, 0)); padding: 3px 10px; border-radius: 11px; background: color-mix(in srgb, currentColor 16%, var(--card)); box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent), 0 6px 20px rgba(0, 0, 0, .28); animation: fade-in .2s var(--ease-out); }
 /* a passing note over the page's foot takes no clicks, as a toast: a press
    on the row under it (the Plugins page's Install at the window's foot)
    lands on the row. An error or warning stays selectable, to be copied. */
@@ -3064,7 +3093,7 @@ body.window .foot .status:not(.err):not(.warn) { pointer-events: none; }
    it fits the footer's 22px, so its coming doesn't make the page above
    it shorter and move it */
 .status.ok, .status.err, .status.warn { font-size: 12.5px; line-height: 16px; font-weight: calc(500 + var(--ui-shift, 0)); padding: 3px 10px; border-radius: 999px; background: color-mix(in srgb, currentColor 16%, var(--bg)); box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent); }
-.status.lift { position: fixed; z-index: 21; font-size: 12.5px; font-weight: calc(500 + var(--ui-shift, 0)); padding: 3px 10px; border-radius: 11px; background: color-mix(in srgb, currentColor 16%, var(--card)); left: 50%; bottom: 18px; transform: translateX(-50%); max-width: calc(100vw - 32px); box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent), 0 6px 20px rgba(0, 0, 0, .28); animation: fade-in .2s var(--ease); }
+.status.lift { position: fixed; z-index: 21; font-size: 12.5px; font-weight: calc(500 + var(--ui-shift, 0)); padding: 3px 10px; border-radius: 11px; background: color-mix(in srgb, currentColor 16%, var(--card)); left: 50%; bottom: 18px; transform: translateX(-50%); max-width: calc(100vw - 32px); box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent), 0 6px 20px rgba(0, 0, 0, .28); animation: fade-in .2s var(--ease-out); }
 /* Scroll to top / Scroll to bottom (scrollends.js, #1090): a quiet capsule at
    the open page's lower right, in when the page is a screen down */
 .view-ends { position: fixed; z-index: 9; right: 16px; bottom: 16px; display: flex; flex-direction: column; align-items: center; padding: 2px; border-radius: 9px; background: var(--pop-bg); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px); box-shadow: 0 4px 14px rgba(20, 22, 30, .12), 0 0 0 .5px var(--line-2); opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(4px); transition: opacity .18s var(--ease), transform .18s var(--ease), visibility 0s .18s; }
@@ -3531,8 +3560,8 @@ body.window #view-providers .pv-sel { top: calc(var(--head-h, 0px) + var(--find-
 .call .st { color: var(--green); font-variant-numeric: tabular-nums; overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; max-width: 55%; }
 .call-item.bad .st { color: var(--red); }
 .call-item.gone .st { color: var(--muted); }
-.call-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1px; border-top: 1px solid var(--line-2); background: var(--line-2); }
-.call-body { min-width: 0; background: var(--card); }
+.call-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-top: 1px solid var(--line-2); background: var(--card); overflow: hidden; }
+.call-body { min-width: 0; box-shadow: -1px 0 0 var(--line-2), 0 -1px 0 var(--line-2); }
 .call-body-head { height: 29px; padding: 0 8px 0 10px; display: flex; align-items: center; gap: 7px; color: var(--muted); }
 .call-body-label { font-size: 10.5px; font-weight: calc(600 + var(--ui-shift, 0)); letter-spacing: .015em; }
 .call-body-truncated { font-size: 9.5px; color: var(--amber); }
@@ -3867,6 +3896,10 @@ body.panel .row.provider.pv-added::before { border-radius: 10px; }
 .acc .key-value-in, .acc .key-name-in { width: 0; flex: 1 1 56px; min-width: 56px; max-width: 170px; }
 .acc .plan.mono { font-family: var(--code-font, var(--code)); font-size: 10.5px; }
 :where(html[data-fonts]) .acc .plan.mono { font-style: var(--code-style, inherit); font-weight: var(--code-weight, inherit); font-stretch: var(--code-stretch, 100%); }
+/* under Hide accounts, a blurred key sits directly on the row like a
+   masked account on Providers, without an opaque pill box behind the
+   blur over a wallpaper (chen on Discord) */
+body.masked .acc .plan.mono { background: transparent; padding-inline: 4px; }
 .acc.adding { display: grid; gap: 8px; padding: 10px 10px 8px 11px; background: var(--card-2); }
 .acc.adding .kf { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 6px; }
 /* Show/Hide sits in the key's field, so the field keeps its width */
@@ -4112,6 +4145,10 @@ body.panel .row.provider.pv-added::before { border-radius: 10px; }
 #gatewayKeys .klf-acct { grid-column: span 2; }
 #gatewayKeys .klf-acct[hidden] { display: none; }
 #gatewayKeys .klf-models { grid-column: 1 / -1; }
+/* a month of its own (OoopsHh on X): its day, time and zone, a row of
+   their own under the caps */
+#gatewayKeys .klf-renew { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 0.6fr) minmax(0, 0.8fr) minmax(0, 1.6fr); gap: 6px; min-width: 0; }
+#gatewayKeys .klf-renew[hidden] { display: none; }
 #gatewayKeys .klf .klf-pick > span { min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
 .editor .headers.aliases .pair .alias-pick { flex: 6; max-width: none; min-width: 0; height: 27px; }
 .editor .headers.aliases .pair .alias-pick > span { flex: 1; text-align: start; }
@@ -4184,11 +4221,27 @@ body.panel .row.provider.pv-added::before { border-radius: 10px; }
 .color-pop .cp-hex { display: flex; align-items: center; gap: 8px; padding: 0 8px; height: 30px; border-radius: 7px; background: var(--card-2); box-shadow: inset 0 0 0 1px var(--line); }
 .color-pop .cp-hex.bad { box-shadow: inset 0 0 0 1px var(--red); }
 .color-pop .cp-hex input { height: 28px; font: var(--code-style, normal) var(--code-weight, 400) 12px var(--code-font, var(--code)); font-stretch: var(--code-stretch, 100%); text-transform: lowercase; }
-.wall-pick { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+#wallpaperRow { flex-wrap: wrap; row-gap: 8px; }
+#wallpaperRow .who { min-width: 0; }
+#wallpaperRow .wall-dir { overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
+.wall-pick { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; max-width: 100%; }
 /* how much of the picture shows (wallShow), at rest under Increase contrast */
-.wall-pick .wall-show { width: 92px; flex: none; }
+.wall-pick .wall-show { width: 138px; max-width: 100%; flex: none; }
 .wall-pick .wall-show[aria-disabled] { opacity: .45; cursor: default; }
-.wall-pick .wall-thumb { width: 40px; height: 26px; border-radius: 5px; object-fit: cover; box-shadow: inset 0 0 0 1px var(--line), 0 0 0 .5px var(--line); }
+/* percentage readout shown to the left of the slider only while dragging (chen on Discord) */
+.wall-pick .wall-show .wall-show-pct { display: none; position: absolute; right: calc(100% + 8px); top: 50%; transform: translateY(-50%); font-size: 12px; font-variant-numeric: tabular-nums; line-height: 1; color: var(--muted); white-space: nowrap; pointer-events: none; user-select: none; }
+.wall-pick .wall-show.drag .wall-show-pct { display: block; }
+.wall-pick .wall-show.drag.pct-above .wall-show-pct { right: auto; left: 0; top: auto; bottom: calc(100% + 4px); transform: none; }
+.wall-pick .wall-thumb-wrap { position: relative; display: inline-flex; width: 40px; height: 26px; border-radius: 5px; overflow: hidden; flex: none; cursor: default; box-shadow: inset 0 0 0 1px var(--line), 0 0 0 .5px var(--line); transition: transform .12s var(--ease-out), box-shadow .15s ease; }
+.wall-pick .wall-thumb-wrap:hover { box-shadow: 0 0 0 1.5px var(--accent); }
+.wall-pick .wall-thumb-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wall-pick .wall-thumb-wrap:active { transform: scale(.96); }
+.wall-pick .wall-thumb { display: block; width: 100%; height: 100%; object-fit: cover; }
+.wall-pick .wall-thumb-wrap.off .wall-thumb { opacity: .48; filter: saturate(.45); }
+.wall-pick .wall-thumb-x { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.wall-pick .wall-thumb-x path { fill: none; stroke-linecap: round; }
+.wall-pick .wall-thumb-x .halo { stroke: rgba(0, 0, 0, .55); stroke-width: 4; }
+.wall-pick .wall-thumb-x .mark { stroke: #facc15; stroke-width: 2.2; }
 .pop.proto-menu { width: 262px; max-height: min(360px, 70vh); overflow-y: auto; overscroll-behavior: contain; padding: 4px; border: 1px solid var(--line); display: grid; gap: 1px; }
 .proto-menu .pm-head { padding: 6px 8px 5px; font-size: 11px; color: var(--muted); }
 /* the test's account menu: its accounts shown from its head, where one
@@ -4423,6 +4476,7 @@ body.panel .row.provider.pv-added::before { border-radius: 10px; }
 .badge.risk.open { color: var(--fg-2); }
 .badge.risk:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .pop.risk-note { width: auto; max-width: min(320px, calc(100vw - 16px)); max-height: none; display: block; padding: 9px 12px; border: 1px solid var(--line); font-size: 12px; line-height: 1.5; color: var(--fg); white-space: normal; text-transform: none; letter-spacing: normal; }
+.pop.risk-note .risk-lead { color: var(--amber); font-weight: calc(700 + var(--ui-shift, 0)); }
 .badge.risk::before { content: ""; display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--amber); margin-right: 4px; vertical-align: 1px; }
 .row.pref .name .badge.risk { margin-left: 6px; vertical-align: 1px; }
 /* a vendor's status page says its API is affected (#971): a button, its
@@ -4521,7 +4575,7 @@ body.panel .row.provider.pv-added::before { border-radius: 10px; }
 #gwModels[hidden] + #gwMedia > .gw-kind:first-child { margin-top: 2px; }
 #view-gateway .gw-kind .fold { flex: none; }
 #view-gateway .gw-kind .fold:disabled { cursor: default; background: none; }
-#view-gateway .gw-kind .gw-route { min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; font: 11px var(--code); color: var(--muted); user-select: text; -webkit-user-select: text; }
+#view-gateway .gw-kind .gw-route { min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; font: var(--code-style, normal) var(--code-weight, 400) 11px var(--code-font, var(--code)); font-stretch: var(--code-stretch, 100%); color: var(--muted); user-select: text; -webkit-user-select: text; }
 #view-gateway .gw-kind .copy { flex: none; opacity: 0; }
 #view-gateway .gw-kind:hover .copy, #view-gateway .gw-kind .copy:focus-visible, #view-gateway .gw-kind .copy.done { opacity: 1; }
 @media (hover: none) { #view-gateway .gw-kind .copy { opacity: 1; } }
@@ -4665,6 +4719,9 @@ body.window :is(#pvHead, #addSheet > .row-head) { top: -2px; }
 .editor .proxy-row .proxy-at:has(> input.proxy-url.off + .proxy-saved[hidden]) { display: none; }
 .editor .proxy-row .proxy-test { flex: none; }
 .editor .proxy-pick .hint.err { color: var(--red); }
+.editor .acct-proxy .proxy-out { font-size: 12px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.editor .acct-proxy .proxy-out[hidden] { display: none; }
+.editor .acct-proxy .proxy-out.err { color: var(--red); }
 .saved-proxy .sub { overflow-wrap: anywhere; }
 .proxy-form { flex-wrap: wrap; }
 .proxy-form .proxy-controls { justify-content: flex-end; flex: 1 1 100%; }
@@ -5322,7 +5379,7 @@ body.web .row.pref.find-row > .who { flex-basis: auto; min-width: 0; }
 .pm-row.find-lit { border-radius: 11px; animation: pm-lit 2.5s ease-out; }
 /* held two seconds before it fades, long enough to find among many rows
    (chen on Discord: 1s was too short); a colour, so reduced motion keeps it */
-@keyframes pm-lit { 0%, 80% { box-shadow: inset 0 0 0 1px var(--green); background: var(--green-soft); } 100% {} }
+@keyframes pm-lit { 0%, 80% { box-shadow: inset 0 0 0 1px var(--green); background: var(--lit-bg, var(--green-soft)); } 100% {} }
 /* the tray panel has Settings' button; the window's header finds */
 body.panel #find { display: none; }
 /* Plugins › Built-in: what the list is over its rows, and a row in use
@@ -5824,8 +5881,10 @@ input.words.remote-key { width: 160px; }
 .chips .chip:active { transform: scale(.96); }
 .status { transition: opacity .2s var(--ease); }
 .status.err, .status.warn { user-select: text; -webkit-user-select: text; cursor: text; }
-/* the status line's way to the rest of what it said (agentnote.js) */
-.status-act { margin-left: 4px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+/* the status line's way to the rest of what it said (agentnote.js), or
+   its Undo (routing's unpinFirst): the window's passing note takes no
+   clicks, this does */
+.status-act { margin-left: 4px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; pointer-events: auto; }
 @media (hover: hover) and (pointer: fine) { .status-act:hover { opacity: .75; } }
 
 /* a change of theme or look shows in every region in the frame that draws
@@ -5849,7 +5908,7 @@ html.theming, html.theming *, html.theming *::before, html.theming *::after { tr
 .action-confirm .bar { display: flex; align-items: center; gap: 10px; margin: 0; }
 /* a page about to open (openKeysPage): its host as the address names it,
    then the whole address, which the reader checks before Open */
-.action-confirm .link-host { display: block; margin: 0 0 6px; color: var(--fg); font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.action-confirm .link-host { display: block; margin: 0 0 6px; color: var(--fg); font-size: 15px; font-weight: calc(600 + var(--ui-shift, 0)); overflow-wrap: anywhere; }
 .action-confirm .link-url { display: block; padding: 8px 10px; border-radius: 8px; background: var(--card-2); color: var(--fg-2); font: var(--code-style, normal) var(--code-weight, 400) 12px/1.5 var(--code-font, var(--code)); font-stretch: var(--code-stretch, 100%); white-space: normal; overflow-wrap: anywhere; word-break: break-all; user-select: all; -webkit-user-select: all; }
 .action-confirm .link-note { display: block; margin: 10px 0 0; color: var(--fg-2); font-size: 13px; }
 @media (pointer: coarse) { .action-confirm button { min-height: 44px; min-width: 44px; } }
@@ -5947,6 +6006,9 @@ body.window.mac .modal-grip { top: calc(-1 * var(--grip-h)); }
 .whatsnew .wn-merged .wn-h { display: flex; align-items: baseline; gap: 6px; margin-top: 14px; }
 .whatsnew .wn-merged .wn-n { font-size: 11px; font-weight: calc(500 + var(--ui-shift, 0)); color: var(--muted); font-variant-numeric: tabular-nums; }
 .whatsnew .wn-merged li + li { margin-top: 4px; }
+/* an area under a kind (### Routing under ## Features): quieter than the kind, close to it */
+.whatsnew .wn-notes .wn-h.wn-area { margin: 8px 0 2px; font-size: 11.5px; color: var(--muted); }
+.whatsnew .wn-notes .wn-h:not(.wn-area) + .wn-area { margin-top: 4px; }
 .whatsnew .wn-v { margin-left: 8px; font-size: 11px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* the lines about what you don't use, folded under Other changes (closed) */
 .whatsnew .wn-other { margin-top: 14px; }
@@ -5983,7 +6045,7 @@ body.panel .modal { padding: 16px 12px; }
   /* a row lit where a way led (a Plugins row looked for, the row Routing
      leads to) is a colour, not a move: it stays lit as long, or it was
      gone the moment it came (chen on Discord) */
-  .pm-row.find-lit, .rt-found { animation-duration: 2.5s !important; }
+  .pm-row.find-lit, .rt-found, .rt-found .nm code.mdl { animation-duration: 2.5s !important; }
 }
 
 /* A browser on a phone: keep the desktop and tray's layout independent.
@@ -6108,8 +6170,8 @@ body.panel .modal { padding: 16px 12px; }
   body.web .editor .route-pick .opt { max-width: 100%; white-space: normal; overflow-wrap: anywhere; height: auto; min-height: 28px; }
   body.web .editor .proxy-row { flex-wrap: wrap; }
   body.web .editor .proxy-row input.proxy-url { flex-basis: 100%; }
-  /* a provider's Custom address keeps its Test beside it, on a line of their own */
-  body.web .editor .proxy-row .proxy-at:has(> input.proxy-url:not(.off)) { flex-basis: 100%; }
+  /* a Custom address or saved proxy keeps its Test beside it, on a line of their own */
+  body.web .editor .proxy-row .proxy-at:has(> input.proxy-url:not(.off), > .proxy-saved:not([hidden])) { flex-basis: 100%; }
   body.web .editor .proxy-row .proxy-at > input.proxy-url { flex-basis: auto; }
   body.web .editor .bar { flex-wrap: wrap; }
   body.web .pop { max-width: calc(100vw - 16px); max-height: calc(100% - 16px); }
@@ -6848,6 +6910,7 @@ input[type="checkbox"]:disabled { opacity: .45; }
 .ag-manage-count, .ag-manage-state { color: var(--fg-2); font-size: 12px; }
 /* a row is a <label>: .editor label (a form field's, right-aligned) is not this */
 .modal .editor label.ag-manage-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; text-align: left; font-size: 13px; color: var(--fg); cursor: pointer; }
+.modal .editor label.ag-manage-split { margin-top: 6px; border-top: 1px solid var(--line-2); padding-top: 16px; }
 .ag-manage-row > input { flex: none; }
 .ag-manage-row > .ic { width: 22px; height: 22px; flex: none; }
 .ag-manage-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -7019,7 +7082,7 @@ body.linux *, body.linux *::before, body.linux *::after, body.linux ::backdrop {
 .claude-folder-ask .lib-confirm { grid-column: 1 / -1; margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--fg-2); }
 .claude-folder-name { display: flex; align-items: center; gap: 3px; min-width: 0; }
 .claude-folder-name > input { flex: 1; min-width: 0; }
-.claude-folder-name > span { flex: none; font: 12px var(--code-font, var(--code)); color: var(--muted); }
+.claude-folder-name > span { flex: none; font: var(--code-style, normal) var(--code-weight, 400) 12px var(--code-font, var(--code)); font-stretch: var(--code-stretch, 100%); color: var(--muted); }
 
 /* the listings' translation asked for first (abouts.js translateAskLine) */
 .tr-ask { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; margin: 0 0 10px; font-size: 12px; color: var(--muted); }

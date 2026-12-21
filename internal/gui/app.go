@@ -46,6 +46,12 @@ var trayIcon []byte // black glyph, tinted by the macOS menu bar
 //go:embed trayflap/*.png
 var trayFlap embed.FS
 
+// trayLoop is the bird's wingbeat, looped while requests are in flight
+// (traybusy.go; build/icon/gen.go tray-loop).
+//
+//go:embed trayloop/*.png
+var trayLoop embed.FS
+
 // winTrayIcon is the tile for Windows' tray, at each size it asks for
 // (build/icon/gen.go win-ico): filling its square as the icons beside it
 // do, where the Mac's tile with its clear margin looked a size smaller.
@@ -85,6 +91,15 @@ type host struct {
 	// flapping is set while the tray bird plays its flap, so a second
 	// click in it doesn't start another over it
 	flapping atomic.Bool
+	// birdActive is set while the bird is held to show requests in flight
+	// (traybusy.go, under Reduce Motion), birdBeat while it beats, to the
+	// frame shown, which a flap ends on and the menu bar's cards draw;
+	// birdMu orders setting them, busyMu starting and stopping what follows
+	// them (busyStop closed stops it, busyDone closed once it has)
+	birdActive         atomic.Bool
+	birdBeat           atomic.Pointer[[]byte]
+	birdMu, busyMu     sync.Mutex
+	busyStop, busyDone chan struct{}
 
 	panelHeight int          // the panel's, in points
 	panelPage   int          // what its page last asked for, in CSS pixels
@@ -447,6 +462,7 @@ func Run(version string, showMain bool, link string) error {
 	ownPage := handler == nil
 	var gw *gateway.Server
 	if ownPage {
+		rotateWallpaperDir()
 		gw = startBackend()
 		go rewireAgentsOnStart()
 		handler = Handler(h, gw)
@@ -732,6 +748,10 @@ func Run(version string, showMain bool, link string) error {
 		}
 	}
 	h.watchTrayUsage()
+	// the bird shows requests in flight (traybusy.go), and follows
+	// Settings' choice of it at once
+	onTrayBusy = func() { go h.followTrayBusy() }
+	onTrayBusy()
 	h.startPanelKey(before)
 	// Omarchy's bar shows magpie once: as its widget (Settings → Bar
 	// icon) or as the tray's item, not both
@@ -924,12 +944,13 @@ func instanceID() string {
 }
 
 // flap plays trayFlap on the tray icon, a frame every 30ms as they were
-// drawn — the .9s of the header logo's flap — and ends on the still bird.
+// drawn — the .9s of the header logo's flap — and ends on the bird at
+// rest: still, or beating or held while requests are in flight
+// (restFrame).
 func (h *host) flap() {
 	if !h.flapping.CompareAndSwap(false, true) {
 		return
 	}
-	defer h.flapping.Store(false)
 	names, _ := fs.Glob(trayFlap, "trayflap/*.png")
 	for _, n := range names {
 		b, err := trayFlap.ReadFile(n)
@@ -939,7 +960,12 @@ func (h *host) flap() {
 		h.setBird(b)
 		time.Sleep(30 * time.Millisecond)
 	}
-	h.setBird(trayIcon)
+	// let go first, then read the pose: one changed meanwhile either saw
+	// the flap over and set itself, or is read here
+	h.flapping.Store(false)
+	h.birdMu.Lock()
+	defer h.birdMu.Unlock()
+	h.setBird(h.restFrame())
 }
 
 // setBird sets a frame of the bird: in the menu bar's image while it shows

@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -30,6 +29,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
+	"github.com/yetone/magpie/internal/lazy"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/settings"
@@ -816,6 +816,12 @@ type Provider struct {
 	// keyPeak is the peak hours read with the key's rate (#7286), set by
 	// atKeyRate alone when it prices at that rate
 	keyPeak *keyRatePeak
+	// relayPriced says the key is priced at its new-api relay's own prices
+	// read from the relay, times relayRate (its group's ratio × the top-up
+	// rate × the key's factor), for a model the relay prices by the token
+	// (relay_price_read.go); set by atKeyRate alone
+	relayPriced bool
+	relayRate   float64
 	// modelAPIs holds unsaved per-model API overrides for one in-memory
 	// operation (such as testing a model in the editor before Save); set by
 	// WithModelAPIs alone. An empty protocol clears a saved override to Auto.
@@ -1304,7 +1310,7 @@ func sharedAll() []Provider {
 	// each account, settings.json was parsed for every account of every
 	// model's price (agent.magpieModels, the GUI's drift every 15s and dsh's
 	// round every 30s), most of an idle magpie's CPU (xsw on Discord)
-	off := sync.OnceValue(func() bool { return settings.AccountDiscoveryOffIn(heldSettings()) })
+	off := lazy.Value(func() bool { return settings.AccountDiscoveryOffIn(heldSettings()) })
 	for i, p := range held {
 		if p.Account != nil && off() && !p.publicAccount() {
 			out := held[:i:i] // the first append copies
@@ -3248,6 +3254,23 @@ func (p Provider) Native(model string) Protocol {
 func (p Provider) Host() string {
 	if p.Account != nil && p.Account.moved {
 		return p.Account.wasHost // not plugin://<id>
+	}
+	// a provider added by its address: the first of its saved URLs is
+	// the host, as speaking would find it, without each protocol's base
+	// built to get there. What Base cuts off a URL (a trailing slash,
+	// /chat/completions, /v1/messages) is after the host, and Base is ""
+	// only for a URL that is "". The Providers page asks this several
+	// times for each model (IsBedrock, IsOpenCode), and the walk was 6%
+	// of a poll.
+	if p.Account == nil && !p.IsVertex() {
+		switch {
+		case p.Chat != "":
+			return HostOf(p.Chat)
+		case p.Responses != "" && !p.mistralResponsesHeld():
+			return HostOf(p.Responses)
+		case p.Anthropic != "":
+			return HostOf(p.Anthropic)
+		}
 	}
 	for pr := range p.speaking {
 		if h, ok := p.baseHost(pr); ok {

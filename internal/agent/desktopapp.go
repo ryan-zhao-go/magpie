@@ -43,6 +43,8 @@ type desktopApp struct {
 	id        string
 	names     []string
 	win       string
+	winHas    string
+	winNot    string
 	store     string
 	publisher string
 	guid      string
@@ -98,9 +100,19 @@ var desktopApps = map[string]desktopApp{
 		more: []desktopApp{
 			{id: "ai.deepseek.dsh.desktop.next", names: []string{"DSH NEXT.app"}, win: filepath.Join("DSH NEXT", "DSH NEXT.exe"), guid: "4a513c97-f710-5eb4-97f6-b8e556e2c341",
 				onLinux: &linuxApp{dirs: []string{"/opt/DSH NEXT"}, exe: "dsh-desktop-next", name: "DSH NEXT"}},
-			{id: "ai.deepseek.dsh.desktop", names: []string{"DSH Desktop.app"}, win: filepath.Join("DSH Desktop", "DSH Desktop.exe"), guid: "85820364-4c28-594e-b046-8896b3669248",
-				onLinux: &linuxApp{dirs: []string{"/opt/DSH Desktop"}, exe: "dsh-desktop", name: "DSH Desktop"}},
+			{id: "ai.deepseek.dsh.desktop", names: []string{"DSH Desktop.app"}, win: filepath.Join("DSH Desktop", "DSH Desktop.exe"), winNot: dshDesktopMarker, guid: "85820364-4c28-594e-b046-8896b3669248",
+				onLinux: &linuxApp{dirs: []string{"/opt/DSH Desktop"}, exe: "dsh-desktop", name: "DSH Desktop", not: dshDesktopMarker}},
 		}},
+	// DataElement's DSH Desktop (github.com/dataelement/dsh-desktop, 0.12.1:
+	// appId io.dsh.desktop, productName DSH Desktop, executableName
+	// dsh-desktop) runs its own DSH on <userConfigDir>/dsh-desktop/harness
+	// (dshdesktop.go) and never reads ~/.dsh. Its bundle name, Windows
+	// default folder and Linux /opt folder collide with anywhere-labs's
+	// DSH Desktop above: macOS tells them apart by bundle id; Windows and
+	// Linux by its NSIS guid (UUID v5 of io.dsh.desktop) and
+	// resources/dsh-desktop.patch.yml, which only DataElement's build ships.
+	"dsh-desktop": {id: "io.dsh.desktop", names: []string{"DSH Desktop.app"}, win: filepath.Join("DSH Desktop", "DSH Desktop.exe"), winHas: dshDesktopMarker, guid: "63aba052-5613-58ee-9049-667734229a73",
+		onLinux: &linuxApp{dirs: []string{"/opt/DSH Desktop"}, exe: "dsh-desktop", name: "DSH Desktop", has: dshDesktopMarker}},
 	// DS Bot's desktop app (app/electron-builder.yml, 0.3.0: appId
 	// io.github.fei2411.dsbot, productName DS Bot, DS Bot.app; DeepSeek
 	// Bot, its name before) runs a DSH of its own on its data folder
@@ -280,9 +292,28 @@ var appFolders = func() []string {
 // the developer's own /Applications, and on a Mac with DeepSeek Harness.app
 // installed dsh's CLI was never missing (#1823, mdwsk88). Every reader of a
 // Mac's installed apps takes its folders from here.
+//
+// What it gives is shared, so read only: discovery asks for them dozens of
+// times each time the agents are listed, and each made them again (three
+// allocations), so the last home's are kept, for the root SystemDirs had.
 func macAppFolders(home string) []string {
-	return append(proc.SystemDirs("/Applications"), filepath.Join(home, "Applications"))
+	root := proc.SystemRoot()
+	if f := lastMacFolders.Load(); f != nil && f.home == home && f.root == root {
+		return f.dirs
+	}
+	dirs := slices.Clip(append(proc.SystemDirs("/Applications"), filepath.Join(home, "Applications")))
+	lastMacFolders.Store(&macFolders{home: home, root: root, dirs: dirs})
+	return dirs
 }
+
+// macFolders are macAppFolders' last answer, for its home and the root
+// SystemDirs had.
+type macFolders struct {
+	home, root string
+	dirs       []string
+}
+
+var lastMacFolders syncatomic.Pointer[macFolders]
 
 // windowsStorePackages lists the package full names registered for the
 // current user on Windows, nil elsewhere; a var so a test can give its own.
@@ -917,7 +948,11 @@ func (app desktopApp) installed() bool {
 	}
 	for _, dir := range appFolders() {
 		if appFolder(dir).may(app.win) && isFile(filepath.Join(dir, app.win)) {
-			return true
+			instDir := filepath.Dir(filepath.Join(dir, app.win))
+			if (app.winHas == "" || isFile(filepath.Join(instDir, app.winHas))) &&
+				(app.winNot == "" || !isFile(filepath.Join(instDir, app.winNot))) {
+				return true
+			}
 		}
 	}
 	dir, _ := app.registered()

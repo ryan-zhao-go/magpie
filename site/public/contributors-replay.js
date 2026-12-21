@@ -65,16 +65,30 @@
   const day = new Intl.DateTimeFormat(lang, { year: "numeric", month: "short", day: "numeric" });
   const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-  // the bird's outline, for the places; without it, a round lattice
-  const outline = new Promise((ok) => {
+  // the bird's outline, for the places; without it, a round lattice.
+  // Rasterize the SVG <path> directly via Path2D so mobile browsers that
+  // default an SVG <img> to 300x150 (2:1) never squish the 44x44 silhouette to
+  // 0.5x width when drawImage(img, 0, 0, S, S) runs (chen on Discord).
+  const loadImg = (src) => new Promise((ok) => {
     const img = new Image();
     img.onload = () => ok(img);
     img.onerror = () => ok(null);
-    img.src = "/img/magpie-small.svg";
+    img.src = src;
   });
+  const outline = fetch("/img/magpie-small.svg")
+    .then((r) => (r.ok ? r.text() : ""))
+    .then((txt) => {
+      const dm = txt.match(/\bd="([^"]+)"/);
+      if (!dm || typeof Path2D !== "function") return loadImg("/img/magpie-small.svg");
+      const vm = txt.match(/viewBox="([\d.\s-]+)"/);
+      const vb = vm ? vm[1].trim().split(/\s+/).map(Number) : [0, 0, 44, 44];
+      const [vx, vy, vw, vh] = vb.length === 4 && vb[2] > 0 && vb[3] > 0 ? vb : [0, 0, 44, 44];
+      return { path: new Path2D(dm[1]), vx, vy, vw, vh, rule: /fill-rule="evenodd"/i.test(txt) ? "evenodd" : "nonzero" };
+    })
+    .catch(() => loadImg("/img/magpie-small.svg"));
   fetch("/contributors/replay.json")
     .then((r) => (r.ok ? r.json() : null))
-    .then((d) => outline.then((img) => { if (d && Array.isArray(d.v) && d.v.length && Array.isArray(d.p) && d.p.length) start(d, img); }))
+    .then((d) => outline.then((shape) => { if (d && Array.isArray(d.v) && d.v.length && Array.isArray(d.p) && d.p.length) start(d, shape); }))
     .catch(() => {});
 
   // strong ease-out (the site's curve for things appearing)
@@ -102,7 +116,22 @@
     const mc = document.createElement("canvas");
     mc.width = mc.height = S;
     const mg = mc.getContext("2d", { willReadFrequently: true });
-    mg.drawImage(img, 0, 0, S, S);
+    if (img && img.path) {
+      const sc = S / Math.max(img.vw, img.vh);
+      const ox = (S - img.vw * sc) / 2 - img.vx * sc;
+      const oy = (S - img.vh * sc) / 2 - img.vy * sc;
+      mg.setTransform(sc, 0, 0, sc, ox, oy);
+      mg.fillStyle = "#000";
+      mg.fill(img.path, img.rule);
+      mg.setTransform(1, 0, 0, 1, 0, 0);
+    } else if (img) {
+      const nw = img.naturalWidth || S, nh = img.naturalHeight || S;
+      const sc = S / Math.min(nw, nh);
+      const dw = nw * sc, dh = nh * sc;
+      mg.drawImage(img, (S - dw) / 2, (S - dh) / 2, dw, dh);
+    } else {
+      return null;
+    }
     const a = mg.getImageData(0, 0, S, S).data;
     const D = new Float32Array(S * S);
     let minX = S, maxX = 0, minY = S, maxY = 0, areaPx = 0;
@@ -345,6 +374,78 @@
       return { atlas: c, sx, sy, img: keepHi ? im : null };
     };
 
+    // On-demand HD avatars when zoomed in beyond the 48px sprite atlas
+    // (chen on Discord, 2026-12-21-B4): fetches 240px GitHub / 400px X
+    // portraits ONLY for faces currently visible in the zoomed viewport,
+    // bounded by an LRU of HI_MAX images so full-bird memory stays flat.
+    const HI_MAX = 160, HI_FLIGHTS = 12;
+    const hiCache = new Map(), hiQueued = new Set(), hiBad = new Set();
+    const hiQueue = [];
+    let hiInFlight = 0, hiReady = [];
+    const hiUrl = (src) => {
+      if (!src) return "";
+      if (/^https?:\/\/avatars\.githubusercontent\.com\//.test(src)) {
+        return /[?&]s=\d+/.test(src) ? src.replace(/([?&])s=\d+/, "$1s=240") : src + (src.includes("?") ? "&s=240" : "?s=240");
+      }
+      if (/^https?:\/\/pbs\.twimg\.com\/profile_images\//.test(src)) {
+        return src.replace(/_(?:normal|bigger)(?=\.\w+$|$)/, "_400x400");
+      }
+      return src;
+    };
+    const pumpHi = () => {
+      while (open && hiInFlight < HI_FLIGHTS && hiQueue.length) {
+        while (hiQueue.length > 240) hiQueued.delete(hiQueue.shift());
+        const i = hiQueue.pop();
+        if (hiCache.has(i) || hiBad.has(i) || !d.p[i][1]) { hiQueued.delete(i); continue; }
+        const src = hiUrl(d.p[i][1]);
+        if (faces[i] && faces[i].img && src === d.p[i][1]) {
+          hiQueued.delete(i);
+          hiCache.set(i, faces[i].img);
+          faces[i].hi = faces[i].img;
+          continue;
+        }
+        const im = new Image();
+        hiInFlight++;
+        im.referrerPolicy = "no-referrer";
+        im.decoding = "async";
+        const done = () => { hiInFlight--; pumpHi(); };
+        im.onload = () => {
+          (im.decode ? im.decode() : Promise.resolve()).catch(() => {}).then(() => {
+            hiQueued.delete(i);
+            hiCache.delete(i);
+            hiCache.set(i, im);
+            while (hiCache.size > HI_MAX) {
+              const old = hiCache.keys().next().value;
+              hiCache.delete(old);
+              if (faces[old]) faces[old].hi = null;
+            }
+            if (faces[i]) {
+              faces[i].hi = im;
+              if (kept[i] === 2 && !hiReady.includes(i)) hiReady.push(i);
+              wake();
+            }
+            done();
+          });
+        };
+        im.onerror = () => { hiQueued.delete(i); hiBad.add(i); done(); };
+        im.src = src;
+      }
+    };
+    const needHi = (i) => {
+      if (!d.p[i][1] || hiBad.has(i)) return;
+      const hit = hiCache.get(i);
+      if (hit) {
+        hiCache.delete(i);
+        hiCache.set(i, hit);
+        if (faces[i]) faces[i].hi = hit;
+        return;
+      }
+      if (hiQueued.has(i)) return;
+      hiQueued.add(i);
+      hiQueue.push(i);
+      pumpHi();
+    };
+
     const queue = [];
     let qi = 0, inFlight = 0, open = false;
     const FLIGHTS = 16;
@@ -359,6 +460,7 @@
           (im.decode ? im.decode() : Promise.resolve()).catch(() => {}).then(() => {
             // Keep full-res img only for the first ~30 early faces when zoomed > 48px
             const av = packAvatar(im, slot[i] >= 0 && slot[i] < 32);
+            if (hiCache.has(i)) av.hi = hiCache.get(i);
             av.at = slot[i] >= 0 ? performance.now() : 0;
             faces[i] = av;
             if (kept[i] === 1) fading.push(i);
@@ -539,11 +641,18 @@
       const f = faces[i];
       const fade = fadeOf(f, now);
       if (f && fade >= 1) {
-        if (f.img && r * 2 * dpr > SPRITE) {
-          g.save(); g.beginPath(); g.arc(x, y, r, 0, TAU); g.clip();
-          g.drawImage(f.img, x - r, y - r, r * 2, r * 2);
-          g.restore();
-        } else g.drawImage(f.atlas, f.sx, f.sy, SPRITE, SPRITE, x - r, y - r, r * 2, r * 2);
+        if (r * 2 * dpr > SPRITE) {
+          if (!f.hi) needHi(i);
+          const hi = f.hi || f.img;
+          if (hi) {
+            g.save(); g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+            g.beginPath(); g.arc(x, y, r, 0, TAU); g.clip();
+            g.drawImage(hi, x - r, y - r, r * 2, r * 2);
+            g.restore();
+            return;
+          }
+        }
+        g.drawImage(f.atlas, f.sx, f.sy, SPRITE, SPRITE, x - r, y - r, r * 2, r * 2);
         return;
       }
       if (f) {
@@ -581,7 +690,7 @@
       const x = cx + (cells[n].x - lx) * s0, y = cy + (cells[n].y - ly) * s0;
       const f = faces[i], whole = !!f && fadeOf(f, now) >= 1;
       if (x < -lw * PAD - r || y < -lh * PAD - r || x > lw * (1 + PAD) + r || y > lh * (1 + PAD) + r) { kept[i] = whole ? 2 : 1; return; }
-      if (kept[i] === 1) {
+      if (kept[i] >= 1) {
         lg.globalCompositeOperation = "destination-out";
         lg.beginPath(); lg.arc(x, y, r + .75, 0, TAU); lg.fill();
         lg.globalCompositeOperation = "source-over";
@@ -618,10 +727,17 @@
         const f = faces[i], whole = !!f && fadeOf(f, now) >= 1;
         if (x < minX || y < minY || x > maxX || y > maxY) { kept[i] = whole ? 2 : 1; continue; }
         if (whole) {
-          if (hiRes && f.img) {
-            lg.save(); lg.beginPath(); lg.arc(x, y, r, 0, TAU); lg.clip();
-            lg.drawImage(f.img, x - r, y - r, d2, d2);
-            lg.restore();
+          if (hiRes) {
+            if (!f.hi) needHi(i);
+            const hi = f.hi || f.img;
+            if (hi) {
+              lg.save(); lg.imageSmoothingEnabled = true; lg.imageSmoothingQuality = "high";
+              lg.beginPath(); lg.arc(x, y, r, 0, TAU); lg.clip();
+              lg.drawImage(hi, x - r, y - r, d2, d2);
+              lg.restore();
+            } else {
+              lg.drawImage(f.atlas, f.sx, f.sy, SPRITE, SPRITE, x - r, y - r, d2, d2);
+            }
           } else {
             lg.drawImage(f.atlas, f.sx, f.sy, SPRITE, SPRITE, x - r, y - r, d2, d2);
           }
@@ -701,6 +817,13 @@
           if (fadeOf(faces[i], now) >= 1) keep(slot[i], now); else left.push(i);
         }
         fading = left;
+      }
+      if (hiReady.length) {
+        const batch = hiReady;
+        hiReady = [];
+        for (const i of batch) {
+          if (slot[i] >= 0 && slot[i] < M && kept[i] === 2) keep(slot[i], now);
+        }
       }
 
       // GPU-composited transform on the static layer: zero per-frame bitmap blit
@@ -1062,18 +1185,40 @@
       const b = stageRect || (stageRect = stage.getBoundingClientRect());
       return { x: e.clientX - b.left, y: e.clientY - b.top };
     };
-    let gestured = -1e9;
+    let gestured = -1e9, panLock = -1e9, zoomLock = -1e9;
     stage.addEventListener("wheel", (e) => {
-      // the wheel over the bird zooms it, on the page too; a wheel that is
-      // still scrolling the page (one passing over the box) goes on scrolling
-      // it, unless ctrl/cmd (and a trackpad's pinch, a ctrl wheel) is held
-      if (!full && !e.ctrlKey && !e.metaKey && performance.now() - scrolled < 400) return;
-      e.preventDefault();
-      if (performance.now() - gestured < 120) return; // Safari's pinch, as a gesture below
+      const now = performance.now();
+      // a wheel still scrolling the page (passing over the box) goes on
+      // scrolling it, unless ctrl/cmd (or a trackpad pinch) is held
+      if (!full && !e.ctrlKey && !e.metaKey && now - scrolled < 400) return;
+      if (now - gestured < 120) { e.preventDefault(); return; } // Safari's pinch, as a gesture below
+      const dx = e.deltaX * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? w : 1);
       const dy = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? h : 1);
       const p = spot(e);
-      move(Math.exp(-Math.max(-300, Math.min(300, dy)) * (e.ctrlKey ? .01 : .002)), p.x, p.y, p.x, p.y);
-      hover(e); // the face under the cursor now
+      // Pinch (ctrl/cmd + wheel) always zooms; a discrete mouse wheel
+      // (line/page mode, or vertical-only 120-unit wheelDelta / 100px step)
+      // zooms about the cursor; a trackpad's two-finger slide pans freely in
+      // 2D instead of zooming awkwardly (chen on Discord, 2026-12-21-B4).
+      const wd = Math.abs(e.wheelDeltaY || 0);
+      const ady = Math.abs(dy);
+      const discrete = e.deltaMode !== 0 || (dx === 0 && ((wd > 0 && wd % 120 === 0) || (ady >= 100 && (ady % 100 === 0 || ady % 120 === 0))));
+      const doZoom = e.ctrlKey || e.metaKey || (discrete && now >= panLock) || (dx === 0 && now < zoomLock);
+      if (doZoom) {
+        e.preventDefault();
+        if (!e.ctrlKey && !e.metaKey) zoomLock = now + 280;
+        move(Math.exp(-Math.max(-300, Math.min(300, dy)) * (e.ctrlKey ? .01 : .002)), p.x, p.y, p.x, p.y);
+        hover(e); // the face under the cursor now
+        return;
+      }
+      // Trackpad two-finger slide: when on the page at default fit zoom
+      // (nothing to pan yet), let vertical scrolling move the page naturally;
+      // once zoomed in or in the full window, freely pan in both axes.
+      if (!full && !own) return;
+      e.preventDefault();
+      panLock = now + 280;
+      hovering = false;
+      showTip(-1);
+      move(1, p.x, p.y, p.x - dx, p.y - dy);
     }, { passive: false });
     // Safari's trackpad pinch (a touch screen's goes through the pointers below)
     let gScale = 0, touches = 0;
@@ -1166,6 +1311,7 @@
       // the camera: px per place, the place at the stage's middle, and
       // whether the reader holds it (replay.browser.mjs looks there)
       view: () => ({ s: cam, x: panX, y: panY, own }),
+      bounds: () => (big ? { w: big.x1[N - 1] - big.x0[N - 1], h: big.y1[N - 1] - big.y0[N - 1] } : null),
     };
     document.dispatchEvent(new Event("magpie:bird"));
 
@@ -1176,7 +1322,7 @@
     matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", recolour);
     layout();
     let loaded = document.readyState === "complete", near = false;
-    const gate = () => { if (!open && loaded && near) { open = true; pump(); } };
+    const gate = () => { if (!open && loaded && near) { open = true; pump(); pumpHi(); } };
     if (!loaded) addEventListener("load", () => { loaded = true; gate(); }, { once: true });
     new IntersectionObserver((es) => {
       near = es[es.length - 1].isIntersecting; gate();

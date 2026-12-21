@@ -36,7 +36,7 @@ func TestWallpaperShow(t *testing.T) {
 	got := css()
 	for _, want := range []string{
 		"--wall-veil:color-mix(in srgb,var(--bg) 84%,transparent)",
-		".view{--card:color-mix(in srgb,var(--wall-card) 40%,transparent);--card-2:color-mix(in srgb,var(--wall-card-2) 40%,transparent)}",
+		":is(.view,.sidebar .sv-side){--card:color-mix(in srgb,var(--wall-card) 40%,transparent);--card-2:color-mix(in srgb,var(--wall-card-2) 40%,transparent);--qt-sub-bg:linear-gradient(var(--card),var(--card)),var(--ground);--lit-bg:color-mix(in srgb,var(--green) 24%,transparent)}",
 		"@supports (color:color-mix(",
 	} {
 		if !strings.Contains(got, want) {
@@ -69,7 +69,7 @@ func TestWallpaperShow(t *testing.T) {
 	if rec := lookServe(srv, "POST", "/api/settings", `{"theme":"dark","lang":"en","wallpaperShow":32}`); rec.Code != http.StatusOK || settings.Load().WallpaperShow != 28 {
 		t.Fatalf("Settings' save changed it: %d %d", rec.Code, settings.Load().WallpaperShow)
 	}
-	for _, bad := range []string{`{"show":7}`, `{"show":33}`, `{"show":-16}`, `{"show":"x"}`} {
+	for _, bad := range []string{`{"show":7}`, `{"show":101}`, `{"show":-16}`, `{"show":"x"}`} {
 		if rec := lookServe(srv, "POST", "/api/appearance/wallpaper", bad); rec.Code == http.StatusOK || settings.Load().WallpaperShow != 28 {
 			t.Fatalf("%s was taken: %d", bad, rec.Code)
 		}
@@ -78,10 +78,12 @@ func TestWallpaperShow(t *testing.T) {
 	if rec := lookServe(srv, "POST", "/api/appearance/wallpaper", `{"show":16}`); rec.Code != http.StatusOK || settings.Load().WallpaperShow != 0 {
 		t.Fatalf("16: %d %d", rec.Code, settings.Load().WallpaperShow)
 	}
-	lookServe(srv, "POST", "/api/appearance/wallpaper", `{"show":32}`)
+	if rec := lookServe(srv, "POST", "/api/appearance/wallpaper", `{"show":100}`); rec.Code != http.StatusOK || settings.Load().WallpaperShow != 100 {
+		t.Fatalf("100: %d %d", rec.Code, settings.Load().WallpaperShow)
+	}
 	// Increase contrast: whole cards and magpie's own veil, on or as the
 	// system asks; turned off, what the reader set
-	const whole = ".view{--card:var(--wall-card);--card-2:var(--wall-card-2)}"
+	const whole = ":is(.view,.sidebar .sv-side){--card:var(--wall-card);--card-2:var(--wall-card-2);--lit-bg:var(--green-soft)}"
 	const own = "--wall-veil:color-mix(in srgb,var(--bg) 84%,transparent)"
 	for _, c := range []struct{ contrast, media string }{{"more", ""}, {"", "@media (prefers-contrast: more){"}, {"normal", "-"}} {
 		s := settings.Load()
@@ -90,8 +92,8 @@ func TestWallpaperShow(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := css()
-		if !strings.Contains(got, "var(--bg) 68%") {
-			t.Fatalf("contrast %q: 32%% isn't drawn:\n%s", c.contrast, got)
+		if !strings.Contains(got, "var(--bg) 0%") {
+			t.Fatalf("contrast %q: 100%% isn't drawn:\n%s", c.contrast, got)
 		}
 		if c.media == "-" {
 			if strings.Contains(got, whole) || strings.Contains(got, own) {
@@ -100,7 +102,7 @@ func TestWallpaperShow(t *testing.T) {
 			continue
 		}
 		i := strings.Index(got, whole)
-		if i < 0 || !strings.Contains(got, own) || strings.Index(got, own) < strings.Index(got, "var(--bg) 68%") {
+		if i < 0 || !strings.Contains(got, own) || strings.Index(got, own) < strings.Index(got, "var(--bg) 0%") {
 			t.Fatalf("contrast %q: the cards aren't whole after the reader's veil:\n%s", c.contrast, got)
 		}
 		if c.media != "" && !strings.Contains(got[:i], c.media) {
@@ -125,6 +127,9 @@ func TestWallOverlaysStayOpaque(t *testing.T) {
 		"body.window .foot .status:not(:empty):not(.lift)",
 		// a menu is put on body by openProtoMenu, not in a page
 		".proto-menu .pm-item.pm-go",
+		// paints translucent --card over opaque fixed --ground (--qt-sub-bg),
+		// hiding scrolling table cells while matching .qt-wrap (chen A12)
+		".qt .qt-sub",
 	}
 	files, _ := filepath.Glob("assets/*.css")
 	more, _ := filepath.Glob("assets/plugins/*/*.css")
@@ -227,7 +232,7 @@ func TestWallGroundsFollowThePicture(t *testing.T) {
 // share the slider offers, with Increase contrast off, and on at the most.
 func TestWallFixture(t *testing.T) {
 	want := map[string]string{}
-	for w := settings.WallpaperShowMin; w <= settings.WallpaperShowMax; w += 4 {
+	for _, w := range []int{10, 16, 20, 25, 30, 32, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100} {
 		want[strconv.Itoa(w)] = wallCSS(settings.Settings{Wallpaper: 1, WallpaperShow: w, Contrast: settings.ContrastNormal})
 	}
 	want["more"] = wallCSS(settings.Settings{Wallpaper: 1, WallpaperShow: settings.WallpaperShowMax, Contrast: settings.ContrastMore})

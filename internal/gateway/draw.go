@@ -110,7 +110,7 @@ func Drawer() string {
 // when magpie can't find it any more, so that AutoDrawer's draws in its
 // place, as VisionMissing is Image recognition's. "" when none is named,
 // it is off, or it resolves.
-func DrawerMissing() string { return drawerMissing(settings.Shared().ImageGen) }
+func DrawerMissing() string { return drawerMissing(provider.HeldSettings().ImageGen) }
 
 // drawerMissing is v, an Image generation pick, when magpie can't draw
 // with it: pickedMissing's, and a routing group ("group/<id>", 7up6666 on
@@ -152,6 +152,36 @@ func GroupDraws(ref string) bool {
 		}
 	}
 	return false
+}
+
+// GroupDrawsIn is GroupDraws for one group after another, with drawers as
+// each on provider's Drawers(p) model ids keyed by provider id: each
+// provider's models are scanned once for Drawers, not once per member of
+// every group.
+func GroupDrawsIn(drawers map[string]map[string]bool) func(ref string) bool {
+	if len(drawers) == 0 {
+		return func(string) bool { return false }
+	}
+	draws := func(p provider.Provider, model string) bool {
+		ds := drawers[p.ID]
+		if len(ds) == 0 {
+			return false
+		}
+		_, id, _ := strings.Cut(ListedDrawer(p.ID+"/"+model), "/")
+		return ds[id]
+	}
+	return func(ref string) bool {
+		_, ms, ok := provider.FindDrawingGroup(ref, draws)
+		if !ok {
+			return false
+		}
+		for _, m := range ms {
+			if draws(m.Provider, m.Model) {
+				return true
+			}
+		}
+		return false
+	}
 }
 
 // drawingMembers is the routing group ref with its members ready now to
@@ -1410,8 +1440,11 @@ func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider
 		heardReply(ctx, p, nil)
 		out, code, err = s.draw(ctx, p, model, d)
 		tried(code, err)
-		if err != nil && ctx.Err() == nil {
+		if err == nil {
+			servedSideKey(c)
+		} else if ctx.Err() == nil {
 			restDrawer(c, code, err.Error())
+			s.restSuspendedSide(c, code, err.Error())
 		}
 		if err == nil || ctx.Err() != nil || i+1 == len(cs) || !accountRefusedDrawing(code) && !keyLacksModel(code, err) && !arkAccountOut(c.p, code, []byte(err.Error())) {
 			break
@@ -1487,7 +1520,9 @@ func (s *Server) drawingAccounts(r *http.Request, p provider.Provider, model, as
 // before every drawing asked the spent account first again (01huadalang
 // on Discord). A failure of any other kind rests nothing, as before: a
 // key, a request refused, a vendor down; nor does any on a provider set
-// never to rest for a limit (LimitRestOff).
+// never to rest for a limit (LimitRestOff). An Azure key's 401 after it
+// answered is the key's subscription suspended, rested apart
+// (restSuspendedSide).
 func restDrawer(c candidate, code int, msg string) {
 	if c.p.Account == nil || c.p.LimitRestOff || c.model == "" || c.off {
 		return
