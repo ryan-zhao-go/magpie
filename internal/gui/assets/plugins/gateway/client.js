@@ -279,6 +279,19 @@ function gatewaySkewLine(list) {
   box.replaceChildren(card);
 }
 
+// openChatPage opens the gateway's chat page in the browser of whoever
+// looks at this page. On a page another computer opened (remotePage: the
+// app's Browser access, magpie web, the Docker image), 127.0.0.1 is that
+// computer's own, which has no magpie (GeorgeGogoC on X). Shared, the page
+// opens at the address this one was opened at (gwShown: pageAt), whose
+// port hands the chat page to the gateway, which asks a gateway key there.
+// Not shared, no address of magpie's answers that computer's browser, so
+// nothing opens and the line says to share it, on the switch below.
+function openChatPage(g) {
+  if (remotePage && !g.lan) return status(t("Another computer opens the chat page only while magpie is shared: choose Local network below"), "err");
+  return api("open", { url: gwShown(g) + "/deepseek-chat/" }).catch(statusErr);
+}
+
 // The status card: the gateway's mark, its state and what it does, and the
 // button that fixes what stands in its way.
 const GW_GLYPH = '<svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="5" rx="1.5"/><rect x="3" y="11" width="14" height="5" rx="1.5"/></g><circle class="led" cx="6.2" cy="6.5" r="1.1"/><circle class="led" cx="6.2" cy="13.5" r="1.1"/></svg>';
@@ -322,8 +335,7 @@ function renderGateway() {
   const fix = gatewayFixButton(g, older);
   if (g.running && !older && !g.paused) {
     const chat = el("button", "text action gw-chat", t("Chat page"));
-    const url = gwShown(g) + "/deepseek-chat/";
-    chat.onclick = () => api("open", { url }).catch(statusErr);
+    chat.onclick = () => openChatPage(g);
     // the two together, so a narrow card wraps them as one
     const acts = el("span", "gw-acts");
     acts.append(chat);
@@ -336,6 +348,10 @@ function renderGateway() {
 // owner): the same setting as Settings › Network and sharing, and every
 // address the gateway answers on, each to copy.
 let gatewayLanBusy = false;
+// GW_URLS_SHOWN: how many local network addresses the list shows before
+// Show all; gatewayUrlsAll: it was opened, for the page's next draws
+const GW_URLS_SHOWN = 3;
+let gatewayUrlsAll = false;
 function renderGatewayLan() {
   const g = providers.gateway;
   const box = $("#gatewayLan");
@@ -380,8 +396,22 @@ function renderGatewayLan() {
     // ISP's static one); a name said once for the lines it heads
     const said = [addrWho(g, shown, others)], rest = urls.filter((u) => u !== shown);
     const order = [t("Local network"), t("Public address"), t("LazyCat client"), t("Other containers on this host"), t("On the internet")];
-    rest.map((u) => [addrWho(g, u, others), u]).sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))
-      .forEach(([who, u]) => { line(said.at(-1) === who ? "" : who, u); said.push(who); });
+    const lines = rest.map((u) => [addrWho(g, u, others), u]).sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
+    // a computer on many networks (a VPN's, a VM's) lists many local
+    // ones: past the first few they fold under Show all (rgb_cn on X: 25
+    // and the page couldn't fold them). Only those fold: one of any other
+    // kind, an internet address above all, is always in sight.
+    const near = lines.filter(([who]) => who === t("Local network")).length, fold = near > GW_URLS_SHOWN + 1;
+    lines.forEach(([who, u], i) => {
+      if (!fold || gatewayUrlsAll || who !== t("Local network") || i < GW_URLS_SHOWN) { line(said.at(-1) === who ? "" : who, u); said.push(who); }
+      if (fold && i === near - 1) {
+        const more = el("button", "text gw-urls-more", gatewayUrlsAll ? t("Show fewer") : t("Show all {n}", { n: near }));
+        more.type = "button";
+        more.setAttribute("aria-expanded", String(gatewayUrlsAll));
+        more.onclick = () => { gatewayUrlsAll = !gatewayUrlsAll; renderGatewayLan(); $("#gatewayLan .gw-urls-more")?.focus(); };
+        list.append(more);
+      }
+    });
     if (!urls.length) list.append(el("div", "gw-url-none", t("This computer has no local network address right now")));
     if (sub) list.append(el("div", "gw-url-none", sub));
   }

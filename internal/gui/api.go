@@ -51,6 +51,7 @@ import (
 	"github.com/yetone/magpie/internal/masking"
 	"github.com/yetone/magpie/internal/mcpauth"
 	"github.com/yetone/magpie/internal/middleware"
+	"github.com/yetone/magpie/internal/netfs"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/notices"
 	"github.com/yetone/magpie/internal/plugin"
@@ -447,6 +448,10 @@ type stateJSON struct {
 	// #1505) that were read from their last good generation: the page
 	// tells the user once each
 	Recovered []lastgood.Note `json:"recovered,omitempty"`
+	// NetFS are magpie's folders on NFS, SMB or another network
+	// filesystem, where its SQLite files can be corrupted (netfs.Magpie,
+	// Linux only; kitemoon_X on X): the page tells the user once
+	NetFS []netfs.Mount `json:"netfs,omitempty"`
 	// Last: this is the state kept from the last read (laststate.go), for
 	// the page to draw while the fresh one is read
 	Last bool `json:"last,omitempty"`
@@ -2917,6 +2922,26 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
+	// an agent's own masking (settings.AgentRedact, rgb_cn on X): Mode
+	// follow, on or off, as a gateway key's (access.RedactFor has the
+	// order)
+	mux.HandleFunc("POST /api/settings/agent-redact", func(rw http.ResponseWriter, r *http.Request) {
+		var in struct{ Agent, Mode string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			fail(rw, err)
+			return
+		}
+		a, err := agent.Find(in.Agent)
+		if err != nil {
+			fail(rw, err)
+			return
+		}
+		if err := access.SetAgentRedact(a.ListsFor(), in.Mode); err != nil {
+			fail(rw, err)
+			return
+		}
+		writeJSON(rw, settingsState())
+	})
 	// takes out of Codex's config the keys it reads before Long
 	// conversations (agent.CodexCompactHeld), on the user's click
 	mux.HandleFunc("POST /api/settings/codex-compact-held/drop", func(rw http.ResponseWriter, r *http.Request) {
@@ -4736,6 +4761,7 @@ func state() stateJSON {
 		}
 	}
 	s.Recovered = lastgood.Recovered()
+	s.NetFS = netfsMounts()
 	return s
 }
 
@@ -5089,6 +5115,12 @@ func fail(rw http.ResponseWriter, err error) {
 	var agyRunning *provider.AgyRunning
 	if errors.As(err, &agyRunning) {
 		out["code"], out["said"], out["pids"], out["plugin"] = "agy_running", agyRunningSaid(*agyRunning), joinPIDs(append(slices.Clone(agyRunning.PIDs), agyRunning.Plugin...)), joinPIDs(agyRunning.Plugin)
+	}
+	// a Take over of a project's own skill turned down (git keeps it,
+	// the library has another by its name): why, in the reader's language
+	var refused *library.TakeOverRefused
+	if errors.As(err, &refused) {
+		out["code"], out["said"], out["name"] = "take_over", refused.Said, refused.Name
 	}
 	var agyTurn *provider.AgyTurnError
 	if errors.As(err, &agyTurn) {

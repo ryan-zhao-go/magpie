@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,6 +31,7 @@ import (
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/lazy"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/settings"
@@ -235,6 +237,15 @@ type Provider struct {
 	// old Codex configuration that had no such choice. It is kept on this
 	// computer with SwitchOnly, and lets false stay off after a restart.
 	AutoSwitchSet bool `json:"autoSwitchSet,omitempty"`
+	// PiAutoSwitch, on Codex's subscription, has magpie rotate Pi's own
+	// ChatGPT login (~/.pi/agent/auth.json, pi_switch.go) to the next
+	// eligible account with room when the one Pi uses is spent (ErEbus on
+	// Discord). Off by default, kept on this computer.
+	PiAutoSwitch bool `json:"piAutoSwitch,omitempty"`
+	// PiPool optionally restricts PiAutoSwitch to these ChatGPT accounts
+	// (case-insensitive). Empty means every eligible enabled ChatGPT account
+	// not held by Codex is a candidate. Kept on this computer.
+	PiPool []string `json:"piPool,omitempty"`
 	// KeepSelf, on a Remote magpie that turned out to be this magpie
 	// (SelfAnswered), keeps it in routing anyway: left alone, such a
 	// provider is left out (SelfLeftOut). It is this computer's own, as
@@ -516,6 +527,14 @@ type Provider struct {
 	// provider of a key takes it (TakesStreamOff, AsksWhole). It is not
 	// detected yet (#8226).
 	StreamOff bool `json:"streamOff,omitempty"`
+
+	// StreamOnly, `stream=only`, declares that the provider only accepts
+	// streaming requests (#10980, okerivy): non-streaming requests are sent
+	// streamed and gathered back into a complete JSON response for the
+	// client, while streaming requests pass straight through. Mutually
+	// exclusive with StreamOff; only a provider of a key takes it
+	// (TakesStreamOff, AsksStreamOnly).
+	StreamOnly bool `json:"streamOnly,omitempty"`
 
 	// Patience is how many seconds more a request to this provider alone,
 	// not through a group, may be kept once it has failed in a way that
@@ -1547,6 +1566,8 @@ func accountSettings(a, pk Provider) Provider {
 	a.Models, a.Unlisted, a.Off, a.Fallback, a.Routing, a.Affinity, a.KeepLogin, a.KeepLoginAs, a.Contexts, a.Family = pk.Models, pk.Unlisted, pk.Off, pk.Fallback, pk.Routing, pk.Affinity, pk.KeepLogin, pk.KeepLoginAs, pk.Contexts, pk.Family
 	a.OffUntil = pk.OffUntil // a timed stop (provider_off_until.go)
 	a.SwitchOnly, a.RestartApp, a.AutoSwitch, a.AutoSwitchSet = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch, pk.AutoSwitchSet
+	a.PiAutoSwitch, a.PiPool = pk.PiAutoSwitch, slices.Clone(pk.PiPool)
+
 	a.Isolated = pk.Isolated
 	a.Sink, a.NoModels, a.BestInFamily, a.FreeOnly = pk.Sink, pk.NoModels, pk.BestInFamily, pk.FreeOnly
 	a.NativeCompaction = pk.NativeCompaction
@@ -3501,6 +3522,20 @@ func urlOrigin(u string) string {
 	}
 	return scheme + "://" + host
 }
+
+// MaskError hides the key a vendor repeated in its explanation of a failure.
+func (p Provider) MaskError(msg string) string {
+	if p.Key == "" || !strings.Contains(msg, p.Key) {
+		return msg
+	}
+	// A short key like "k" can also be part of a word like "unknown".
+	if len(p.Key) <= 8 && shortKeyWord.MatchString(p.Key) {
+		return regexp.MustCompile(`\b`+p.Key+`\b`).ReplaceAllString(msg, Mask(p.Key))
+	}
+	return strings.ReplaceAll(msg, p.Key, Mask(p.Key))
+}
+
+var shortKeyWord = lazyre.New(`^\w+$`)
 
 // Mask hides all but the ends of a secret.
 func Mask(s string) string {

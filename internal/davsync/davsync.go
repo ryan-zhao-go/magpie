@@ -205,8 +205,8 @@ type Config struct {
 // Manual is AutoEvery's never: sync runs only when asked.
 const Manual = -1
 
-// AutoChoices are the minutes SetAuto takes, Manual first.
-var AutoChoices = []int{Manual, 3, 15, 30, 60}
+// AutoChoices are the minutes SetAuto takes, Manual first (#847, #10960).
+var AutoChoices = []int{Manual, 3, 15, 30, 60, 360, 720}
 
 // auto is how often c syncs by itself; 0 when it doesn't.
 func (c Config) auto() time.Duration {
@@ -1407,6 +1407,7 @@ func syncedProviders(ps []provider.Provider) []provider.Provider {
 	for i := range ps {
 		ps[i].KeepLogin, ps[i].KeepLoginAs, ps[i].SwitchOnly, ps[i].RestartApp = false, "", false, false
 		ps[i].KeepSelf, ps[i].AutoSwitch, ps[i].AutoSwitchSet = false, false, false
+		ps[i].PiAutoSwitch, ps[i].PiPool = false, nil
 		ps[i].Isolated = false
 		// when it was edited goes with a change, never makes one: a
 		// bundle from before the stamps hashes as it did

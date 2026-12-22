@@ -993,6 +993,13 @@ posts `subagent_effort`.
 scrolled: its fields hide, the head keeps the base URL and a copy button, the
 head stays where it was, and the fold is remembered across a reload.
 
+`remote-agents-fold.test.cjs` folds Other computers on the Gateway page of
+a gateway that hides the Agents page (tmr11235 on X): Enter on its head
+folds it, the head keeps how many computers; the 30s repaint with a new
+computer leaves it folded and the focus on the head, a reload keeps it, a
+click opens it again. zh and en, both engines, 1180 and 390 wide; the
+chevron turns in under 200ms on the strong ease-out curve.
+
 `gateway-models-open-steady.test.cjs` opens the Gateway page's folded models,
 with the open list running past the window, in both engines, en and zh, the
 window and magpie web: Connect's head and the models' keep their place and
@@ -1062,6 +1069,15 @@ xhigh from the rest). "Its models' shared" names those levels; "Named" shows a
 toggle per level, starting from the shared ones, and toggling them moves
 nothing; saved, they go lowest first and the group's family stays. A group with
 its own opens on them, none picked is refused, and back to shared saves none.
+
+`group-member-group-effort.test.cjs` sets a group in a group at a reasoning
+level of its own (tmr11235 on X), in Chromium and WebKit, every language, at
+1100 and 420px. The nested group's row says "Follows Inner" and its menu offers
+following it, the levels the nested group offers agents (no others) and its
+own card; picking one marks the row, moves nothing on the page, and the save
+sends the members unchanged with `groupEfforts`. A saved level shows on the
+card and in the menu, and going back to following sends none. `BROWSER`,
+`LANGS` and `WIDTHS` narrow a run.
 
 `group-member-fast.test.cjs` sends a group's member in its vendor's fast mode,
 in Chromium and WebKit, English and Chinese (vs on Discord: "gpt-6.1 sol ·
@@ -2386,6 +2402,20 @@ page; Settings' notes have no such box. Whether it shows at all after a
 restart to update is the app's (TestWhatsNewQuietAfterRestartToUpdate). No
 left-border accent, every string in Chinese. Chromium and WebKit,
 English and Chinese, API faked.
+
+`whats-new-outline.test.cjs` gives long notes an outline (tw2k on X).
+Two releases' notes in three kinds and eleven areas: the outline beside
+the notes lists each kind with its areas indented under it, in the notes'
+order; a click (and Enter after Tab, Alt+Tab in WebKit on a Mac) scrolls
+the item's heading to the notes' top and never the page, and marks it;
+the mark follows the reader's scroll, with the kind it is under, and at
+the end marks the last area. At 420px there is no outline: a bar pinned at
+the notes' top names the kind and area being read once the kind's heading
+has scrolled out, over the notes and no wider. One long release does the
+same, short notes get neither and keep the 600px sheet, and the update's
+ask has the same outline. English, Chinese headings for zh, zh-TW, ja and
+de; 900px and 420px; Chromium and WebKit; `MAGPIE_ASSETS` selects older
+assets to see it fail, `BROWSER` narrows a run. The API is faked.
 
 `sessions-manage.test.cjs` opens the Sessions page (TJHHHH on Discord): an
 agent's sessions by the folder they ran in, the latest folder open, each with
@@ -4090,7 +4120,7 @@ node --test internal/gui/tests/seg-track-dark-accent.test.cjs
 ```
 
 `routing-groups-first-pin.test.cjs` checks the Routing groups page's pin
-for a group pinned on Routing (chen on Discord, B18): a hollow pin in ink
+for a group pinned on Routing (chen on Discord, B18): a hollow pin in muted gray (`--ctl-fg`, matching Show plans)
 right after the group's name, saying whether an account or a provider group
 is pinned, and none for a group with nothing pinned or one magpie found. Its
 click unpins (`first: ""`) without opening the editor, the foot says "Pinned
@@ -4102,4 +4132,16 @@ keeps screenshots:
 
 ```sh
 node --test internal/gui/tests/routing-groups-first-pin.test.cjs
+```
+
+`gateway-lan-fold.test.cjs` checks the Gateway page's Share on local
+network list on a computer with many local network addresses (rgb_cn on X:
+25 of them, and the list couldn't be folded). Three are shown, the rest
+fold under Show all {n}, which opens them and turns into Show fewer with
+the focus kept on it; an internet address is never folded away, and four
+local ones are listed whole. Every language, Chromium and WebKit, at 900px
+and 420px; `BROWSER`, `LANGS` and `WIDTHS` narrow a run:
+
+```sh
+node --test internal/gui/tests/gateway-lan-fold.test.cjs
 ```

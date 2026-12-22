@@ -3614,7 +3614,59 @@ func MakerPrice(model string) (catalog.Price, bool) {
 			}
 		}
 	}
+	// Tencent Hy's free models at no cost: a call on one came to Usage
+	// with tokens and no cost (lingran7031 on X), as no maker's catalog
+	// lists them (hyFree)
+	for _, m := range names {
+		if hyFree(strings.ToLower(strings.TrimSpace(m))) {
+			return catalog.Price{}, true
+		}
+	}
 	return catalog.Price{}, false
+}
+
+// hyFree is whether the lower-cased id l is one of Tencent Hy's free
+// models: a hy<version> id that ends in free, with a path too
+// (opencode/hy4-flash-free). OpenCode Zen serves hy4-flash-free, hy3-free
+// and hy3-preview-free at $0 (models.dev's opencode, its /zen/v1/models,
+// read 2026-12-21), and WorkBuddy lists hy4flash-free as "Hy4 flash
+// (FREE)" at x0.00 credits; Tencent's own catalogs (tencent-tokenhub,
+// tencent-token-plan) sell none of them, so a call read from a session
+// file, which names no provider, was unpriced. Only a hy<version> id:
+// another vendor's -free model no catalog prices stays unpriced, as a
+// free tier at one provider says nothing of the model's price elsewhere.
+// Not WorkBuddy's dated trials (hy4-free-trial-202609), whose price
+// nothing lists.
+func hyFree(l string) bool {
+	return strings.HasSuffix(l, "free") && hyID(l[strings.LastIndexByte(l, '/')+1:])
+}
+
+// hyID is whether the lower-cased id's last part, last, is one of
+// Tencent Hy's: hy and a version, as hy4, hy4-flash and hy3-preview.
+// hy-mt3-pro, a translation model priced of its own, is not.
+func hyID(last string) bool {
+	return len(last) > len("hy") && strings.HasPrefix(last, "hy") && last[len("hy")] >= '0' && last[len("hy")] <= '9'
+}
+
+// hyPreviewBase is the Tencent Hy model the lower-cased id l is the
+// preview of, and whether it is one: hy4-preview is hy4, with a path too
+// (aihubmix/hy4-preview). Tencent retired hy4-preview on 2026-12-07 and
+// models.dev took it out of its own catalogs on 12-12 (its 9e0daa58d2), so
+// no maker priced it and its calls had tokens and no cost (lingran7031 on
+// X). While Tencent sold it, it priced it as its release: tencent-tokenhub
+// had hy4-preview at hy4's $0.834 in, $2.501 out and $0.042 cached
+// (intl.cloud.tencent.com/document/product/1300/78937, read 2026-11-24),
+// and hy3-preview at hy3's price until both were taken out or repriced
+// (models.dev be1bc709b1). A catalog that lists the preview itself keeps
+// its own price, as the id is looked up first. Only a hy<version> id:
+// another vendor's preview (glm-5-preview) can be priced apart from its
+// release.
+func hyPreviewBase(l string) (string, bool) {
+	base, ok := strings.CutSuffix(l, "-preview")
+	if !ok || !hyID(base[strings.LastIndexByte(base, '/')+1:]) {
+		return "", false
+	}
+	return base, true
 }
 
 // KimiCodeSessionModel is the Kimi Code model a call in Kimi Code's own
@@ -4312,6 +4364,15 @@ func pricedNamesTo(dst []string, model string) []string {
 	if strings.Contains(l, "-build") {
 		for i, n := len(dst), len(out); i < n; i++ {
 			if base, ok := grokBuildBase(strings.ToLower(strings.TrimSpace(out[i]))); ok && !slices.Contains(out, base) {
+				out = append(out, base)
+			}
+		}
+	}
+	// a Tencent Hy preview's release, after each name above
+	// (hyPreviewBase: hy4-preview → hy4); the check first, as above
+	if strings.Contains(l, "-preview") {
+		for i, n := len(dst), len(out); i < n; i++ {
+			if base, ok := hyPreviewBase(strings.ToLower(strings.TrimSpace(out[i]))); ok && !slices.Contains(out, base) {
 				out = append(out, base)
 			}
 		}
@@ -5032,7 +5093,14 @@ func sharedEntry(p *Provider, m catalog.Model, s settings.Settings) Entry {
 		Images: images, ImageInput: imageInput, Context: ctx, WindowSet: p.ContextOf(m.ID) > 0, MaxContext: m.MaxContext, Output: output, OutputSet: outputOf(s, p.ID, m.ID) > 0, Free: m.Free, Rate: m.Rate, RateWas: m.RateWas, Tag: m.Tag, Tiers: m.Tiers, Released: m.Released,
 		Inputs: InputsOf(m), Outputs: m.OutputModalities, Codex: m.Codex, AgentsV1: m.AgentsV1,
 		AlwaysThinks: m.AlwaysThinks, DynamicTools: m.DynamicTools, DefaultEffort: m.DefaultEffort}
-	if lv, ok := catalog.CodexLevels(m.Codex); ok {
+	lv, ok := catalog.CodexLevels(m.Codex)
+	// A relay's Codex entry with empty supported_reasoning_levels (e.g.
+	// LiteLLM's minimal Codex response for DeepSeek/GLM/Gemini models,
+	// #10989, #8230) leaves reasoning levels unspecified rather than saying
+	// the model has none: keep effortsOf(m). A non-empty list, or another
+	// magpie's own empty list, still wins over models.dev.
+	codexLevels := ok && (len(lv) > 0 || p.IsRemoteMagpie())
+	if codexLevels {
 		// the levels the vendor lists the model at in Codex's shape are
 		// its word, over models.dev's for the same id (Decorate)
 		e.Efforts = lv
@@ -5070,7 +5138,7 @@ func sharedEntry(p *Provider, m catalog.Model, s settings.Settings) Entry {
 	// already. Its subagents take their tasks as text from a magpie-served
 	// lead, so Codex is told V2 for it, where Ultra hands work to them
 	// (codexcat.Entries).
-	if len(override) == 0 && (p.Account == nil || p.Account.Agent != "codex") && len(m.Codex) == 0 {
+	if len(override) == 0 && (p.Account == nil || p.Account.Agent != "codex") && !codexLevels {
 		e.Efforts = withUltra(m.ID, e.Efforts)
 		e.AgentsV2 = slices.Contains(e.Efforts, "ultra")
 	}

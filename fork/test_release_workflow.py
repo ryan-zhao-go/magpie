@@ -55,6 +55,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         ui = source.split("- name: Test routing UI in Chromium and WebKit\n", 1)[1].split("\n      - ", 1)[0]
         self.assertIn("group-answer-timeout.test.cjs", ui)
         self.assertIn("group-member-cap.test.cjs", ui)
+        self.assertIn("group-member-group-effort.test.cjs", ui)
         self.assertIn("model-api-test-staged.test.cjs", ui)
         self.assertIn("model-api-decide.test.cjs", ui)
         self.assertIn("custom-systemone-url.test.cjs", ui)

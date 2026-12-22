@@ -2977,7 +2977,9 @@ body:not(.side-nav) #view-agents > #agents * { scroll-margin-top: calc(var(--hea
 /* narrow: the search takes a line of its own under the tabs */
 #view-agents > .ag-head { flex-wrap: wrap; row-gap: 8px; }
 @media (max-width: 560px) { body:not(.side-nav) #view-agents .ag-q { flex: 1 1 100%; margin-left: 0; } }
-.remote-agents > .usage-note, .ra-device > .usage-note { margin: 0; }
+/* off the Agents page, the computers under the section's folding head */
+.ra-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+:is(.remote-agents, .ra-list) > .usage-note, .ra-device > .usage-note { margin: 0; }
 /* its head, each device's name and Profiles' after it start on one line,
    the one every section's head over its card keeps (Guanran928 on X: the
    head sat on the card's edge, the names 4px in) */
@@ -3343,6 +3345,7 @@ body.window .ag-sk-icon { width: 22px; height: 22px; border-radius: 6px; }
 .gw-url code { flex: 0 1 auto; min-width: 0; font-size: 12px; color: var(--fg-2); overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; user-select: text; }
 .gw-url .copy { flex: none; }
 .gw-url-none { grid-column: 2; padding: 4px 0 2px; font-size: 11.5px; color: var(--muted); }
+.gw-urls-more { grid-column: 2; justify-self: start; margin: 1px 0 2px -7px; font-size: 11.5px; color: var(--muted); }
 /* a gateway key: the copy right beside the masked key, the rest under
    its … (the owner: a copy out in the row's middle looked lost) */
 .gw-keys .acc > .plan + .copy { margin-left: -5px; }
@@ -3468,7 +3471,7 @@ body.window #view-providers .pv-sel { top: calc(var(--head-h, 0px) + var(--find-
 /* the Models head folds the list away: the label, how many, then the chevron (the owner, 12-02: 带旋转的 icon 放在文字后面) */
 .fold { display: inline-flex; align-items: center; gap: 5px; margin-left: -6px; padding: 3px 6px; border-radius: 6px; color: var(--faint); transition: background .12s, color .12s; }
 .fold:hover { background: var(--pill); color: var(--muted); }
-.fold svg { flex: none; transform: rotate(90deg); transition: transform .15s ease-out; }
+.fold svg { flex: none; transform: rotate(90deg); transition: transform .15s var(--ease-out); }
 .fold[aria-expanded="false"] svg { transform: none; }
 .fold .note { font-variant-numeric: tabular-nums; }
 /* Connect folded: the base URL and the key stay in its head, to copy; a
@@ -3819,6 +3822,10 @@ body.panel .row.provider.pv-added::before { border-radius: 10px; }
 .editor .accts .auto-switch :is(.sign-in-moves, .as-wait) { line-height: 1.5; color: var(--fg-2); }
 .editor .accts .auto-switch .as-keep { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--fg-2); }
 .editor .accts .auto-switch .keep-as { max-width: 240px; }
+.editor .accts .pi-pool .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.editor .accts .pi-pool .chip { height: 24px; padding: 0 9px; font-size: 11.5px; }
+.editor .accts .pi-pool .chip.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
 /* Claude Code's interactive mode or -p, with why (claudeModeRow) */
 .claude-mode { display: contents; }
 .cc-run { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 26px; }
@@ -5619,6 +5626,12 @@ input.words.window-in { width: 96px; font-variant-numeric: tabular-nums; }
 #busyLoadRow .who { flex: 1 1 220px; }
 #busyLoadSegs { margin-left: auto; max-width: 100%; }
 #busyLoadSegs > .segs { max-width: 100%; flex-wrap: wrap; }
+/* Sync by itself: seven choices go under their label when narrow and wrap
+   before overflowing a phone-wide window (#10960). */
+.row.pref.sync-auto-row { flex-wrap: wrap; row-gap: 8px; }
+.row.pref.sync-auto-row .who { flex: 1 1 180px; }
+.prefs .row.pref.sync-auto-row .val { max-width: 100%; margin-left: auto; }
+.row.pref.sync-auto-row .segs { max-width: 100%; flex-wrap: wrap; }
 /* the address a refused allow list would shut out, added in one click */
 .row.pref.rule-row .who .allow-fix { display: block; max-width: 100%; margin: 4px 0 0 -7px; overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; color: var(--accent); }
 .row.pref.cors-origin .name { white-space: normal; overflow-wrap: anywhere; }
@@ -6020,6 +6033,45 @@ body.window.mac .modal-grip { top: calc(-1 * var(--grip-h)); }
 .whatsnew .wn-msg { margin: 4px 0 6px; font-size: 12.5px; color: var(--fg-2); }
 .whatsnew .wn-failed .wn-msg { color: var(--red); }
 .whatsnew .wn-acts { display: flex; align-items: center; gap: 12px; font-size: 12.5px; }
+/* long notes (whatsnew.js wnOutline, tw2k on X): a wider sheet, an
+   outline of the kinds and their areas beside the notes, as a Mac
+   sidebar's, the group being read on a quiet ground. Under 640px there is
+   no outline; the group being read is pinned at the notes' top instead
+   (.wn-pin, its bar fitted to the notes' padding there), as is every
+   engine with no container queries */
+.modal .dialog.wn-outlined { width: min(760px, 100%); container-type: inline-size; }
+.whatsnew > .wn-toc { display: none; overflow-y: auto; overscroll-behavior: contain; }
+.whatsnew .wn-pin { position: sticky; top: 0; z-index: 2; grid-column: 1 / -1; height: 0; pointer-events: none; user-select: none; -webkit-user-select: none; }
+.whatsnew .wn-pin > div {
+  position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: baseline; min-width: 0; padding: 7px 0;
+  font-size: 12.5px; line-height: 1.4; white-space: nowrap; background: var(--card); border-bottom: 1px solid var(--line-2);
+  opacity: 0; visibility: hidden; transition: opacity .15s ease, visibility 0s .15s;
+}
+.whatsnew .wn-pin.on > div { opacity: 1; visibility: visible; transition: opacity .15s ease; }
+.whatsnew .wn-pin-k { flex: none; font-weight: calc(600 + var(--ui-shift, 0)); color: var(--fg); }
+.whatsnew .wn-pin-a { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--muted); }
+.whatsnew .wn-pin-a::before { content: "\203A"; margin: 0 6px; }
+@container (min-width: 640px) {
+  .modal .editor.whatsnew.wn-outlined { display: grid; grid-template-columns: 184px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
+  .modal .editor.whatsnew.wn-outlined > * { grid-column: 1 / -1; }
+  .modal .editor.whatsnew.wn-outlined > .ebody { grid-column: 2; grid-row: 2; grid-template-columns: minmax(0, 1fr); }
+  .modal .editor.whatsnew.wn-outlined > .wn-toc {
+    display: flex; flex-direction: column; gap: 1px; grid-column: 1; grid-row: 2; position: relative; min-height: 0;
+    padding: 10px 8px; border-right: 1px solid var(--line-2);
+  }
+  .whatsnew .wn-pin { display: none; }
+}
+.whatsnew .wn-toc-i {
+  display: flex; flex: none; align-items: baseline; gap: 6px; width: 100%; min-height: 26px; padding: 4px 8px; border-radius: 6px;
+  font-size: 12.5px; line-height: 1.4; color: var(--fg-2); text-align: left; transition: background-color .15s ease, color .15s ease;
+}
+.whatsnew .wn-toc-i.wn-toc-sub { padding-left: 20px; font-size: 12px; color: var(--muted); }
+.whatsnew .wn-toc-t { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.whatsnew .wn-toc-i .wn-n { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.whatsnew .wn-toc-i.wn-in { color: var(--fg); }
+.whatsnew .wn-toc-i.on { background: var(--pill); color: var(--fg); font-weight: calc(500 + var(--ui-shift, 0)); }
+@media (hover: hover) and (pointer: fine) { .whatsnew .wn-toc-i:hover { color: var(--fg); } }
+@media (prefers-reduced-motion: reduce) { .whatsnew .wn-toc-i { transition: none; } }
 /* Keep native window chrome outside the scrim and dialog. In particular, the
    macOS traffic lights must never sit on top of modal content. */
 body.window.mac .modal { top: calc(50px / var(--zoom, 1)); padding: 16px 24px 24px; }
