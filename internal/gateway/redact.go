@@ -23,7 +23,7 @@ import (
 
 // maskingFor is the masker for a request whose caller is ctx's, and the
 // ctx to mask on. A key's own setting (access.Key.Redact, y0ngb1n on X)
-// holds where Settings › Privacy says otherwise: off sends the key's
+// holds where Settings › Privacy & Security says otherwise: off sends the key's
 // requests as they are, on masks them with the settings' own rules, or the
 // default ones (masking.WithForced) where the settings mask nothing. A
 // request with no key follows the settings. Every place that masks what
@@ -67,6 +67,46 @@ func redactedHits(ctx context.Context, w http.ResponseWriter, body []byte) (http
 	if m == nil {
 		return w, body, func() {}, maskHits{}, err
 	}
+	masked, h, err := maskJSONHits(ctx, m, body)
+	if err != nil {
+		return w, body, func() {}, maskHits{}, err
+	}
+	// put back even when this request masked nothing: a conversation
+	// the vendor holds part of (Codex's compaction, sealed in
+	// encrypted_content, a session kept on the vendor's side) has
+	// placeholders a turn of only new, unmasked words doesn't carry, and
+	// the model writes them back in its answer
+	rw, done := m.Writer(w)
+	toldGiven(rw, h)
+	done = toldBack(rw, done, &h)
+	return rw, masked, done, h, nil
+}
+
+// toldGiven tells rw, where it asks, the placeholders masking put in the
+// request, those drawn in its pictures last: only one of these is put back
+// where the model misread or miscopied it, never one of somebody else's
+// request (redact.Writer's Given). The model may be going on from pictures
+// the vendor holds, that this request has none of: what it misreads of
+// those stays as it wrote it.
+func toldGiven(rw http.ResponseWriter, h maskHits) {
+	g, ok := rw.(interface{ Given([]string) })
+	if !ok {
+		return
+	}
+	ps := make([]string, 0, len(h.hits))
+	for _, drawn := range []bool{false, true} {
+		for _, x := range h.hits {
+			if x.Image == drawn && x.Placeholder != "" {
+				ps = append(ps, x.Placeholder)
+			}
+		}
+	}
+	g.Given(ps)
+}
+
+// maskJSONHits is body, a JSON one, masked by m, maskingFor's for ctx, and
+// what it swapped: body itself when that is nothing.
+func maskJSONHits(ctx context.Context, m gwmw.Masker, body []byte) ([]byte, maskHits, error) {
 	type out struct {
 		b []byte
 		h maskHits
@@ -74,6 +114,9 @@ func redactedHits(ctx context.Context, w http.ResponseWriter, body []byte) (http
 	began := time.Now()
 	defer noteRedacting(ctx)()
 	ctx, unread := masking.WithUnread(ctx)
+	if !bodyHas(body, "image/") && !bodyHas(body, `image\/`) {
+		ctx = masking.WithNoImages(ctx)
+	}
 	o, err := gwmw.Safely(func() out {
 		if t, ok := m.(gwmw.ContextTeller); ok {
 			b, hits := t.JSONHitsContext(ctx, body)
@@ -91,19 +134,12 @@ func redactedHits(ctx context.Context, w http.ResponseWriter, body []byte) (http
 		err = blocked(o.h)
 	}
 	if err != nil {
-		return w, body, func() {}, maskHits{}, err
+		return nil, maskHits{}, err
 	}
 	if o.h.n == 0 { // only values sent as written: told, nothing masked
 		o.b = body
 	}
-	// put back even when this request masked nothing: a conversation
-	// the vendor holds part of (Codex's compaction, sealed in
-	// encrypted_content, a session kept on the vendor's side) has
-	// placeholders a turn of only new, unmasked words doesn't carry, and
-	// the model writes them back in its answer
-	rw, done := m.Writer(w)
-	done = toldBack(rw, done, &o.h)
-	return rw, o.b, done, o.h, nil
+	return o.b, o.h, nil
 }
 
 // toldBack is done, which then tells the request's record what rw put
@@ -144,6 +180,7 @@ func redactedPromptHits(ctx context.Context, w http.ResponseWriter, prompt strin
 	}
 	// put back even with nothing masked, as redactedHits does
 	rw, done := m.Writer(w)
+	toldGiven(rw, h)
 	done = toldBack(rw, done, &h)
 	return rw, masked, done, h, nil
 }
@@ -206,7 +243,7 @@ func hitsOf(hits []gwmw.Hit) maskHits {
 }
 
 // maskBlocked is a request held back: it has a value of a kind the user
-// set to block (Settings › Privacy). It names the kind and the value's
+// set to block (Settings › Privacy & Security). It names the kind and the value's
 // hint, never the value.
 type maskBlocked struct{ hit gwmw.Hit }
 
@@ -215,7 +252,7 @@ func (e maskBlocked) Error() string {
 	if e.hit.Head != "" {
 		one = e.hit.Head + "…, " + one
 	}
-	return fmt.Sprintf("magpie held this request back: Settings › Privacy blocks %s, and it has one (%s). Nothing was sent.", e.hit.Kind, one)
+	return fmt.Sprintf("magpie held this request back: Settings › Privacy & Security blocks %s, and it has one (%s). Nothing was sent.", e.hit.Kind, one)
 }
 
 // blocked is the error for hits with a value to hold the request back
@@ -290,7 +327,7 @@ func maskedAsOf(ctx context.Context) string {
 // unmasked is its own.
 //
 // A magpie that sends a request masked by its own model as written
-// (Settings › Privacy's route, maskRouteFor) needs its own pass to know
+// (Settings › Privacy & Security's route, maskRouteFor) needs its own pass to know
 // there was something to mask, so it masks again.
 func maskedBefore(r *http.Request) (string, bool) {
 	c := callerOf(r)

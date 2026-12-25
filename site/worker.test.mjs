@@ -689,6 +689,9 @@ test("contributors: each language's page gets its own table, and keeps its line 
         asked.push(p);
         const m = p.match(/^\/contributors\/(en|zh|ja)$/);
         if (m) return fragments ? new Response(renderWall(data, m[1]), { headers: { "Content-Type": "text/html" } }) : new Response("nf", { status: 404 });
+        // nothing else of the wall: a checkout the site was deployed from
+        // has the built one on disk
+        if (p.startsWith("/contributors/")) return new Response("nf", { status: 404 });
         try { return new Response(readFileSync(page(p), "utf8"), { headers: { "Content-Type": "text/html; charset=utf-8" } }); } catch { return new Response("nf", { status: 404 }); }
       },
     },
@@ -1242,7 +1245,7 @@ test("the deck: /cards serves its frame in the reader's language, with leave to 
     // with no script or no WebGL, the way to the contributors page
     assert.match(html, /class="dk-none"><a href="\/docs\/(zh\/|ja\/)?contributors"/);
     const data = JSON.parse(html.match(/id="dk-data">([^<]*)</)[1]);
-    assert.ok(data.more.includes("{n}"));
+    assert.ok(data.since);
     assert.ok(data.builds[1].includes("{n}"));
   }
   const head = await worker.fetch(new Request("https://usemagpie.ai/cards", { method: "HEAD" }), env, ctx);
@@ -1269,8 +1272,11 @@ test("contributor card: /c/<id> serves the card in the reader's language, escape
   let res = await get("/c/ada");
   assert.equal(res.status, 200);
   assert.match(res.headers.get("Content-Security-Policy"), /script-src 'self' 'nonce-[^']+'/);
+  // the card draws no one's picture, so the page may load none from outside
+  assert.match(res.headers.get("Content-Security-Policy"), /img-src 'self' data: blob:;/);
   assert.equal(res.headers.get("Vary"), "Accept-Language");
   let html = await res.text();
+  assert.ok(!html.includes("avatars.githubusercontent.com"), "the page names a picture it doesn't show");
   assert.match(html, /<html lang="en">/);
   assert.match(html, /Ada &lt;b&gt; · magpie contributor No\. 0007/);
   assert.ok(!html.includes("<b>"), "the name is escaped");
@@ -1354,6 +1360,27 @@ test("notes: /api/notes sends v0.1.6280's table as rows to an old app, whole wit
     }
   } finally {
     delete BODIES["v0.1.6280"];
+    store.clear();
+  }
+});
+
+// tw2k on X: a release's notes are grouped by area under each kind
+// (notes.mjs). An app from before that drew each ### heading as a section
+// of its own, so an entry would lose its kind there: it gets the notes
+// with no area heading, and an app that says areas=1 gets them as written.
+test("notes: /api/notes takes the area headings out unless the app says areas=1", async () => {
+  store.clear();
+  const en = "## Features\n### Routing\n- Groups fall back\n### Interface\n- Replays scroll\n\n## Bug Fixes\n### Other\n- A fix\n\n### Install\n\nDownload it.";
+  const zh = "## 新功能\n### 路由\n- 分组回退\n### 界面\n- 回放可滚动\n\n### 安装\n\n下载。";
+  BODIES["v0.1.7000"] = `${en}\n\n<!-- lang:zh -->\n\n${zh}\n`;
+  try {
+    const ask = async (q) => (await get("/api/notes?after=0.1.6999&upto=0.1.7000" + q)).body.releases[0].notes;
+    assert.equal(await ask(""), "## Features\n- Groups fall back\n- Replays scroll\n\n## Bug Fixes\n- A fix\n\n### Install\n\nDownload it.");
+    assert.equal(await ask("&lang=zh&tables=1"), "## 新功能\n- 分组回退\n- 回放可滚动\n\n### 安装\n\n下载。");
+    assert.equal(await ask("&areas=1&tables=1"), en);
+    assert.equal(await ask("&lang=zh&areas=1"), zh);
+  } finally {
+    delete BODIES["v0.1.7000"];
     store.clear();
   }
 });

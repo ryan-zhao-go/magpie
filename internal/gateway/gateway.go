@@ -29,6 +29,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/artifact"
 	"github.com/yetone/magpie/internal/awake"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/codexrelay"
@@ -38,6 +39,7 @@ import (
 	"github.com/yetone/magpie/internal/gwmw"
 	"github.com/yetone/magpie/internal/gwtool"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/masking"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/pluginrt"
@@ -98,6 +100,9 @@ func claudeFolderID(id string) bool {
 // agentOf is the agent a request came from: the one its token names
 // (TokenFor), else the one its User-Agent does.
 func agentOf(r *http.Request) string {
+	if r.URL.Path == ClaudeCheckPath {
+		return "claude" // its hook, sent with axios's User-Agent
+	}
 	if id := pathAgent(r); id != "" {
 		return id
 	}
@@ -366,7 +371,7 @@ const (
 	movedStandIn     = "stand-in"     // a model magpie doesn't serve: the one the agent's config names
 	movedCodexTurn   = "codex-turn"   // Codex's memory or auto-review call: its last turn's model
 	movedCodexFollow = "codex-follow" // Codex's memory call on a bare default of its own magpie serves, nothing set for it: the conversation's model
-	movedPrivacy     = "privacy"      // a request masking would change: Settings › Privacy's model for it
+	movedPrivacy     = "privacy"      // a request masking would change: Settings › Privacy & Security's model for it
 )
 
 // standIn is StandIn's model for one magpie shows no entry for: not a
@@ -507,11 +512,25 @@ func SavedURL() string { return "http://" + settings.SavedAddr() }
 // listening on every interface is reached here on loopback.
 func URL() string {
 	a := Addr()
-	if h, p, err := net.SplitHostPort(a); err == nil && (h == "" || net.ParseIP(h) != nil && net.ParseIP(h).IsUnspecified()) {
-		a = net.JoinHostPort("127.0.0.1", p)
+	// the last address's URL, kept: every agent's wiring asks for it,
+	// dozens of times a page's list of agents, and each parsed the
+	// address twice and joined the URL again
+	if u := lastURL.Load(); u != nil && u.addr == a {
+		return u.url
 	}
-	return "http://" + a
+	b := a
+	if h, p, err := net.SplitHostPort(a); err == nil && (h == "" || net.ParseIP(h) != nil && net.ParseIP(h).IsUnspecified()) {
+		b = net.JoinHostPort("127.0.0.1", p)
+	}
+	u := &addrURL{addr: a, url: "http://" + b}
+	lastURL.Store(u)
+	return u.url
 }
+
+// addrURL is a listen address and URL's answer for it.
+type addrURL struct{ addr, url string }
+
+var lastURL atomic.Pointer[addrURL]
 
 // Window says this process shows the routing of the gateway it serves:
 // the app's window (a tray's too, when opened) or magpie web's page, and
@@ -689,6 +708,9 @@ type Call struct {
 	// maskIn: the request went as written (unredactedRoute) with masking
 	// on, so an observer is handed its body masked here, not as it went
 	maskIn *laterMasked
+	// told: what a Skydive session says as it goes on, for its reply
+	// (skydive_open.go)
+	told *skydiveNotes
 	// refused: magpie answered the call itself before any provider was
 	// asked (a model disabled or left unticked, one it doesn't know, a
 	// key's limits), so app.log has its line once an hour at most
@@ -733,6 +755,9 @@ type Server struct {
 	// when a request names none, once its API's own default cut a reply
 	// that said nothing (voidRoom)
 	voidRooms map[string]int
+	// voidMores is the reply limits requests named that models spent on
+	// reasoning alone, asked for more from the start (void_more.go)
+	voidMores voidMores
 	// refusedThinking is the thinking blocks each provider and account
 	// refused as signed for another conversation (thinking_bound.go)
 	refusedThinking map[string]bool
@@ -758,6 +783,9 @@ type Server struct {
 	// outputCaps are the reply limits providers said were the most they
 	// take when they turned a larger one away (maxoutput.go)
 	outputCaps outputCaps
+	// onlySamplings are the one values servers said they take a sampling
+	// field at (only_sampling.go, #5877)
+	onlySamplings onlySamplings
 	// codexTurns is the model each Codex last had a turn of its own
 	// answered on, by caller (codexMemoryStandIn)
 	codexTurns sync.Map
@@ -808,6 +836,8 @@ type Server struct {
 	sockets clientSockets
 	// realtimes are the Realtime API sessions being served (realtime.go)
 	realtimes realtimeSessions
+	// skydives are the Skydive sessions carried (skydive_relay.go)
+	skydives skydiveRelays
 	// what it serves other computers TLS with, nil without (tls.go)
 	tls *tlsServer
 	// the images described for models that can't see them (vision.go);
@@ -909,7 +939,7 @@ func (s *Server) RouteCall(route int64) (Call, bool) {
 	}
 	for i := len(s.recent) - 1; i >= 0; i-- {
 		if route != 0 && s.recent[i].Route == route {
-			return s.recent[i], true
+			return s.recent[i].withTold(), true
 		}
 	}
 	return Call{}, false
@@ -925,7 +955,7 @@ func (s *Server) RecentCall(id uint64) (Call, bool) {
 	}
 	for _, c := range s.recent {
 		if c.ID == id {
-			return c, true
+			return c.withTold(), true
 		}
 	}
 	return Call{}, false
@@ -1144,7 +1174,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		}
 	})
 	defer stopLimits()
-	// what it starts beside the server ends before it returns (loops.go)
+	// what it starts beside the server ends before it returns (loops.go),
+	// and what waits to be written is written, a server that fails while
+	// ctx goes on included: ctx ends for all of it then too (ended)
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	var bg loops
 	freshCtx, stopFresh := context.WithCancel(ctx)
 	defer stopFresh()
@@ -1172,75 +1206,99 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	srv := &http.Server{Handler: s.closesWhenHandedOff(s.Front()), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 5 * time.Minute, ConnState: s.unread.note, ConnContext: callerConn}
 	// what the magpie serving the gateway does, and only it: at once, or
 	// once another magpie on this config folder lets go of it (serving.go:
-	// a Kubernetes rolling update's old pod, draining)
-	releaseServing := holdServing(ctx, servingLockPath(), func() {
+	// a Kubernetes rolling update's old pod, draining). Its loops are
+	// counted on their own: the lock is let go once they have ended, so
+	// the next magpie's never run beside one still ending (#11292)
+	var work loops
+	workCtx, stopWork := context.WithCancel(ctx)
+	releaseServing := holdServing(workCtx, servingLockPath(), func() {
+		ctx := workCtx // each loop below ends with the work, not with ctx
 		// the magpie serving the gateway, and only it, keeps the saved accounts
 		// signed in, so two never refresh one sign-in at once
-		bg.Go("provider.KeepLoginsAlive", func() { provider.KeepLoginsAlive(ctx) })
+		work.Go("provider.KeepLoginsAlive", func() { provider.KeepLoginsAlive(ctx) })
 		// and tells the request hooks of an account to sign in again
-		bg.Go("keepHooksToldOfSignIns", func() { keepHooksToldOfSignIns(ctx) })
+		work.Go("keepHooksToldOfSignIns", func() { keepHooksToldOfSignIns(ctx) })
 		// and signs Codex and Claude Code in to their next account when the
 		// one they are on is spent
-		bg.Go("provider.KeepOnAnAccountWithRoom", func() { provider.KeepOnAnAccountWithRoom(ctx) })
+		work.Go("provider.KeepOnAnAccountWithRoom", func() { provider.KeepOnAnAccountWithRoom(ctx) })
+		work.Go("provider.KeepCodexContinuing", func() { provider.KeepCodexContinuing(ctx) })
 		// and has the Codex app read its provider again as magpie becomes it
 		// for a used-up ChatGPT account, and after (its Send greys otherwise)
-		bg.Go("provider.KeepCodexAppOnItsProvider", func() { provider.KeepCodexAppOnItsProvider(ctx, s.CodexBusy) })
+		work.Go("provider.KeepCodexAppOnItsProvider", func() { provider.KeepCodexAppOnItsProvider(ctx, s.CodexBusy) })
 		// and, when settings say to, starts its accounts' next windows as the last reset
-		bg.Go("provider.KeepCodexWindowsWarm", func() { provider.KeepCodexWindowsWarm(ctx) })
-		bg.Go("provider.KeepClaudeWindowsWarm", func() { provider.KeepClaudeWindowsWarm(ctx, warmClaude) })
+		work.Go("provider.KeepCodexWindowsWarm", func() { provider.KeepCodexWindowsWarm(ctx) })
+		work.Go("provider.KeepClaudeWindowsWarm", func() { provider.KeepClaudeWindowsWarm(ctx, warmClaude) })
 		// and signs agy in to its next account when the one it is on runs
 		// low, when the user turned that on (#1908)
-		bg.Go("provider.KeepAgyOnAnAccountWithRoom", func() { provider.KeepAgyOnAnAccountWithRoom(ctx) })
+		work.Go("provider.KeepAgyOnAnAccountWithRoom", func() { provider.KeepAgyOnAnAccountWithRoom(ctx) })
 		// and keeps Antigravity's fast-tools plugin starting a magpie that
 		// is there, once it is on
-		bg.Go("keepFastTools", keepFastTools)
+		work.Go("keepFastTools", keepFastTools)
 		// and spends a Codex reset about to run out unused, for the accounts
 		// that let it
-		bg.Go("provider.KeepResetsFromRunningOut", func() { provider.KeepResetsFromRunningOut(ctx) })
+		work.Go("provider.KeepResetsFromRunningOut", func() { provider.KeepResetsFromRunningOut(ctx) })
 		// and checks the WorkBuddy accounts in for the day's credits
-		bg.Go("provider.KeepWorkBuddyCheckedIn", func() { provider.KeepWorkBuddyCheckedIn(ctx) })
+		work.Go("provider.KeepWorkBuddyCheckedIn", func() { provider.KeepWorkBuddyCheckedIn(ctx) })
 		// and the Trae CN accounts (#694), and the MiniMax Code ones (#811)
-		bg.Go("provider.KeepTraeCheckedIn", func() { provider.KeepTraeCheckedIn(ctx) })
-		bg.Go("provider.KeepMiniMaxCheckedIn", func() { provider.KeepMiniMaxCheckedIn(ctx) })
+		work.Go("provider.KeepTraeCheckedIn", func() { provider.KeepTraeCheckedIn(ctx) })
+		work.Go("provider.KeepMiniMaxCheckedIn", func() { provider.KeepMiniMaxCheckedIn(ctx) })
 		// and the Qoder ones' daily credits
-		bg.Go("provider.KeepQoderCheckedIn", func() { provider.KeepQoderCheckedIn(ctx) })
+		work.Go("provider.KeepQoderCheckedIn", func() { provider.KeepQoderCheckedIn(ctx) })
 		// and the accounts of the plugins that check in themselves
-		bg.Go("provider.KeepPluginsCheckedIn", func() { provider.KeepPluginsCheckedIn(ctx) })
+		work.Go("provider.KeepPluginsCheckedIn", func() { provider.KeepPluginsCheckedIn(ctx) })
 		// and the relays' accounts whose daily check-in the user turned on
-		bg.Go("provider.KeepRelaysCheckedIn", func() { provider.KeepRelaysCheckedIn(ctx) })
+		work.Go("provider.KeepRelaysCheckedIn", func() { provider.KeepRelaysCheckedIn(ctx) })
 		// and counts the calls those plugins' accounts made outside magpie
 		// (Cursor's editor and cursor-agent) on the Usage page
-		bg.Go("usage.KeepOutsideCallsRead", func() { usage.KeepOutsideCallsRead(ctx) })
+		work.Go("usage.KeepOutsideCallsRead", func() { usage.KeepOutsideCallsRead(ctx) })
+		// and counts the calls CC Switch recorded that magpie doesn't, so a
+		// user who comes from it keeps their history (huige545 on X)
+		work.Go("usage.KeepCCSwitchRead", func() { usage.KeepCCSwitchRead(ctx) })
+		// and moves usage.jsonl into a gzipped part of the log once it is
+		// long, so a gateway that runs for months doesn't grow it forever
+		work.Go("usage.KeepLogRotated", func() { usage.KeepLogRotated(ctx) })
 		// and moves the built-in subscriptions being retired onto their plugins
-		bg.Go("provider.KeepRetiringMoved", func() { provider.KeepRetiringMoved(ctx) })
+		work.Go("provider.KeepRetiringMoved", func() { provider.KeepRetiringMoved(ctx) })
 		// and makes a signed-in plugin's search API the web search's while
 		// none was ever set up (#7632)
-		bg.Go("provider.KeepSearchAdopted", func() { provider.KeepSearchAdopted(ctx) })
+		work.Go("provider.KeepSearchAdopted", func() { provider.KeepSearchAdopted(ctx) })
 		// and looks up which region the Claude accounts' way out to the
 		// internet is in, through each of their proxies (internal/egress)
-		bg.Go("egress.Keep", func() { egress.Keep(ctx, provider.ClaudeProxies) })
+		work.Go("egress.Keep", func() { egress.Keep(ctx, provider.ClaudeProxies) })
 		// and fetches the partner list every hour, asked for or not
-		bg.Go("provider.KeepPartnersFresh", func() { provider.KeepPartnersFresh(ctx) })
-		bg.Go("provider.KeepPluginsListed", func() { provider.KeepPluginsListed(ctx) }) // models a plugin's vendor drops or adds, while magpie runs
-		bg.Go("provider.KeepNewListed", func() { provider.KeepNewListed(ctx) })         // accounts signed in after the gateway started
+		work.Go("provider.KeepPartnersFresh", func() { provider.KeepPartnersFresh(ctx) })
+		work.Go("provider.KeepPluginsListed", func() { provider.KeepPluginsListed(ctx) }) // models a plugin's vendor drops or adds, while magpie runs
+		work.Go("provider.KeepNewListed", func() { provider.KeepNewListed(ctx) })         // accounts signed in after the gateway started
 		// and renews the plugins' sign-ins as they come due, used or not (#5080)
-		bg.Go("provider.KeepPluginsSignedIn", func() { provider.KeepPluginsSignedIn(ctx) })
+		work.Go("provider.KeepPluginsSignedIn", func() { provider.KeepPluginsSignedIn(ctx) })
 		// and those a signed-in account's vendor adds (a ChatGPT plan's new GPT)
-		bg.Go("provider.KeepAccountsListed", func() { provider.KeepAccountsListed(ctx) })
+		work.Go("provider.KeepAccountsListed", func() { provider.KeepAccountsListed(ctx) })
 		// and fetches the lists of the providers the user asked to keep fresh (#2135)
-		bg.Go("provider.KeepListsFresh", func() { provider.KeepListsFresh(ctx) })
+		work.Go("provider.KeepListsFresh", func() { provider.KeepListsFresh(ctx) })
 		// and follows a Remote magpie's list as it changes there (KaCli)
-		bg.Go("provider.KeepRemoteListsFollowed", func() { provider.KeepRemoteListsFollowed(ctx) })
+		work.Go("provider.KeepRemoteListsFollowed", func() { provider.KeepRemoteListsFollowed(ctx) })
 		// and reads the group rate of each key of a relay given a top-up rate (@YIXIE233 on X)
-		bg.Go("provider.KeepKeyRatesRead", func() { provider.KeepKeyRatesRead(ctx) })
+		work.Go("provider.KeepKeyRatesRead", func() { provider.KeepKeyRatesRead(ctx) })
 		// and keeps the community's plugins up to date, noting others' updates, and the Bun they run on
-		bg.Go("plugin.KeepUpdated", func() { plugin.KeepUpdated(ctx) })
-		bg.Go("plugin.KeepBunUpdated", func() { plugin.KeepBunUpdated(ctx) })
+		work.Go("plugin.KeepUpdated", func() { plugin.KeepUpdated(ctx) })
+		work.Go("plugin.KeepBunUpdated", func() { plugin.KeepBunUpdated(ctx) })
+		// and executes declarative endpoints.schedules for active local artifacts
+		work.Go("artifact.KeepEndpointSchedules", func() { artifact.KeepEndpointSchedules(ctx) })
 		for _, f := range WhileServing {
-			bg.Go(loopName(f), func() { f(ctx) })
+			work.Go(loopName(f), func() { f(ctx) })
 		}
 	})
-	defer releaseServing()
+	// letGo ends that work, waits for it, for loopsEndFor at most, and
+	// lets the lock go: as ctx ends, beside the drain, or as the server
+	// fails before
+	letGo := sync.OnceFunc(func() {
+		stopWork()
+		if still := work.end(); len(still) > 0 {
+			log.Printf("gateway: letting go of %s with %s still running %s after its end: the next magpie's work may begin beside it", servingLockFile, strings.Join(still, ", "), loopsEndFor)
+		}
+		releaseServing()
+	})
+	defer letGo()
 	// and keeps macOS from App Napping the process the agents wait on (#6261)
 	defer awake.NoNap()()
 	// and, when settings say to, keeps the computer awake while agents work
@@ -1262,8 +1320,9 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	go func() {
 		defer close(drained)
 		<-ctx.Done()
-		// the work only it does ended with ctx: the next magpie takes it
-		releaseServing()
+		// the work only it does ends with ctx, and the next magpie takes
+		// it then: beside the drain, which waits for none of it
+		go letGo()
 		s.endStreams()
 		c, cancel := context.WithTimeout(context.Background(), s.drainFor())
 		defer cancel()
@@ -1275,6 +1334,12 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 			s.stopAccepting()
 			s.unread.wait(c)
 		}
+		cutsNothing := s.handingOver() || s.grace.Load() > 0
+		if !cutsNothing {
+			// before Shutdown, which would wait for the requests these
+			// agents have in flight
+			stopArtifactWork(errQuitEarly)
+		}
 		// a socket's connection was taken from the server (hijacked), so
 		// Shutdown doesn't wait for it: each ends after its turn in flight
 		sockets := make(chan struct{})
@@ -1284,29 +1349,52 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		go func() { defer close(sockets); s.sockets.drain(c); s.realtimes.wait(c) }()
 		s.shutdownServer(srv, c)
 		<-sockets
+		// nor has a Skydive session: it goes on while anything else does
+		s.skydives.end()
 		// An inline description may still have to save after its request
 		// ended, or was canceled: wait for every such description to save or
 		// give up, rather than have the next start describe the images again.
 		if !s.waitSightSaves(c) {
 			log.Printf("gateway: ending before image descriptions could all be saved; the next start may describe them again")
 		}
+		// an agent at work on a page's comment ends with the magpie its
+		// answer goes to, and its thread says so
+		if cutsNothing {
+			artifactWork.wait(c)
+		}
+		stopArtifactWork(errQuitEarly)
+		w, stopWaiting := context.WithTimeout(context.Background(), shortDrain)
+		defer stopWaiting()
+		if still := artifactWork.wait(w); still != nil {
+			log.Printf("gateway: ending before %s", strings.Join(still, ", "))
+		}
 		s.subscription.abortAll()
 		close(s.sessionsSaved)
-		provider.FlushServed() // what answered last, kept for the next start and the CLI
-		flushSticks()          // who answered which conversation, for the next start or the magpie handed over to
-		redact.FlushSent()     // how each text sent was masked, so the next start sends it the same
-		// the MCP servers the hub started end with the gateway
+		provider.FlushServed()       // what answered last, kept for the next start and the CLI
+		provider.FlushQuotaHistory() // the accounts' readings since the last write
+		provider.FlushClientShapes() // the headers a test asked as Claude Code or Codex goes with
+		flushSticks()                // who answered which conversation, for the next start or the magpie handed over to
+		redact.FlushSent()           // how each text sent was masked, so the next start sends it the same
+		// the MCP servers the hub started end with the gateway, and so do the
+		// browsers an agent left open at an artifact
 		StopHub()
+		CloseAllReplSessions()
 	}()
+	// ended waits for the drain and what it writes, then for every loop
+	// started beside the server, once ctx has ended: none writes into the
+	// config folder once this returns
+	ended := func() {
+		s.unread.stop()
+		<-drained
+		if still := endLoops(&bg, &work); len(still) > 0 {
+			log.Printf("gateway: ending with %s still running %s after its end", strings.Join(still, ", "), loopsEndFor)
+		}
+	}
 	for {
 		err := srv.Serve(ln)
 		// or stopAccepting closed it: what this one took finishes once ctx ends
 		if err == nil || errors.Is(err, http.ErrServerClosed) || s.notAccepting.Load() {
-			s.unread.stop()
-			<-drained
-			// ctx has ended, and with it every loop started beside the
-			// server: none writes into the config folder once this returns
-			bg.end()
+			ended()
 			return nil
 		}
 		// Relisten closed it to move the gateway: serve the one it opened
@@ -1314,6 +1402,13 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		next := s.ln
 		s.lnMu.Unlock()
 		if next == ln {
+			// The server failed. Returning at once left its drain, and the
+			// saves in it, to begin whenever the caller's ctx ended, with
+			// no one waiting for them: `magpie serve` exited without the
+			// last seconds of what was sent, and the window's next gateway
+			// could start beside a drain that ends the hub's servers.
+			stop()
+			ended()
 			return err
 		}
 		ln = next
@@ -1354,8 +1449,9 @@ func (s *Server) Handler() http.Handler {
 	// a socket's turns go through all of it again (socketEntry); the
 	// agent's Retry-After is bounded on the way out (retryCapped); a
 	// caller the gateway is shared with isn't told how it was routed
-	// (routingUntold)
-	return socketEntry(s.dumpFirst(retryCapped(s.counted(headerLogged(holdCatalog(corsGuard(callerGuard(routingUntold(readOnlyGuard(mux, keySurfaceGuard(mux, withCaller(keptBodyRequests(keyLimited(remoteHeld(agentHeld(s.keySessions(mux, s.keySlots(mux, mux))))))))))))))))))
+	// (routingUntold); a voice call's id is out of the address before
+	// any of it can log one (takeVoiceCall)
+	return socketEntry(s.dumpFirst(voiceCallTaken(retryCapped(s.counted(headerLogged(holdCatalog(corsGuard(callerGuard(routingUntold(readOnlyGuard(mux, keySurfaceGuard(mux, withCaller(keptBodyRequests(keyLimited(remoteHeld(agentHeld(s.keySessions(mux, s.keySlots(mux, mux)))))))))))))))))))
 }
 
 // artifactAPIRoutes are an artifact page's runtime (its _api), which
@@ -1369,15 +1465,31 @@ func (s *Server) artifactAPIRoutes(mux interface {
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"live", s.artifactLive)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"publish", s.artifactPublish)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"meta", s.artifactMeta)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"search", s.artifactSearch)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"upload", s.artifactUpload)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"assets", s.artifactAssets)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"sample", s.artifactSample)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"comments", s.artifactComments)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"comment-image", s.artifactCommentImageUpload)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"comment-image/{img}", s.artifactCommentImage)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"tts", s.artifactTTS)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"dictation", s.artifactDictation)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"mcp", s.artifactMCP)
 	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"files", s.artifactFiles)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"reads", s.artifactReads)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"reads/events", s.artifactReadsEvents)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"session", s.artifactSession)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"session/events", s.artifactSessionEvents)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"endpoints", s.artifactEndpoints)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"server", s.artifactServer)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"server/events", s.artifactServerEvents)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"call", s.artifactCall)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"call/ws", s.artifactCallWS)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"desktop", s.artifactDesktop)
+	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"desktop/events", s.artifactDesktopEvents)
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"shell", s.artifactShellEvents)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"shell", s.artifactShellAction)
+	mux.HandleFunc("POST "+ArtifactPagePath+"{ref}/"+artifactAPIDir+"telemetry", s.artifactTelemetry)
 }
 
 // routes are the client APIs, each by its pattern: readOnlyGuard reads
@@ -1409,6 +1521,7 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("POST /api/chat", s.ollamaChat(false))
 	mux.HandleFunc("POST /api/generate", s.ollamaChat(true))
 	mux.HandleFunc("GET /v1/magpie/quotas", s.quotas)
+	mux.HandleFunc("POST "+ClaudeCheckPath, s.claudeCheck)
 	// CLIProxyAPI's management API, its usage reads alone, for a reader
 	// of a hub's limits (T3 Code, #7402; cliproxy_mgmt.go)
 	mux.HandleFunc(mgmtAuthFilesPattern, s.mgmtAuthFiles)
@@ -1426,12 +1539,15 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("GET "+update.UpstreamPath+"{sum}", s.updateFile)
 	mux.HandleFunc("GET "+provider.RemoteAgentModelsPath, s.sharedAgentModels)
 	mux.HandleFunc("POST "+AgentConfigPath, s.agentConfig)
+	mux.HandleFunc("POST "+provider.RemoteAgentReportPath, s.agentReport)
 	mux.HandleFunc("POST "+provider.RemoteRefreshPath, s.quotaCardsRefresh)
 	mux.HandleFunc("POST "+provider.RemoteCodexResetPath, s.codexReset)
 	mux.HandleFunc("GET /v1/magpie/route", s.sessionRoute)
+	mux.HandleFunc("GET "+provider.RemotePlanPath, s.remotePlan)
 	mux.HandleFunc("GET "+StatuslinePath, s.statusline)
 	mux.HandleFunc("POST "+StatuslinePath, s.statusline)
 	mux.HandleFunc("GET /v1/magpie/trace", s.gatewayTrace)
+	mux.HandleFunc("GET "+DoctorPath, s.doctor)
 	// a rest lifted from a magpie here that doesn't serve the gateway
 	// (unrest_owner.go)
 	mux.HandleFunc("POST "+UnrestPath, s.unrestAsked)
@@ -1528,6 +1644,11 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("POST /audio/transcriptions", s.transcribe("/audio/transcriptions", "transcriptions"))
 	mux.HandleFunc("GET /v1/realtime", s.realtime)
 	mux.HandleFunc("GET /realtime", s.realtime)
+	// Codex joining a voice call, whose id takeVoiceCall took off the path
+	mux.HandleFunc("GET "+voiceLivePath, s.codexVoice)
+	// ChatGPT's desktop sessions, their signalling alone (skydive.go)
+	mux.HandleFunc("POST /v1/realtime/sd", s.skydive)
+	mux.HandleFunc("POST /realtime/sd", s.skydive)
 	mux.HandleFunc("POST /v1/audio/translations", s.transcribe("/audio/translations", "translations"))
 	mux.HandleFunc("POST /audio/translations", s.transcribe("/audio/translations", "translations"))
 	mux.HandleFunc("POST /v1/audio/speech", s.speak)
@@ -1543,9 +1664,13 @@ func (s *Server) routes() *routeMux {
 		mux.HandleFunc(m+" "+NativePath+"{provider}/{path...}", s.native)
 	}
 	mux.HandleFunc("POST "+claudeMCPPath+"{token}", s.subscription.mcpCall)
+	mux.HandleFunc("POST "+visitorRunPath+"{run}/v1/messages", s.visitorRunMessages)
+	mux.HandleFunc(visitorRunPath+"{run}/mcp", visitorRunMCP)
 	mux.HandleFunc("/mcp/{name}", s.mcpProxy)
 	mux.HandleFunc("/mcp/run/{name}", runMCP)
 	mux.HandleFunc(SearchMCPPath, s.searchMCP)
+	mux.HandleFunc("POST "+FirecrawlSearchPath, s.firecrawlSearch)
+	mux.HandleFunc(FirecrawlPath+"/", firecrawlOther)
 	mux.HandleFunc(VisionMCPPath, s.visionMCP)
 	mux.HandleFunc(MemoryMCPPath, s.memoryMCP)
 	mux.HandleFunc(SessionsMCPPath, s.sessionsMCP)
@@ -1553,6 +1678,7 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc(MailboxMCPPath, s.mailboxMCP)
 	mux.HandleFunc(ArtifactsMCPPath, s.artifactsMCP)
 	// an artifact's page and files, in a sandbox of their own (artifacts_mcp.go)
+	mux.HandleFunc("GET "+ArtifactLibsPath+"{name}", s.artifactLib)
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}", s.artifactPage)
 	mux.HandleFunc("GET "+ArtifactPagePath+"{ref}/{path...}", s.artifactPage)
 	s.artifactAPIRoutes(mux)
@@ -1571,8 +1697,9 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("GET /v1beta/models", s.geminiModels)
 	mux.HandleFunc("POST /v1beta/models/{call...}", s.gemini)
 	mux.HandleFunc("POST "+interactionsPath, s.interactions)
+	mux.HandleFunc("POST "+interactionsQuotaPath, s.interactions)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, provider.Chat, http.StatusNotFound, "magpie serves /v1/chat/completions, /v1/responses, /v1/messages, /v1/systemone, /v1/images/generations, /v1/images/edits, /v1/videos, /v1/embeddings, /v1/rerank, /v1/decisions, /v1/audio/transcriptions, /v1/audio/translations, /v1/audio/speech, /v1/realtime (WebSocket), /v1beta/models/* and /v1beta/interactions")
+		writeError(w, provider.Chat, http.StatusNotFound, "magpie serves /v1/chat/completions, /v1/responses, /v1/messages, /v1/systemone, /v1/images/generations, /v1/images/edits, /v1/videos, /v1/embeddings, /v1/rerank, /v1/decisions, /v1/audio/transcriptions, /v1/audio/translations, /v1/audio/speech, /v1/realtime (WebSocket), /v1/live (Codex's voice, WebSocket), /v1/realtime/sd, /v1beta/models/*, /v1beta/interactions, /v1beta/interactions:createPerUserQuota and /firecrawl/v2/search")
 	})
 	return mux
 }
@@ -1601,7 +1728,7 @@ var catalogSize stamped[struct{}, int]
 
 func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"name": "magpie", "version": Version, "models": catalogSize.get(struct{}{}, func() int { return len(provider.Catalog()) }), "window": Window,
-		"apis": []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/systemone", "/v1beta/models/{model}:generateContent", interactionsPath, "/v1/images/generations", "/v1/images/edits", "/v1/videos", NativePath + "{provider}/{path}", "/v1/embeddings", "/v1/rerank", "/v1/decisions", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/realtime", "/v1/magpie/quotas", "/v1/magpie/quotas/history", AccountsPath, "/v1/magpie/usage", "/v1/magpie/usage/requests", "/v1/magpie/route", StatuslinePath, "/v1/magpie/trace", OwnMCPPath, SearchMCPPath, VisionMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, ImageMCPPath, BrowserMCPPath, ToolsMCPPath, HubMCPAll, HubMCPPath + "{agent}"}}
+		"apis": []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/systemone", "/v1beta/models/{model}:generateContent", interactionsPath, interactionsQuotaPath, "/v1/images/generations", "/v1/images/edits", "/v1/videos", NativePath + "{provider}/{path}", "/v1/embeddings", "/v1/rerank", "/v1/decisions", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/realtime", voiceLivePath, "/v1/realtime/sd", "/v1/magpie/quotas", "/v1/magpie/quotas/history", AccountsPath, "/v1/magpie/usage", "/v1/magpie/usage/requests", "/v1/magpie/route", provider.RemotePlanPath, StatuslinePath, "/v1/magpie/trace", DoctorPath, OwnMCPPath, SearchMCPPath, FirecrawlSearchPath, VisionMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, ImageMCPPath, BrowserMCPPath, ToolsMCPPath, HubMCPAll, HubMCPPath + "{agent}"}}
 	// whether this is the magpie that asked (selfproof.go): told to anyone,
 	// as it proves nothing to one without the secret
 	if n := r.URL.Query().Get(SelfParam); n != "" && len(n) <= 128 {
@@ -1915,24 +2042,6 @@ func (s *Server) codexReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
-// cindyLevels are the levels Cindy is offered of a model with levels
-// efforts: all of them but Codex's Ultra. Cindy's picker offers the
-// levels this list gives (parseModelsListResponse) and hands the one
-// picked to the Codex it runs, whose catalog for a provider's model is
-// Codex's own entry or, for one Codex doesn't know, an entry with no
-// levels (catalogWithModels, nativeCodexFallbackModel). Codex sends Ultra
-// as the multi-agent effort, max or the highest level of that entry, and
-// medium where it has none (ModelInfo::resolve_reasoning_effort), so
-// gpt-6.2-astra, which Codex knows from 0.171 and Cindy's runs 0.166 of,
-// went out at medium when Ultra was picked (Zanghaihuase6m on X). Max is
-// still offered, which is what the gateway sends for Ultra (fitEffort).
-func cindyLevels(efforts []string) []string {
-	if !slices.Contains(efforts, "ultra") {
-		return efforts
-	}
-	return slices.DeleteFunc(slices.Clone(efforts), func(e string) bool { return e == "ultra" })
-}
-
 func modelObject(e provider.Entry) map[string]any {
 	type reasoningLevel struct {
 		Effort string `json:"effort"`
@@ -1950,6 +2059,11 @@ func modelObject(e provider.Entry) map[string]any {
 	m := map[string]any{"id": e.ID, "object": "model", "type": "model", "created": 0, "created_at": "2025-01-01T00:00:00Z",
 		"owned_by": e.Provider.ID, "display_name": e.PlainName(), "reasoning": e.Thinks(), "supported_reasoning_levels": levels,
 		"reasoning_levels": flat}
+	// a routing group's description, the user's note on it (asterwyx on
+	// X); a caller the gateway is shared with has none (notesUntold)
+	if e.Note != "" {
+		m["description"] = e.Note
+	}
 	// the window, as the names clients read it by: a group's context
 	// (magpie group set … context=) included
 	if e.Context > 0 {
@@ -2073,6 +2187,23 @@ func (rs modelRows) row(e provider.Entry, label string) map[string]any {
 	return m
 }
 
+// namedForMagpie gives m, e's row in the list another magpie asks for, the
+// names that magpie calls it by: magpie_label, and in magpie_by the
+// provider serving it, the first in a chain of magpies, for one that names
+// its models by it (provider.UpstreamNames, lcc580 on X). A subscription is
+// its vendor's in both, as that magpie writes them into what a model reads;
+// the name the user gave it here (provider.Provider.Shown) goes beside
+// them, for its lists.
+func namedForMagpie(m map[string]any, e provider.Entry, vendor, shown string) {
+	m["magpie_label"], m["magpie_by"] = vendor, e.ServedBy()
+	if shown != vendor {
+		m["magpie_label_shown"] = shown
+	}
+	if by := e.ServedByShown(); by != e.ServedBy() {
+		m["magpie_by_shown"] = by
+	}
+}
+
 // pricedModelObject is modelObject with the model's pricing, as the list
 // gives it, for the callers the list tells it to.
 func pricedModelObject(r *http.Request, e provider.Entry) map[string]any {
@@ -2167,8 +2298,9 @@ func drawerObjects(r *http.Request) []map[string]any {
 	who, held := keyListHolds(r)
 	named := mediaNamer(r)
 	var out []map[string]any
+	barred := barredFor(heldAs(r)) // kept to other agents
 	for _, p := range provider.All() {
-		if !p.On() || p.DecideOnly() {
+		if !p.On() || p.DecideOnly() || slices.Contains(barred, p.ID) {
 			continue
 		}
 		// less those unticked in its editor, as Settings › Models › Images lists them
@@ -2211,8 +2343,9 @@ func videomakerObjects(r *http.Request) []map[string]any {
 	who, held := keyListHolds(r)
 	named := mediaNamer(r)
 	var out []map[string]any
+	barred := barredFor(heldAs(r)) // kept to other agents
 	for _, p := range provider.All() {
-		if !p.On() || p.DecideOnly() {
+		if !p.On() || p.DecideOnly() || slices.Contains(barred, p.ID) {
 			continue
 		}
 		for _, m := range OfferedVideomakers(p) {
@@ -2248,21 +2381,25 @@ var MediaPaths = map[string]string{
 	catalog.ServesRerank:        "/v1/rerank",
 	catalog.ServesTranscription: "/v1/audio/transcriptions",
 	catalog.ServesSpeech:        "/v1/audio/speech",
+	KindDecision:                "/v1/decisions",
 }
 
 // retrievalObjects are the models of kind's API other than chat, images
 // and video that magpie serves: embedding or rerank models on
 // /v1/embeddings or /v1/rerank (RetrievalModels), text-to-speech or
 // speech-to-text ones on /v1/audio/speech or /v1/audio/transcriptions
-// (provider.AudioModels, those Settings › Models › Speech offers), as a
-// client asks for them (?kind=embedding,rerank,speech,transcription,
-// listKinds) or another magpie does (provider.ServingHeader): "kind" is
-// the API's ("embedding", "rerank", "speech", "transcription"), each
-// provider's by "provider/model", the id the route takes.
+// (provider.AudioModels, those Settings › Models › Speech offers), an
+// OpenAI key's Decisions models on /v1/decisions
+// (provider.OpenAIDecisionModels), as a client asks for them
+// (?kind=embedding,rerank,speech,transcription,decision, listKinds) or
+// another magpie does (provider.ServingHeader; never the Decisions ones,
+// listModels): "kind" is the API's ("embedding", "rerank", "speech",
+// "transcription", "decision"), each provider's by "provider/model", the
+// id the route takes.
 // supported_endpoint_types is new-api's word for the route, which Cherry
 // Studio's new-api provider reads the model's kind from (listModels.ts
-// ENDPOINT_TYPE_ALIASES: "embeddings", "jina-rerank"); an audio model's
-// has no such word, and says none. Models disabled in magpie are left
+// ENDPOINT_TYPE_ALIASES: "embeddings", "jina-rerank"); an audio or
+// Decisions model's has no such word, and says none. Models disabled in magpie are left
 // out, and so are those unticked in their provider's editor
 // (provider.HiddenAPIModels; a request that names one is still served),
 // and a gateway key held to some models or accounts is told of those
@@ -2273,7 +2410,7 @@ func retrievalObjects(r *http.Request, kind string) []map[string]any {
 	switch kind {
 	case catalog.ServesRerank:
 		ends = []string{"jina-rerank"}
-	case catalog.ServesSpeech, catalog.ServesTranscription:
+	case catalog.ServesSpeech, catalog.ServesTranscription, KindDecision:
 		ends = nil
 	}
 	var out []map[string]any
@@ -2310,8 +2447,9 @@ func retrievalListed(r *http.Request, kind string) []listedModel {
 		who = access.Identity{}
 	}
 	var out []listedModel
+	barred := barredFor(heldAs(r)) // kept to other agents
 	for _, p := range provider.All() {
-		if !p.On() || p.DecideOnly() {
+		if !p.On() || p.DecideOnly() || slices.Contains(barred, p.ID) {
 			continue
 		}
 		for _, m := range apiListed(p, kind, who) {
@@ -2328,16 +2466,33 @@ func retrievalListed(r *http.Request, kind string) []listedModel {
 // them: its speech or transcription models as Settings › Models › Speech
 // offers them (AudioModels: the user's own, a plugin's own list's, the
 // vendor's list's and the preset's), its embedding or rerank models as
-// their routes take them (RetrievalModels).
+// their routes take them (RetrievalModels), an OpenAI key's Decisions
+// models as its editor's Decisions row has them ticked.
 func servedModels(p provider.Provider, kind string) []catalog.Model {
-	if kind != catalog.ServesSpeech && kind != catalog.ServesTranscription {
+	return servedModelsOf(p, kind, p.AudioModels)
+}
+
+// servedModelsOf is servedModels with p's audio models from audio, called
+// only when they are wanted: a list of every kind reads them once
+// (MediaModels). What audio gives is only read.
+func servedModelsOf(p provider.Provider, kind string, audio func() []catalog.Model) []catalog.Model {
+	var out []catalog.Model
+	switch kind {
+	case KindDecision:
+		for _, id := range p.OpenAIDecisionModels() {
+			if p.OpenAIDecides(id) { // one unticked is served by no route
+				out = append(out, catalog.Model{ID: id})
+			}
+		}
+		return out
+	case catalog.ServesSpeech, catalog.ServesTranscription:
+	default:
 		return RetrievalModels(p, kind)
 	}
 	if p.ServesNone() {
 		return nil
 	}
-	var out []catalog.Model
-	for _, m := range p.AudioModels() {
+	for _, m := range audio() {
 		if m.Serves == kind {
 			out = append(out, m)
 		}
@@ -2370,11 +2525,12 @@ type EmbeddingModel struct {
 // lists (apiListed of every provider switched on), each named as the
 // agent of that id's list names a chat model: "text-embedding-v4 · Qwen
 // (China)", the name the user gave it, or with Model IDs as names its id.
+// A provider kept to other agents gives it none.
 func EmbeddingModelsFor(agent string) []EmbeddingModel {
 	names := provider.HeldSettings().ModelNames
 	var es []provider.Entry
 	for _, p := range provider.All() {
-		if !p.On() || p.DecideOnly() {
+		if !p.On() || p.DecideOnly() || !p.ServesAgent(agent) {
 			continue
 		}
 		for _, m := range apiListed(p, catalog.ServesEmbedding, access.Identity{}) {
@@ -2430,8 +2586,14 @@ func viaOf(e provider.Entry) []string {
 }
 
 // catalogFor is the catalog as the agent asking is shown it.
+// Another magpie is listed Codex's own levels (ultra, persistent), which
+// it offers its own Codex (provider.CatalogWithCodexLevels); any other
+// agent the levels an API takes (provider.AgentEfforts, #10878).
 func catalogFor(r *http.Request) []provider.Entry {
 	agent := agentOf(r)
+	if r.Header.Get(provider.DrawersHeader) != "" {
+		return keyListed(r, provider.CatalogWithCodexLevels(agent), provider.ModelOff(agent))
+	}
 	shown, _ := provider.CatalogFor(agent)
 	return keyListed(r, shown, provider.ModelOff(agent))
 }
@@ -2461,13 +2623,18 @@ func catalogFor(r *http.Request) []provider.Entry {
 // them listed, Paintings had no model of magpie's (pingqipai3 on X). So it
 // is listed every kind, and so is a gateway key its owner set to be
 // (access.Key.Kinds) for an app of theirs that tells them apart the same
-// way.
+// way. DeepTutor can't ask either, and reads a row's kind from fields of
+// its own: it is listed the kinds it has a page for, so marked
+// (deeptutor_models.go).
 func listKinds(r *http.Request) (k listKind, err error) {
 	q, ok := r.URL.Query()["kind"]
 	if !ok {
 		// a list of ids pasted somewhere (?format=text) stays chat models
 		// and so is a key its owner let list them (access.Key.Kinds,
 		// hanzai on Discord: an app of theirs that can't ask)
+		if deepTutorLists(r) {
+			return listKind{chat: true, image: true, embedding: true, speech: true, transcription: true}, nil
+		}
 		media := (cherryStudio(r) || access.Caller(r.Context()).Kinds) && r.URL.Query().Get("format") != "text"
 		return listKind{chat: true, image: media, video: media, embedding: media, rerank: media}, nil
 	}
@@ -2488,10 +2655,12 @@ func listKinds(r *http.Request) (k listKind, err error) {
 				k.speech = true
 			case "transcription":
 				k.transcription = true
+			case KindDecision:
+				k.decision = true
 			case "all":
-				k = listKind{chat: true, image: true, video: true, embedding: true, rerank: true, speech: true, transcription: true}
+				k = listKind{chat: true, image: true, video: true, embedding: true, rerank: true, speech: true, transcription: true, decision: true}
 			default:
-				return listKind{}, fmt.Errorf("kind %q: /v1/models lists the kinds chat, image, video, embedding, rerank, speech and transcription (or all), comma separated", kind)
+				return listKind{}, fmt.Errorf("kind %q: /v1/models lists the kinds chat, image, video, embedding, rerank, speech, transcription and decision (or all), comma separated", kind)
 			}
 		}
 	}
@@ -2500,7 +2669,7 @@ func listKinds(r *http.Request) (k listKind, err error) {
 
 // listKind is which kinds of model a /v1/models call lists (listKinds).
 type listKind struct {
-	chat, image, video, embedding, rerank, speech, transcription bool
+	chat, image, video, embedding, rerank, speech, transcription, decision bool
 }
 
 // cherryStudio is a request of Cherry Studio's: with the key magpie's link
@@ -2520,6 +2689,11 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	// OpenCode's magpie plugin's (opencode_models.go)
 	if f := r.URL.Query().Get("format"); f == OpenCodeFormat || f == OpenCode2Format {
 		openCodeModels(w, r, f == OpenCode2Format)
+		return
+	}
+	// Codex's own list, at its custom provider's base_url (codexAsksList)
+	if codexAsksList(r) {
+		s.codexCatalog(w, r)
 		return
 	}
 	if waitsForList(r) {
@@ -2542,14 +2716,27 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	if chat {
 		shown := catalogFor(r)
 		if agent := agentOf(r); agent == "claude-desktop" {
-			data = desktopModels(shown, desktopKnowsMythos(r.Header.Get("User-Agent")))
-			data = append(data, DesktopTierRows(shown, data)...)
+			told := !listTrimmed(r)
+			data = desktopModels(shown, desktopKnowsMythos(r.Header.Get("User-Agent")), told)
+			more := DesktopTierRows(shown, data)
+			if told {
+				// the profile this computer's Desktop applies says
+				// nothing of another computer's
+				more = append(more, desktopNamedRows(data)...)
+			}
+			data = append(data, more...)
 		} else if agent == ScienceID {
 			data = scienceModels(shown)
 		} else {
 			labels := provider.LabelsFor(agent, shown)
 			// for another magpie: how it searches the web for each model
 			magpie := r.Header.Get(provider.DrawersHeader) != ""
+			// and each label with no name the user gave a subscription in
+			// it, which is told apart (namedForMagpie)
+			vendors := labels
+			if magpie {
+				vendors = provider.VendorLabels(agent, shown, labels)
+			}
 			searches := magpie && canSearch()
 			// for another magpie, what each model costs here, so its usage
 			// there is counted at the same price: told only to this computer
@@ -2635,11 +2822,16 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			// these fields (cursorLocalModel), Grok Build's agent host
 			// on its own key too (#8838)
 			cursorRuntime := cursorUA(r.Header.Get("User-Agent"))
+			asker, deepTutor := callerOf(r).selves, deepTutorLists(r)
 			for i, e := range rows {
-				if agent == "cindy" {
-					e.Efforts = cindyLevels(e.Efforts)
+				if magpie && listedBack(e, membersOf, asker) {
+					// it would go back to the magpie asking (remote_loop.go)
+					continue
 				}
 				m := rs.row(e, labels[i])
+				if deepTutor {
+					deepTutorChat(m, e)
+				}
 				id, bare := ids[i]
 				if bare {
 					m["id"] = id
@@ -2651,6 +2843,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if magpie {
+					namedForMagpie(m, e, vendors[i], labels[i])
 					if how := webSearchOf(e, searches); how != "" {
 						m["web_search"] = how
 					}
@@ -2658,10 +2851,6 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 					// magpie that is this one's remote too doesn't take
 					// back its own models (catalog's magpie_via.go)
 					m["magpie_via"] = catalog.ViaHere(viaOf(e))
-					// the provider serving it, the first in a chain of
-					// magpies, for one that names its models by it
-					// (provider.UpstreamNames, lcc580 on X)
-					m["magpie_by"] = e.ServedBy()
 					// the logo of the server on the user's computer that
 					// runs it (Ollama's), so that magpie draws its models
 					// apart from this one's others (maohy915 on X)
@@ -2734,6 +2923,22 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	if kinds.transcription || serving {
 		data = append(data, retrievalObjects(r, catalog.ServesTranscription)...)
 	}
+	// an OpenAI key's Decisions models, only when asked for by kind: the
+	// row another magpie reads as "decision" is a model it never chats
+	// with (catalog's DecidersHeader), and gpt-6-luna chats too. For the
+	// same reason one already listed to chat with isn't listed twice: a
+	// client that keeps one row an id would ask it on /v1/decisions alone
+	if kinds.decision {
+		listed := map[any]bool{}
+		for _, m := range data {
+			listed[m["id"]] = true
+		}
+		for _, m := range retrievalObjects(r, KindDecision) {
+			if !listed[m["id"]] {
+				data = append(data, m)
+			}
+		}
+	}
 	if r.Header.Get(provider.DecidersHeader) != "" {
 		// the decision models its own pickers offer: of a provider with
 		// picks (OpenRouter's twenty-odd), the picked ones, so another
@@ -2743,15 +2948,26 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			deciders[i].Name = cmp.Or(deciders[i].Name, deciders[i].Model)
 		}
 		labels := provider.LabelsFor(agentOf(r), deciders)
+		vendors := provider.VendorLabels(agentOf(r), deciders, labels)
+		asker := callerOf(r).selves
 		for i, e := range deciders {
+			if listedBack(e, nil, asker) {
+				continue
+			}
 			m := modelObject(e)
-			m["kind"], m["magpie_label"] = "decision", labels[i]
+			m["kind"] = "decision"
+			namedForMagpie(m, e, vendors[i], labels[i])
 			m["native_endpoints"] = []string{"/v1/systemone"}
 			m["magpie_via"] = catalog.ViaHere(viaOf(e))
-			m["magpie_by"] = e.ServedBy()
 			data = append(data, m)
 		}
 	}
+	if deepTutorLists(r) {
+		data = deepTutorRows(data)
+	}
+	// each named as it is shown, for clients that read name
+	// (models_named.go)
+	namedAsShown(data...)
 	// a caller the gateway is shared with is told each in the fields
 	// clients read alone (models_told.go)
 	toldModels(r, data...)
@@ -2785,10 +3001,15 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 	shown := keyListed(r, provider.CatalogOf(agentOf(r)), nil)
 	for _, e := range shown {
 		if e.ID == id || e.Group != "" && provider.SameRef(e.ID, id) {
+			// its levels as the list gives them (catalogFor)
+			if r.Header.Get(provider.DrawersHeader) == "" {
+				e.Efforts, e.Shared = provider.AgentEfforts(agentOf(r), e.Efforts), provider.AgentEfforts(agentOf(r), e.Shared)
+			}
 			if agentOf(r) == ScienceID {
 				// by the alias it asked by, which it keeps what it reads
 				// under
 				o := scienceObject(e, provider.LabelsFor(ScienceID, []provider.Entry{e})[0])
+				namedAsShown(o)
 				toldModels(r, o)
 				writeJSON(w, 200, o)
 				return
@@ -2797,6 +3018,7 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 			if name, ok := access.Caller(r.Context()).AliasOf(e.ID); ok {
 				o["id"] = name
 			}
+			namedAsShown(o)
 			toldModels(r, o)
 			writeJSON(w, 200, o)
 			return
@@ -2806,16 +3028,18 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 	if provider.BareModelIDs() {
 		if e, ok := provider.BareEntry(shown, id); ok {
 			o := pricedModelObject(r, e)
+			namedAsShown(o)
 			toldModels(r, o)
 			writeJSON(w, 200, o)
 			return
 		}
 	}
-	// an image, video, embedding, rerank, speech or transcription model,
-	// as /v1/models?kind= lists it, of those the key may use: a client
+	// an image, video, embedding, rerank, speech, transcription or
+	// Decisions model, as /v1/models?kind= lists it, of those the key may use: a client
 	// that looks a model up by the id it was given found none and took
 	// it for gone (hanzai on Discord)
 	if o, ok := otherKindModel(r, id); ok {
+		namedAsShown(o)
 		toldModels(r, o)
 		writeJSON(w, 200, o)
 		return
@@ -2834,6 +3058,7 @@ func otherKindModel(r *http.Request, id string) (map[string]any, bool) {
 		func() []map[string]any { return retrievalObjects(r, catalog.ServesRerank) },
 		func() []map[string]any { return retrievalObjects(r, catalog.ServesSpeech) },
 		func() []map[string]any { return retrievalObjects(r, catalog.ServesTranscription) },
+		func() []map[string]any { return retrievalObjects(r, KindDecision) },
 	} {
 		for _, o := range list() {
 			if o["id"] == id {
@@ -3024,6 +3249,12 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, provider.Anthropic, 400, decisionGroupRefused(g))
 		return
 	}
+	if !ok {
+		if why, no := noChatGroupRefused(id); no && nameTold(r, id) {
+			writeError(w, provider.Anthropic, 400, why)
+			return
+		}
+	}
 	// Count the same masked prompt that generation sends to the vendor,
 	// and the one as written where generation sends that, masked only
 	// then (#3973)
@@ -3095,6 +3326,9 @@ func (s *Server) countOn(w http.ResponseWriter, r *http.Request, p provider.Prov
 		if who, held := accountHolds(r); held {
 			counts = slices.DeleteFunc(counts, func(c candidate) bool { return !accountAllowed(who, c) })
 		}
+		// nor on one that works in a folder on this computer, for an agent
+		// that isn't connected here (local_folder.go)
+		counts, _, _ = notElsewhere(r.Context(), counts, planned{})
 		// a count doesn't wait for room in a MaxRPM's minute: one with
 		// none now is left out, and where none has room the estimate
 		// below says the count (rpm.go)
@@ -3115,7 +3349,10 @@ func (s *Server) countOn(w http.ResponseWriter, r *http.Request, p provider.Prov
 	for i, c := range counts {
 		// xAI's own API checks the tools and messages counted as it
 		// checks a turn's (xai_body.go, #3392)
-		counted := xaiBody(c.p, provider.Anthropic, rewriteModel(body, provider.UpstreamNameAsIn(wires(), c.p.ID, model, c.p.SentIDAt(model, sentEffortIf(c.p, model, provider.Anthropic, body)))))
+		// and is held to the calling key's levels as the turn is
+		asked := s.withinKeyLevels(r.Context(), provider.Anthropic, body, c.p, model)
+		upstream := provider.UpstreamNameAsIn(wires(), c.p.ID, model, sentIDFor(r.Context(), c.p, model, sentEffortIf(c.p, model, provider.Anthropic, asked)))
+		counted := xaiBody(c.p, provider.Anthropic, rewriteModel(heldBody(r, c.p, provider.Anthropic, upstream, asked), upstream))
 		// its calls' ids as the turn's go (call_id_marks.go, search_deepseek.go)
 		counted = ownCallIDsOut(c.p, provider.Anthropic, counted)
 		counted = deepseekReplayedCardsOut(c.p, provider.Anthropic, counted)
@@ -3126,6 +3363,14 @@ func (s *Server) countOn(w http.ResponseWriter, r *http.Request, p provider.Prov
 			break // its minute filled since: nobody rests, the estimate answers
 		}
 		if err != nil {
+			if errors.Is(err, plugin.ErrTooManyCalls) {
+				if next := nonPluginCandidates(counts[i+1:]); len(next) > 0 {
+					counts = append(counts[:i+1:i+1], next...)
+					continue
+				}
+				writeForwardError(w, provider.Anthropic, c.p, err)
+				return
+			}
 			if r.Context().Err() == nil {
 				s.restAfter(c, http.StatusBadGateway, nil, []byte(err.Error()))
 				if i+1 < len(counts) {
@@ -3147,11 +3392,18 @@ func (s *Server) countOn(w http.ResponseWriter, r *http.Request, p provider.Prov
 					continue
 				}
 			}
+			if res.StatusCode == http.StatusUnauthorized && azureSuspended(c, res.StatusCode) {
+				s.restSuspendedSide(c, res.StatusCode, string(b))
+				if i+1 < len(counts) {
+					continue
+				}
+			}
 			keepRetryOut(w.Header(), res.Header, b)
 			passReplyHeaders(w.Header(), c.p, res)
 			writeError(w, provider.Anthropic, res.StatusCode, explained(c.p, model, res, b))
 			return
 		}
+		servedSideKey(c)
 		defer res.Body.Close()
 		passReplyHeaders(w.Header(), c.p, res)
 		w.Header().Set("Content-Type", "application/json")
@@ -3197,6 +3449,25 @@ func (s *Server) handle(from provider.Protocol) http.HandlerFunc {
 		body, ok := s.requestBody(w, r, from)
 		if !ok {
 			return
+		}
+		// Infinitary refuses a reply over a call id such as Kimi's: it is
+		// given one it takes, and the vendor its own (infinitary_ids.go)
+		if agentOf(r) == "infinitary" {
+			body = vendorCallIDs(from, body)
+			reply := &infinitaryReply{ResponseWriter: w, from: from}
+			defer reply.end()
+			w = reply
+		}
+		// a Responses request sent here, as Cursor's agent sends one on
+		// the user's own OpenAI key and base URL: the Chat request it
+		// means, for everything below (chat_responses_body.go)
+		if from == provider.Chat && responsesShaped(body) {
+			b, err := chatFromResponses(body)
+			if err != nil {
+				writeError(w, from, 400, err.Error())
+				return
+			}
+			body = b
 		}
 		// the request as the agent sent it, for a plugin that wants it so
 		// (plugin_as_sent.go), before anything below changes it
@@ -3275,6 +3546,8 @@ func (s *Server) handle(from provider.Protocol) http.HandlerFunc {
 			// a tool in MCP's, Anthropic's or Responses' shape, which
 			// no Chat API takes, in the Chat shape for every route (#2622)
 			body = shapeChatTools(body)
+			// and a tool_choice naming one flat (Cursor's)
+			body = shapeChatChoice(body)
 		}
 		// Claude Code's headers, for a test asked as Claude Code to ask
 		// with (provider.TestAs), whatever serves this model: a
@@ -3352,6 +3625,7 @@ func (s *Server) gemini(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	raw := body // as sent, for a model asked on Google's API as is
 	// one spelling, for what reads the body after — the images a model
 	// that can't see is shown in words of (image_input.go) too (#934)
 	body = geminiCamel(body)
@@ -3366,6 +3640,12 @@ func (s *Server) gemini(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	noteAsked(r.Context(), model)
+	// a Gemini Transcribe model is asked on Google's own generateContent
+	// as sent, its audioTranscriptionConfig in it, never as a chat (#10730)
+	if (method == "generateContent" || method == "streamGenerateContent") && geminiTranscribeAsked(model) {
+		s.serveGeminiTranscribe(w, r, model, raw, false, method == "streamGenerateContent")
+		return
+	}
 	var stream bool
 	switch method {
 	case "generateContent":
@@ -3444,6 +3724,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// a client's "off" is magpie's none, for every route and check below
 	// that reads the body's effort (plugins#334)
 	body = offAsNone(from, body)
+	// an image attached as a file goes as an image, for every check below
+	// that asks whether there is one, and on every route (image_file.go)
+	body = imageFilesAsImages(from, body)
 	// inline base64 goes in the standard alphabet, padded, which every
 	// vendor reads, on every route below and for every check that reads
 	// an image's bytes (base64_input.go, #5697)
@@ -3540,6 +3823,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// it to that transcript, and its reply ended the agent's turn
 	if call.Kind == "" && (factsOf(from, plain).compact || unaryCompact(r)) {
 		call.Kind = KindCompact
+	}
+	// one naming its conversation is recorded as the title it is: dsh's
+	// says so nowhere but in its prompt, and read as a turn (cxzlw on
+	// Discord)
+	if call.Kind == "" && factsOf(from, plain).title {
+		call.Kind = KindTitle
 	}
 	// Claude Code's auto mode classifier and AgentSummary name themselves
 	// nowhere: told by their content, recorded as inferred
@@ -3890,6 +4179,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			writeError(w, from, 400, decisionGroupRefused(g))
 			turnedAway()
 			return
+		} else if why, ok := noChatGroupRefused(asked); ok && told {
+			// one of image, embedding or audio models alone: 400, as Claude
+			// Code words a 404 itself and leaves out the reason
+			call.Status, call.Error = 400, "a group with no chat model"
+			writeError(w, from, 400, why)
+			turnedAway()
+			return
 		} else if g, ok := emptyGroup(asked); ok && told {
 			// a group of its own with nothing in it now — its patterns
 			// match no model served (#766) — said so, not the whole list
@@ -3918,14 +4214,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// keeps it as it went, its secrets taken out as every archived body's
 	// are, and an observer that wants the bodies is handed a copy masked
 	// when it is first handed one, after the try (maskIn, #3973)
+	added := &lateMask{}
 	if sentWhole = unredactedRoute(p, model, isGroup, ms); !sentWhole {
 		if fp, before := maskedBefore(r); before {
 			// masked by the magpie that passed it on, by the same
 			// settings: it goes on as it came, that magpie puts its
 			// values back, and a further magpie is told so too
 			r = withMaskedAs(r, fp)
+			// what this magpie adds to it (lateMask) is masked, and put
+			// back, here
+			capture.ResponseWriter, unmask = lateWriter(r.Context(), capture.ResponseWriter)
 		} else {
-			rw, b, done, hits, err := redactedHits(maskedFor(r.Context(), p, model, isGroup, ms), capture.ResponseWriter, body)
+			added.route = maskedRoute(p, model, isGroup, ms)
+			rw, b, done, hits, err := redactedHits(masking.WithRoute(r.Context(), added.route), capture.ResponseWriter, body)
 			if err != nil { // fails closed: never sent unmasked
 				log.Printf("gateway: %v", err)
 				call.Status, call.Error = maskStatus(err), err.Error()
@@ -3934,11 +4235,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 			if to := maskRouteFor(r, hits); to != "" {
 				// masking would change it, and the user set a model of
-				// their own for that (Settings › Privacy, jessyoungyu on
+				// their own for that (Settings › Privacy & Security, jessyoungyu on
 				// X): it goes there as written, the masked copy and its
 				// writer let go unused, and on from there only where
 				// unmasked requests may go; its failure is the answer
-				log.Printf("gateway: %d value(s) masking would change, sent as written to %s (Settings › Privacy)", hits.n, to)
+				log.Printf("gateway: %d value(s) masking would change, sent as written to %s (Settings › Privacy & Security)", hits.n, to)
 				p, model, _ = provider.Resolve(to)
 				g, ms, isGroup = provider.FindGroup(to)
 				g = keyRouted(access.Caller(r.Context()), g.Live())
@@ -3946,6 +4247,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				move(to, movedPrivacy)
 			} else {
 				capture.ResponseWriter, body, unmask, maskedHits = rw, b, done, hits
+				// the masked body is one of its own, read from here on as
+				// the agent's would be: held too, it is checked and split
+				// once (nil for the agent's own body, held already)
+				if rel := holdBodyScoped(body, nil); rel != nil {
+					defer rel()
+				}
 				r = withMaskedAs(r, ownMaskedAs(r.Context()))
 				if hits.n > 0 {
 					// masked: never the agent's words as they came
@@ -3954,11 +4261,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 		}
 	}
+	added.whole = sentWhole
+	r = withLateMask(r, added)
 	if sentWhole && usage.ObservedBodies() != usage.NoBodies {
 		call.maskIn = &laterMasked{ctx: context.WithoutCancel(r.Context()), plain: body}
 	}
 	maskDone = true
 	logBody(body)
+	if heldOnly(r, p, model) || isGroup && heldOnly(r, provider.Provider{}, "") {
+		call.Status, call.Error = http.StatusBadGateway, heldOnlyRefused
+		writeError(w, from, call.Status, call.Error)
+		turnedAway()
+		return
+	}
 	// a routing group held to some accounts holds the request to them
 	// from here on, as a gateway key's accounts do
 	if isGroup {
@@ -4006,10 +4321,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if provider.PausesByFolder(g, ms) {
 			folder = factsOf(from, body).dir
 		}
-		ms, paused = provider.PausedOut(g, ms, ruleAgent, folder, ruleClock())
+		ms, paused = provider.PausedOut(g, ms, ruleAgent, folder, ruleClock(), amountUsed)
 		if len(ms) == 0 && len(paused) > 0 {
-			call.Status, call.Error = 503, "every model paused"
-			writeError(w, from, 503, pausedError(call.Model, paused))
+			st, msg, back := pausedRefusal(call.Model, paused, withKey(r.Context()), ruleClock())
+			retryAfterOn(w, back)
+			call.Status, call.Error = st, pausedRecord(paused)
+			writeError(w, from, st, msg)
 			turnedAway()
 			return
 		}
@@ -4096,13 +4413,44 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// one for every group the request goes through
 		ask = s.askWaited(r.Context())
 	}
+	// the conversation a refusal is kept for (refusedConvs), hashed
+	// only when some conversation was refused: the rules read it, routing
+	// passes over who refused it, and a refusal is noted under it
+	refusedBody := body
+	refusedKey := sync.OnceValue(func() string { return refusedKeyOf(r.Header, refusedBody) })
+	// whether the group or the model asked for has answered the
+	// conversation, by the scopes its affinity may keep it under: read, and
+	// the conversation's opening hashed, only for a turn the rules didn't
+	// see begin
+	answeredIn := func(scopes ...string) func() bool {
+		return sync.OnceValue(func() bool {
+			return slices.ContainsFunc(scopes, func(scope string) bool {
+				return convAnswered(stickKey(scope, r.Header, refusedBody))
+			})
+		})
+	}
+	// the conversation's turn is under way from here: what is remembered
+	// of it is let go by nobody else's request (trimMap)
+	var underWay turnHold
+	defer underWay.letGo()
+	// an agent that compacts its conversation in the middle of a turn goes
+	// on with the turn once it has the summary. Read here: the body is let
+	// go of while its reply streams
+	compacts := factsOf(from, plain).compact
 	if isGroup && slices.ContainsFunc(ms, func(m provider.Member) bool {
 		return g.Ruled() || slices.ContainsFunc(m.Via, provider.Group.Ruled)
 	}) {
 		if req, err := parse(from, body); err == nil {
 			ruleReq, ruleAt, words = req, ruleKey(g, r.Header, req), firstWords(req)
+			underWay.hold(ruleAt)
 			ruleReq.subagent = subOf(r.Header) != "" ||
 				(agent == "codex" || fromCodex(r.Header)) && usage.PurposeOf(call.Kind) == "kind:collab_spawn"
+			ruleReq.sessioned = sessionNamed(r.Header)
+			// kept with its first words while the group has rules, and
+			// without them before it had any
+			ruleReq.answered = answeredIn(provider.GroupPrefix+g.ID+"|"+words, provider.GroupPrefix+g.ID)
+			ruleReq.refused = anyRefused() && len(refusedIn(refusedKey())) > 0 ||
+				anyXAIRefused() && refusedByXAI(xaiConvKey(refusedKey()), time.Now())
 		}
 	}
 	if ruleReq != nil && g.Ruled() {
@@ -4119,8 +4467,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			if req, err := parse(from, body); err == nil {
 				req.subagent = subOf(r.Header) != "" ||
 					(agent == "codex" || fromCodex(r.Header)) && usage.PurposeOf(call.Kind) == "kind:collab_spawn"
+				req.sessioned = sessionNamed(r.Header)
+				req.answered = answeredIn(p.ID + "/" + model)
 				eg, ems := provider.EffortGroup(p, model, by)
 				ruleAt = ruleKey(eg, r.Header, req)
+				underWay.hold(ruleAt)
 				hit = ruleFor(ruleAt, eg, ems, req, agent, ask, "")
 			}
 		}
@@ -4173,6 +4524,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if see, ok := seeing(); ok && hasImage(from, body) {
 			seen, err := s.seenBody(withDescribeFor(r.Context(), call.Agent, call.Model, sessionOf(r.Header), unknownSight), from, body, see)
 			if err != nil {
+				if errors.As(err, new(maskBlocked)) {
+					// described, with a value the user holds requests back for
+					call.Status, call.Error = maskStatus(err), err.Error()
+					writeError(w, from, call.Status, err.Error())
+					turnedAway()
+					return
+				}
 				call.Status, call.Error = 502, "image not described"
 				if r.Context().Err() != nil {
 					call.Status, call.Error = canceled(r.Context())
@@ -4182,6 +4540,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				return
 			}
 			body = seen
+			maskedHits.add(added.take())
 		} else {
 			body, currentImage = textOnlyBody(from, body)
 		}
@@ -4262,7 +4621,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			if provider.PausesByFolder(fg, fms) {
 				folder = factsOf(from, body).dir
 			}
-			kept, _ := provider.PausedOut(fg, fms, ruleAgent, folder, ruleClock())
+			kept, _ := provider.PausedOut(fg, fms, ruleAgent, folder, ruleClock(), amountUsed)
 			return kept
 		}
 		cands, pl = s.planPaused(p, model, from, pausedIn)
@@ -4302,6 +4661,31 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// every agent that has no pick of its own for it
 			fastPick(cands, pl, p.ID, model, tier == "ultrafast")
 		}
+	}
+	cands, pl = candsWithout(cands, pl, func(c candidate) bool { return heldOnly(r, c.p, c.model) })
+	if selves := callerOf(r).selves; len(selves) > 0 {
+		// passed on from another magpie: never back to one it came
+		// through, a member found from it in a group here (@eachg0 on X,
+		// remote_loop.go)
+		had := len(cands) > 0
+		var left bool
+		if cands, pl, left = notBack(cands, pl, selves); left && had && len(cands) == 0 && len(pl.held) == 0 && len(pl.capped) == 0 {
+			call.Status, call.Error = http.StatusLoopDetected, "every way goes back to a magpie it came through"
+			writeError(w, from, http.StatusLoopDetected, cameBackError)
+			turnedAway()
+			return
+		}
+	}
+	// one that works in a folder on this computer is passed over for an
+	// agent that isn't connected to magpie directly here, a group's other
+	// members or its own fallbacks asked in its place (local_folder.go)
+	cands, pl, staysHere := notElsewhere(r.Context(), cands, pl)
+	if len(staysHere) > 0 && len(cands) == 0 && len(pl.held) == 0 && len(pl.capped) == 0 {
+		msg := provider.LocalFolderError(staysHere[0].p, call.Model)
+		call.Status, call.Error = http.StatusForbidden, msg
+		writeError(w, from, http.StatusForbidden, msg)
+		turnedAway()
+		return
 	}
 	agentPick := provider.AgentEffort(agent)
 	if sealedTask {
@@ -4421,10 +4805,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// only the account that sealed the conversation's native
 			// compaction was a candidate, and it is held: the others
 			// weren't tried for that, not for being held too (#2517)
-			msg, back = checkpointCappedError(call.Model, *checkpoint, sealer, time.Now())
+			msg, back = checkpointCappedError(call.Model, *checkpoint, toldTo(withKey(r.Context()), sealer), time.Now())
 			record = checkpointCappedRecord(sealer)
 		} else {
-			msg, back = cappedError(call.Model, held, time.Now())
+			msg, back = cappedError(call.Model, toldTo(withKey(r.Context()), held), time.Now())
 			if strictHeld != nil {
 				msg += ". The conversation stays strictly on that account (Stays: Strict), so magpie doesn't move it to another"
 			}
@@ -4498,7 +4882,22 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// of a request with three): the account it stays on and the turn's
 	// trace (convOf) read the one hash
 	convID := sync.OnceValue(func() string { return conversationID(r.Header, body) })
-	cands, pl, aff, stuck := affineAt(stickKeyOf(scope, r.Header, affinityIDOf(r.Header, convID)), scope, mode, rotate, spread, inOrder, hit != nil && hit.Ended > 0, r.Header, from, plain, cands, pl)
+	affinity := affinityIDOf(r.Header, convID)
+	// the reasoning given back to a client that keeps none is this
+	// conversation's own (reasoning_recall.go)
+	r = withRecallConversation(r, stickKeyOf("", r.Header, affinity))
+	stickAt := stickKeyOf(scope, r.Header, affinity)
+	underWay.hold(stickAt)
+	if lead, _, sub := strings.Cut(stickAt, "|agent:"); sub {
+		// a subagent goes where its session's conversation is (withLead),
+		// which waits for it
+		underWay.hold(lead)
+		underWay.lead = lead
+	}
+	cands, pl, aff, stuck := affineAt(stickAt, scope, mode, rotate, spread, inOrder, hit != nil && hit.Ended > 0, r.Header, from, plain, cands, pl)
+	if factsOf(from, plain).summary {
+		cands, pl = stayCompacted(scope, stuck, compactedKin(r.Header, affinity, metadata), aff, cands, pl)
+	}
 	if isGroup && g.NoReroute && mode == provider.AffinityStrict && aff.Why == "gone" {
 		// the key or account a strict conversation is on is gone from
 		// the group, and the user set it to be refused then, not routed
@@ -4564,7 +4963,29 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if hit != nil {
 			picked = hit.Pick
 		}
-		nested, nestedAt, cands, pl = s.nestedRules(ruleAt, ruleReq, ruleAgent, ask, ruled, cands, pl, aff, picked)
+		// a group in it the turn is moved into part way through decides
+		// then, when this group saw the turn begin (ruleIn)
+		nested, nestedAt, cands, pl = s.nestedRules(ruleAt, ruleReq, ruleAgent, ask, ruled, cands, pl, aff, picked, hit != nil && !hit.Waits)
+	}
+	if anyRefused() {
+		// who refused this conversation before goes after the others,
+		// the rule's pick too: its words are still in it (refusedConvs)
+		if by := refusedIn(refusedKey()); len(by) > 0 {
+			var moved bool
+			cands, pl, moved = passRefused(cands, pl, by, wiresOf(r.Context()))
+			if moved && aff.Kept {
+				aff.Kept, aff.Why = false, "refused"
+			}
+		}
+	}
+	if anyXAIRefused() {
+		// and one xAI refused isn't sent to it again for a while, not
+		// after the others either (xaiRefusals)
+		var moved bool
+		cands, pl, moved = passXAIHeld(cands, pl, xaiConvKey(refusedKey()), time.Now())
+		if moved && aff.Kept {
+			aff.Kept, aff.Why = false, "refused"
+		}
 	}
 	// the effort a group's decision model picked for the turn: the
 	// outermost group's that did
@@ -4668,6 +5089,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			return
 		}
 	}
+	// nor is a ChatGPT account whose plan's refusal of the model another of
+	// the provider's was given already (not one pinned: it is alone)
+	cands, pl = alikeLeft(cands, pl, time.Now())
 	// a member whose model is known to take less than the request isn't
 	// asked: it would only refuse it. Those left out are the last resort,
 	// once every one with room is out of its allowance (small, below)
@@ -4727,7 +5151,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	if watched != nil {
 		watched.routeID = tr.ID
 	}
-	// what masking swapped, recorded for Settings → Privacy, unless the
+	if !sameSlice(plain, body) {
+		// masked, the body is another, and nothing reads the agent's own
+		// from here on
+		endHold(plain)
+	}
+	// what masking swapped, recorded for Settings → Privacy & Security, unless the
 	// request went as written. The record names the provider and model
 	// the last try went to, not the group's first member, which a
 	// failover may never have reached
@@ -4743,7 +5172,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// unmasked: masked by PromptText when it went whole (#3973)
 	promptRead := s.inspectPrompt(tr, from, body, body, sentWhole)
 	var lastTried provider.Provider // the last try's, for its model's context window and the usage's endpoint
-	var skipped []string
+	skipped := passedOver(staysHere)
 	sent := ""       // the reasoning the last try's model was asked for
 	wentAt := ""     // and the level that went, once translated (wireEffort, #1636)
 	wentTier := ""   // the service tier the last try went out at (noteWireTier, #1784)
@@ -4761,8 +5190,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// the account and model asked again for the room its model has after
 	// its API's default cut a reply void (noteVoid), once a request
 	voidFor := ""
+	// a reply cut void at the limit the request itself named is asked for
+	// again with more room (void_more.go)
+	mostOutput := 0
+	if isGroup {
+		mostOutput = g.Output
+	}
+	voids := s.voidTurnOf(r, from, body, stuck, mostOutput)
 	// the key or subscription account the last try went to (#557)
 	providerKeyID, providerKeyName, providerAccount := "", "", ""
+	// the native compaction's writer's own failure, told when the other
+	// accounts asked in its place couldn't read the compaction (#7384),
+	// and those accounts
+	var writerFailed *Try
+	var poolRefusers []string
 	var other *Try                          // the first failure that wasn't an allowance run out
 	var resort *Try                         // the failure that had the members roomy left out asked after all
 	var forbade []forbidden                 // the plain 403s and 5xx rested so far (forbiddenAlike)
@@ -4837,9 +5278,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	if patienceSpared(r) {
 		patience = 0 // a classifier with another after it (askChat)
 	}
+	// the user gave the group or the provider a Patience, or every group
+	// one: kept for a real Codex too, where magpie's own isn't
+	// (codexAsksAgain)
+	patienceSet := isGroup && (g.Patience != 0 || settings.Shared().GroupPatience != 0) || !isGroup && p.Patience != 0
+	// a member to be asked again is rate limited or overloaded, for longer
+	// perhaps than a real Codex goes on asking by itself: the rounds are
+	// kept for it (codexAsksAgain)
+	outwaits := false
 	var busyNow []busyTry  // the members of this round that failed so
 	rounds := 0            // the rounds they were asked again in
 	var waitFrom time.Time // when every member had first failed so
+	var xaiSays []xaiSaid  // how xAI refused it so far (noteXAIRefused)
+	var convHeld *xaiHold  // the last one xAI's hold kept the conversation from
 	refusals := 0          // the tries the safety filter refused so
 	// a reply passed through whose reasoning looped before it said a word,
 	// asked again (loopReasks); reasked, the times a translated one was
@@ -4893,6 +5344,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	}()
 	nearBehind := map[string]bool{} // accounts near their cap moved behind the rest once
 	var nearInKey time.Duration     // the key's slot waited for before an account's turn near its cap
+	var nearTurn time.Duration      // the account's turn waited for before one near its cap (take, idle), its queue too (#10763)
 	// onWay takes back a turn counted out on its account from its
 	// near-cap check (lanes.plan) once its lane counts it, or it leaves
 	var onWay func()
@@ -4962,9 +5414,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// candidate is asked, its row written, or as the request ends, after
 	// its record
 	var budgetLet func()
+	amountsOut := 0 // the candidates left out by amountTake
 	defer func() {
 		if budgetLet != nil {
 			budgetLet()
+		}
+	}()
+	// lets go of the body the try under way was given with the note about
+	// placeholders (withPlaceholderNote)
+	var letNoted func()
+	defer func() {
+		if letNoted != nil {
+			letNoted()
 		}
 	}()
 	for i := 0; i < len(cands); i++ {
@@ -5059,12 +5520,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if i < len(cands)-1 {
 			_, _, spent := quotaHeld(cands[i:])
 			_, _, over := overloadHeld(cands[i:])
-			if _, _, timed := timedHeld(cands[i:]); spent || timed || over {
+			_, _, unsv := unservedHeld(cands[i:])
+			if _, _, timed := timedHeld(cands[i:]); spent || timed || over || unsv {
 				// every key left is out of its allowance, resting until it
 				// is back, or every one left is limited till a time its
-				// vendor named, or overloaded: none is asked, and the agent
-				// is told so at once (#1772; hsjzg58958 on X; 希莉綾 on
-				// Discord)
+				// vendor named, overloaded, or doesn't serve the model:
+				// none is asked, and the agent is told so at once (#1772;
+				// hsjzg58958 on X; 希莉綾 on Discord; plugins#2780)
 				cands = cands[:i+1]
 			} else if rested, back, held := timedHeld([]candidate{c}); held && rested.Key == c.restKey() {
 				// another model of the same key or account is held by
@@ -5088,6 +5550,48 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// left is answered from its rest (overloadHeld)
 			skipped = append(skipped, c.label()+": overloaded, resting")
 			continue
+		}
+		if i < len(cands)-1 && unservedResting(c) {
+			// its vendor said it doesn't serve the model, and its rest
+			// isn't over: skip while another candidate is left
+			skipped = append(skipped, c.label()+": model not served, resting")
+			continue
+		}
+		if i < len(cands)-1 && creditResting(c) {
+			// an account out of its credit, its rest not over nor asked
+			// again by a reading (accountCredit): skip while another
+			// candidate is left, whatever it rests for. Asked as the one
+			// back soonest, a WorkBuddy account out of its package was
+			// refused again on each request its group's other member
+			// failed (FarSignalX on X). The last one left is answered
+			// from its rest (quotaHeld)
+			skipped = append(skipped, c.label()+": out of credit, resting")
+			continue
+		}
+		if i < len(cands)-1 && leftOut(c) {
+			// its vendor suspended or disabled the account, or xAI turned
+			// it away: not asked, nor as the one back soonest, while
+			// another is left to ask
+			skipped = append(skipped, c.label()+": turned away by its vendor, resting")
+			continue
+		}
+		if c.p.XAI() && anyXAIRefused() {
+			now, conv := time.Now(), xaiConvKey(refusedKey())
+			if m, whole, ok := xaiHeld(conv, c, now); ok {
+				// xAI refused the conversation a while ago: another is
+				// asked, those Strict left out too, and with none left it
+				// is told so without asking
+				if i == len(cands)-1 {
+					if left := notHeldByXAI(strictLeft, conv, now); len(left) > 0 {
+						cands, strictLeft = append(slices.Clip(cands), left...), nil
+					}
+				}
+				convHeld = &xaiHold{c: c, xaiMark: m, all: whole}
+				if i < len(cands)-1 {
+					skipped = append(skipped, c.label()+": xAI refused this conversation, held")
+					continue
+				}
+			}
 		}
 		if by := accountSkipped(r.Context(), c.p, c.model); by != "" {
 			// a middleware's onAccount passed the account over for this
@@ -5199,7 +5703,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// the next one first, this one kept behind them, else waits for
 			// the turn before it and is held by what that one left. A
 			// conversation kept strictly on it goes on past its cap, as
-			// strictKeep keeps it.
+			// strictKeep keeps it; one that goes on from a plain summary
+			// waits for its turn here (stayCompacted).
 			h := atCap
 			if h == nil {
 				// The slot of its gateway key's is taken first, as every try
@@ -5223,7 +5728,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					own = 1
 				}
 				out, _, _ := s.lanes.out(c.who())
-				if (!ok || out > own) && i < len(cands)-1 && !nearBehind[c.who()] {
+				if (!ok || out > own) && i < len(cands)-1 && !nearBehind[c.who()] && !(aff.compacted && c.rest == aff.Last) {
 					if ok {
 						done()
 					}
@@ -5238,7 +5743,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					// says the turn is queued, not that routing goes on
 					// (tmr11235 on X: "路由中" until the turn before it ended)
 					stopQueue := s.showQueued(r.Context(), tr)
+					turnAt := time.Now()
 					done, err = s.nearCap.take(r.Context(), c.who())
+					nearTurn += time.Since(turnAt)
 					stopQueue()
 					if err != nil {
 						// the agent went away while it waited: nothing was sent
@@ -5253,7 +5760,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					// they spend, so they end first (yalifesign on X: capped
 					// at 90%, five sessions at once, used to 100%)
 					stopQueue := s.showQueued(r.Context(), tr)
+					idleAt := time.Now()
 					err = s.lanes.idle(r.Context(), c.who(), own)
+					nearTurn += time.Since(idleAt)
 					stopQueue()
 					if err != nil {
 						done()
@@ -5287,7 +5796,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				}
 				c.capped = h
 				ws := barredOf([]candidate{c}, c.p, false, from, nil)
-				msg, back := cappedError(call.Model, ws, time.Now())
+				msg, back := cappedError(call.Model, toldTo(withKey(r.Context()), ws), time.Now())
 				skipped = append(skipped, c.label()+": "+msg)
 				if i < len(cands)-1 {
 					continue
@@ -5322,7 +5831,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			} else {
 				c.capped = h
 				ws := barredOf([]candidate{c}, c.p, false, from, nil)
-				msg, back := cappedError(call.Model, ws, time.Now())
+				msg, back := cappedError(call.Model, toldTo(withKey(r.Context()), ws), time.Now())
 				skipped = append(skipped, c.label()+": "+msg)
 				if i < len(cands)-1 {
 					continue
@@ -5340,6 +5849,50 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				failTo(w, kept, from, 429, msg)
 				break
 			}
+		}
+		// the amount a pause rule of its group waits for is checked again
+		// too, and every try counts toward it until its call is in the
+		// log, one of a group with no such rule or of none as well
+		// (pause_amount.go). Used up since the plan, the model is left out
+		// as one paused then is
+		if let, out := amountTake(c, int64(len(body)), ruleClock()); out == nil {
+			held := budgetLet
+			budgetLet = func() {
+				let()
+				if held != nil {
+					held()
+				}
+			}
+		} else {
+			paused = append(slices.Clip(paused), *out)
+			s.trace.update(tr, func(t *Route) {
+				if t.Group != nil {
+					g := *t.Group
+					g.Paused = paused
+					t.Group = &g
+				}
+			})
+			amountsOut++
+			skipped = append(skipped, c.label()+": "+amountReason(pausedToldTo(withKey(r.Context()), []provider.Paused{*out})[0], ruleClock()))
+			if i < len(cands)-1 {
+				continue
+			}
+			if other != nil {
+				call.Status, call.Error, call.Usage.ErrType = other.Status, other.Error, other.errType
+				s.trace.update(tr, func(t *Route) { t.Fail = toldFail(other) })
+				failTo(w, kept, from, call.Status, call.Error)
+				break
+			}
+			st, msg, back := pausedRefusal(call.Model, paused, withKey(r.Context()), ruleClock())
+			if amountsOut < len(cands) || len(pl.left) > 0 {
+				msg = pausedLast(call.Model, *out, withKey(r.Context()), ruleClock())
+			}
+			if !kept.sent {
+				retryAfterOn(w, back)
+			}
+			call.Status, call.Error = st, pausedRecord(paused)
+			failTo(w, kept, from, st, msg)
+			break
 		}
 		if !autoReset && c.onCredits() {
 			// going to the account on its credits, its week used up: a
@@ -5385,7 +5938,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			(!isGroup || groupBudget-time.Since(walkBegan) >= time.Duration(firstToken)*time.Second)
 		// (held for as many asks again as the user's count has, #10287)
 		hw := newHoldWriter(w, kept.sent || !pass && (!last || lastCut || len(briefLeft) > 0 || len(strictLeft) > 0 || again < max(lastRetries, rateRetries, rulesOf(c.p).count) || other != nil || autoPicks(c) && repicked < 2 ||
-			patience > 0 && rounds < replanRounds && (waitFrom.IsZero() || time.Since(waitFrom) < patience) || wantWhole || reviewed))
+			patience > 0 && rounds < replanRounds && (waitFrom.IsZero() || time.Since(waitFrom) < patience) || wantWhole || reviewed ||
+			// another account asked a native compaction it didn't seal:
+			// its refusal isn't passed on as it came (#7384)
+			checkpoint != nil && !c.sameVendor(checkpoint.Who, checkpoint.Model)))
 		// a compaction's summary is held to its end, for a cut or an
 		// error halfway to go to the next candidate (#2274)
 		hw.wantWhole = (wantWhole || reviewed) && !pass
@@ -5501,9 +6057,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				if err != nil {
 					// only an image of the latest turn fails to be described
 					call.Error = "image not described"
+					held := errors.As(err, new(maskBlocked))
+					if held {
+						// described, with a value the user holds requests
+						// back for: a member that sees may answer still
+						call.Error = err.Error()
+					}
 					if !last {
 						skipped = append(skipped, c.label()+": "+call.Error)
 						continue
+					}
+					if held {
+						call.Status = maskStatus(err)
+						failTo(w, kept, from, call.Status, call.Error)
+						break
 					}
 					see, _ := seeing()
 					call.Status = 502
@@ -5558,8 +6125,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// use it as written (treeMan on Discord). A conversation's values
 		// are masked again on every turn, so once one is, every later
 		// turn is told the same, and its cached prefix holds
-		if maskedHits.n > 0 && notesPlaceholders(c.p, from, attemptBody) {
-			attemptBody = withPlaceholderNote(from, attemptBody)
+		if (maskedHits.n > 0 || added.any()) && notesPlaceholders(c.p, from, attemptBody) {
+			if b := withPlaceholderNote(from, attemptBody); !sameSlice(b, attemptBody) {
+				attemptBody = b
+				// a body of its own again, held until the next try's:
+				// every step of the try checked and split the whole
+				// conversation anew, which one value masked doubled the
+				// CPU of a turn with
+				if letNoted != nil {
+					letNoted()
+				}
+				letNoted = holdBodyScoped(b, nil)
+			}
 		}
 		if hint := s.antigravityForeseen(c.p, from, attemptBody); !last && hint != "" {
 			// Antigravity would only turn it away, as it did lately, and
@@ -5596,10 +6173,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		roomless := !namesOutput(from, attemptBody)
 		attemptBody, voidRoomed := s.withVoidRoom(c.p, c.model, from, attemptBody)
 		attemptBody = withThinkingRoom(c.p, c.model, from, attemptBody)
+		// a request naming a limit its model spent on reasoning alone
+		// asks for more than it named (voidTurn.ask)
+		var askMore *voidAsk
+		askMore, attemptBody = voids.ask(c.p, c.model, c.who()+"|"+c.model, from, attemptBody)
 		if roomFor == c.who()+"|"+c.model {
 			if b, ok := withReplyCap(from, attemptBody, roomCap); ok {
 				attemptBody = b
+				askMore.within(roomCap)
 			}
+		}
+		if askMore.asksMore() {
+			// held, for a refusal of the larger limit not to be the
+			// agent's: it is asked again as it was
+			hw.hold = true
 		}
 		picked := false // the effort asked for in place of the agent's
 		// a member fixed at an effort (#189), else the model asked for at
@@ -5684,9 +6271,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 		}
 		// Codex's Persistent mode, which a group offers for the member
-		// that has it, at its top level to a member that hasn't
+		// that has it, at its top level to a member that hasn't, and at
+		// the top of the levels the user named on the group to any
 		if isGroup {
-			attemptBody = persistentFor(from, attemptBody, c.p.Efforts(c.model))
+			attemptBody = persistentFor(from, attemptBody, c.p.Efforts(c.model), levels)
 		}
 		// a member sent fast is, in its vendor's words, where its model
 		// has a fast mode; else it goes as the agent asked
@@ -5728,6 +6316,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			attemptBody, picked = withoutAnyReasoning(from, attemptBody), false
 		} else if quiet {
 			attemptBody, picked = withoutReasoningAsk(from, attemptBody), false
+		} else {
+			// within the levels the calling key may use (key_levels.go)
+			attemptBody = s.withinKeyLevels(r.Context(), from, attemptBody, c.p, c.model)
 		}
 		// the reasoning the model is asked for, whoever chose it
 		sent = sentEffort(from, attemptBody, c.p, c.model)
@@ -5781,6 +6372,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		})
 		held := false           // answered as its vendor did a moment ago, without asking
 		heldRestricted := false // held as an account its vendor restricted (restrictedHeld)
+		heldFail := ""          // the failure a held one is kept as, "" by its words
 		var heldBack time.Time  // when the first of those held out of their allowance is back
 		heldOver := false       // held as overloaded (overloadHeld)
 		var queued int64        // ms it waited for a slot of its key's or account's
@@ -5797,13 +6389,27 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			held, call.Status, call.Error = true, http.StatusForbidden, said
 			noteMember(hw, r, c.p, c.model)
 			writeError(hw, from, call.Status, said)
-		} else if status, said, ok := restrictedHeld(c); ok && last {
+		} else if h := convHeld; h != nil && last && (h.c.restKey() == c.restKey() || leftOut(c)) {
+			// xAI refused the conversation, and nobody else is left but
+			// accounts out until they are checked again: it is told so
+			// here, not sent there again on every retry of the agent's
+			// (xaiHeldError)
+			now := time.Now()
+			held, heldFail, call.Status, call.Error = true, refusalFail(h.said.note()), refusedStatus, xaiHeldError(h.c, h.xaiMark, h.all, now)
+			hw.given = true
+			retryAfterOn(hw, h.until.Sub(now))
+			noteMember(hw, r, h.c.p, h.c.model)
+			writeError(hw, from, call.Status, call.Error)
+		} else if rested, ok := restrictedHeld(c); ok && last {
 			// its vendor restricted the account, and it rests so: the
 			// refusal is given again without asking (restrictedHeld),
 			// until the rest ends or is lifted
-			held, heldRestricted, call.Status, call.Error = true, true, status, said
+			held, heldRestricted, heldFail, call.Status, call.Error = true, true, rested.Why, rested.Status, rested.Error
+			if rested.By == byTurnedAway {
+				retryAfterOn(hw, time.Until(rested.Until))
+			}
 			noteMember(hw, r, c.p, c.model)
-			writeError(hw, from, call.Status, said)
+			writeError(hw, from, call.Status, rested.Error)
 		} else if rested, back, ok := quotaHeld(cands[i:]); ok && last {
 			// it rests out of its allowance, and so does every key that
 			// was left (#1772: four Ollama Cloud keys out for the week,
@@ -5868,12 +6474,49 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 			noteMember(hw, r, c.p, c.model)
 			writeError(hw, from, call.Status, msg)
+		} else if rested, back, ok := unservedHeld(cands[i:]); ok && last {
+			// its vendor said it doesn't serve the model, and it rests so,
+			// as does every one that was left (AlanOpsLab, plugins#2780:
+			// Kiro answering 404 INVALID_MODEL_ID retried 29 times in a
+			// minute by the client): the agent is answered here, with when
+			// the first of them is back as Retry-After, rather than
+			// hammering the vendor on every retry
+			said := rested.said
+			if said == "" {
+				said = http.StatusText(rested.Status)
+			}
+			msg := fmt.Sprintf("%s (model not served: not asked again before %s)", said, heldClock(back, time.Now()))
+			held, heldBack, call.Status, call.Error = true, back, rested.Status, nameOnce(c.p, msg)
+			if wait := time.Until(back); wait > 0 {
+				hw.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
+			}
+			noteMember(hw, r, c.p, c.model)
+			writeError(hw, from, call.Status, msg)
 		} else {
 			// a stream that fails before anything is said is let go at
 			// once (hw.stop), not read on until the vendor hangs up
 			ctx, stop := context.WithCancel(withWireAt(r.Context(), at))
 			if isGroup {
 				ctx = groupTry(ctx)
+			}
+			ctx = withVoidAsk(ctx, askMore)
+			if askMore != nil {
+				askMore.again = func(msg string) {
+					// cut void and asked again in place with more room
+					// (streamTranslated): a try of its own in the route
+					now := time.Now()
+					s.trace.update(tr, func(t *Route) {
+						was := &t.Tries[len(t.Tries)-1]
+						next := *was
+						was.Done, was.Status, was.Error, was.Fail = true, http.StatusBadGateway, c.p.MaskError(msg), failRoom
+						was.Millis, was.Queued = now.Sub(began).Milliseconds(), queued
+						next.Start = now
+						t.Tries = append(t.Tries, next)
+					})
+					began, queued = now, 0
+					nt.again()
+					hw.startOver(now)
+				}
 			}
 			if ownFast {
 				ctx = withOwnFast(ctx)
@@ -5898,6 +6541,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// one sent (stampTier)
 				p := c.p
 				hw.tierStamp = func(h http.Header) { stampTier(h, p, at.tier) }
+				if tr != nil {
+					// and the route it is in here, which its Routing
+					// page asks for by id (remote_route.go)
+					hw.note(routeHeader, strconv.FormatInt(tr.ID, 10))
+				}
 			}
 			if sentBy(c.p) == "claude" {
 				// the entry point its Claude Code run takes, for the
@@ -5921,6 +6569,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// with the try's own, to the agent if it is the one it gets
 			// (#4145)
 			ctx = withReplySink(ctx, c.p.ID, hw.heardUpstream)
+			if c.p.IsRemoteMagpie() {
+				// what its replies say of its own routing (Try.Remote)
+				ctx = withThereSink(ctx, c.p.ID, hw.setThere)
+			}
 			if from != provider.Responses {
 				// the reasoning its calls carry that this one refused
 				// earlier in the conversation isn't sent to be refused
@@ -5946,6 +6598,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// (key_slots.go): its agent gone meanwhile, nothing is sent
 			inKey, err := keySlot(ctx)
 			inKey, nearInKey = inKey+nearInKey, 0
+			inKey, nearTurn = inKey+nearTurn, 0 // the turn waited for near its cap is queued too (#10763)
 			if err == nil && handed.release != nil {
 				// it left a full lane's queue for this one, whose slot it
 				// took as it did (waitMate): the wait there is its queue
@@ -6066,6 +6719,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					defer release()
 					defer hw.watch()()
 					defer notePhase(ctx, "upstream")()
+					hw.onceKept(func() {
+						attemptBody = nil
+						if letNoted != nil {
+							letNoted()
+						}
+					})
 					call.Status, call.Error = s.attempt(hw, r.WithContext(ctx), from, c.p, c.model, attemptBody, &call)
 				}()
 			}
@@ -6114,7 +6773,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		hw.settle()
 		if hw.code() > 0 && hw.code() < 400 && !hw.refused {
-			heardReasoning(r, agent, call.Kind, from, c, call.To, call.Usage)
+			heardReasoning(r, agent, call.Kind, from, c, call.To, call.Usage, hw.saidHeader(reasoningIncludedHeader))
 		}
 		if hw.handedOver {
 			// its refusal came after its reasoning went to the agent: the
@@ -6130,14 +6789,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if hw.passing {
 			clientResponseID = call.Usage.ResponseID
 		}
-		if !hw.passing && !hw.refused && modelRetired(hw.code(), hw.errBody()) {
+		if !held && !hw.passing && !hw.refused && modelRetired(hw.code(), hw.errBody()) {
 			// the vendor's list may still name it (OpenCode Zen's
 			// exo-free): it leaves the lists of this provider's models; a
 			// refusal is about the request, whatever it says (#3274)
 			provider.Retire(c.p.ID, c.model)
 		}
 		outgrew := false // a failure that didn't say so was the request's length
-		if !hw.passing && !hw.refused && hw.code() >= 400 {
+		// the larger limit asked for after a void turned away (voidAsk)
+		turnedMore := !held && !hw.passing && !hw.refused && !hw.voided && askMore.refuses(hw.code(), hw.errBody(), roomFor == c.who()+"|"+c.model)
+		if !turnedMore && !hw.passing && !hw.refused && hw.code() >= 400 {
 			size := func() int {
 				req, err := parse(from, attemptBody)
 				if err != nil {
@@ -6206,6 +6867,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// stream's error; logged apart from the vendor's own errors
 			call.Status, call.Error, call.Usage.ErrType = hw.status, c.p.Name+": "+hw.looped, loopErrType
 		}
+		call.Error = c.p.MaskError(call.Error)
 		if wentAt = sent; at.set {
 			wentAt = at.effort
 		}
@@ -6218,9 +6880,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		try := Try{ID: c.rest, Model: c.model, Effort: wentAt, Picked: picked, Fixed: fixed, RuleEffort: ruled, MappedFrom: mappedFrom, Fast: fast, Start: began, Done: true, Status: call.Status, Millis: ended.Sub(began).Milliseconds(), Error: call.Error, Queued: queued,
 			Served: call.Usage.Served, Upstream: call.Usage.Upstream, Counted: call.Usage.Counted, Pin: c.p.ClinePassAsked(c.model), Tier: wentTier, TierServed: call.Usage.Tier, Auto: autoPicked(),
 			Net: nt.timing(began, queued), SentBy: sentBy(c.p)}
+		if c.p.IsRemoteMagpie() {
+			// the member and route the remote magpie named (remote_route.go)
+			try.Remote = hw.remoteOf(c.p)
+		}
 		if resetFirst != nil {
 			// the reset spent for it before it was asked
 			try.Reset, resetFirst = resetFirst, nil
+		}
+		if checkpoint != nil && call.Status >= 400 && c.sameVendor(checkpoint.Who, checkpoint.Model) {
+			writerFailed = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
 		}
 		asName := provider.SentNameOnIn(wiresOf(r.Context()), c.p.ID, accountAgent(c.p), c.model, sent)
 		wentAs = wireName(c.model, at.model, asName)
@@ -6269,9 +6938,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				TTFT: try.TTFT, FirstText: try.FirstText, FirstReasoning: try.FirstReasoning, ReasoningHidden: try.ReasoningHidden, Flow: try.Flow, Session: sessionOf(r.Header), NativeSession: nativeSessionOf(r.Header), Kind: call.Kind,
 				RequestID: call.Usage.RequestID, Endpoint: endpointOf(r, from, call.To, c.p, c.model), Archive: call.archiveName(), HandedOn: true}
 			failedWith(&rec, call.Status, call.Error, call.Usage.ErrType)
-			failed := &Call{RequestBody: call.RequestBody, RequestTruncated: call.RequestTruncated, ResponseBody: string(hw.errBody()), maskIn: call.maskIn}
+			failed := &Call{RequestBody: call.RequestBody, RequestTruncated: call.RequestTruncated, ResponseBody: string(hw.errRaw()), maskIn: call.maskIn}
 			if call.wholeIn != nil {
-				failed.wholeIn, failed.wholeOut = call.wholeIn, hw.errBody()
+				failed.wholeIn, failed.wholeOut = call.wholeIn, hw.errRaw()
 			}
 			withBodies(&rec, failed)
 			appendAdvised(r, rec, call.Usage)
@@ -6279,7 +6948,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		sentMs, ownMs, retriedMs, queuedMs = 0, 0, 0, 0
 		if at := wrote.Load(); at > 0 && call.TTFT > 0 {
 			sentMs = min(max(time.Unix(0, at).Sub(start).Milliseconds(), 1), call.TTFT)
-			ownMs, retriedMs, queuedMs = splitSent(sentMs, start, firstBegan, began, asked.Load(), queued)
+			ownMs, retriedMs, queuedMs = splitSent(sentMs, start, firstBegan, began, asked.Load(), queued, try.Net)
 		}
 		if r.Context().Err() != nil && !hw.ended {
 			// the agent went away: nobody failed, and nobody else is asked
@@ -6387,8 +7056,39 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			i--
 			continue
 		}
+		if hw.voided {
+			// cut at the limit its request named, all of it reasoning, and
+			// let go: the same one is asked again at once, for the room
+			// its model has (voidTurn.ask), once. The agent keeps the
+			// reasoning it has, and the next try's stream follows it.
+			// Nobody rests: the limit was the request's
+			try.Fail = failRoom
+			call.TTFT, call.FirstText, call.Flow, call.FirstReasoning = 0, 0, 0, 0
+			watched.attempt(call, try, c.p.ID, sent, hw, capture)
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			i--
+			continue
+		}
 		try.Reviewed = reviewedAs
 		watched.attempt(call, try, c.p.ID, sent, hw, capture)
+		if turnedMore {
+			void := askMore.turnedAway()
+			if void == "" {
+				// asked for more from the start, as an earlier request's
+				// void had it: asked again for what this one named, and so
+				// is every one for a while
+				try.Fail = failRoom
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				i--
+				continue
+			}
+			// asked again after its void: the void is what it failed with,
+			// for the next candidate or the agent, and nobody rests for a
+			// limit magpie asked for
+			hw.failAs(from, http.StatusBadGateway, void)
+			call.Status, call.Error, call.Usage.ErrType = http.StatusBadGateway, c.p.MaskError(void), ""
+		}
+		c.retryDeclined = hw.noRetry
 		// its vendor said it is overloaded (vendorOverloaded): it rests,
 		// longer each time (restOverload), and is asked no more than
 		// overloadAsks times in this request (overSpent), never again at
@@ -6400,6 +7100,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			overAsked[c.restID()]++
 		}
 		overSpent := heldOver || overTry && overAsked[c.restID()] >= overloadAsks
+		// a real Codex asks again by itself for this failure
+		// (codexAsksAgain): once nobody else is left to ask, it is told at
+		// once, and this one isn't asked again in place, unless the user's
+		// retry rules say so. Not while the members too small for the
+		// request may still be asked after it (small, below): they are its
+		// last resort, asked once this one was asked as often as before
+		codexOwn := !overTry && hw.failed() && !hw.passing && !hw.refused && !hw.turnedAway &&
+			(len(small) == 0 || pin != "") && codexAsksAgain(r, hw.code(), hw.errBody()) && !hw.retryRules().says(hw.code())
 		if reviewedAs == "redo" {
 			// the reviewer sent the answer back: it answers in its place,
 			// its candidates next, and the rest of the turn goes to it
@@ -6431,7 +7139,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			i--
 			continue
 		}
-		if last && len(briefLeft) > 0 && hw.failed() && !hw.refused && !hw.turnedAway && hw.mayAskAgain() &&
+		if last && !held && len(briefLeft) > 0 && hw.failed() && !hw.refused && !hw.turnedAway && hw.mayAskAgain() &&
 			!routedThere(hw.header) {
 			// the last one asked failed for something of its own, not
 			// the request's (failed: rate limited, busy, a 5xx, no
@@ -6550,6 +7258,40 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				continue
 			}
 		}
+		if checkpoint != nil && from == provider.Responses && !hw.passing && hw.code() >= 400 && foreignReasoning.Match(hw.errBody()) && !c.sameVendor(checkpoint.Who, checkpoint.Model) {
+			// another ChatGPT account, asked the native compaction its
+			// writer sealed (poolReader), couldn't read it, with nothing
+			// else sealed left to leave out (#7384). Not its fault: it
+			// doesn't rest, isn't sent that writer's compactions again,
+			// and the compaction is never dropped. The next reader, the
+			// writer among them, is asked; with none left, the agent is
+			// told why, the writer's own failure first
+			notePoolRefused(checkpoint.Who, c.who(), time.Now())
+			try.Fail = failForeign
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			skipped = append(skipped, c.label()+": "+call.Error)
+			said := cmp.Or(hw.failMsg, call.Error)
+			poolRefusers = append(poolRefusers, provider.RestShown(c.who()))
+			if i+1 < len(cands) {
+				continue
+			}
+			switch held := checkpointHeld(checkpoint, pl.left, pl); {
+			case writerFailed != nil:
+				call.Status, call.Error, call.Usage.ErrType = writerFailed.Status, writerFailed.Error+".", writerFailed.errType
+			case held != nil:
+				msg, back := checkpointCappedError(call.Model, *checkpoint, toldTo(withKey(r.Context()), held), time.Now())
+				if d := time.Until(back); d > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(int(d.Seconds())+1))
+				}
+				call.Status, call.Error, call.Usage.ErrType = 429, msg+".", ""
+			default:
+				call.Status, call.Error, call.Usage.ErrType = 400, checkpointError(call.Model, *checkpoint), ""
+			}
+			call.Error += poolRefusedSaid(poolRefusers, said)
+			s.trace.update(tr, func(t *Route) { t.Fail = failForeign })
+			failTo(w, kept, from, call.Status, call.Error)
+			break
+		}
 		if updated && !outgrew && !hw.passing && hw.code() == 400 {
 			// the upstream turned the update items away: asked again as
 			// the agent sent it, and if that goes, never sent them again
@@ -6659,8 +7401,44 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				}
 			}
 		}
-		if hw.failed() && hw.refused {
+		if hw.failed() && hw.refused && hw.xai.refused() {
+			// xAI refused what was asked, and its code doesn't say whether
+			// for the content or for the account: the conversation is held
+			// from it, or from all of xAI, and who is asked next is what
+			// the hold leaves (noteXAIRefused)
+			now, conv := time.Now(), xaiConvKey(refusedKey())
+			said := hw.status
+			if said < 400 {
+				said = http.StatusForbidden // its stream's own error, in a 200
+			}
+			rest, rested, whole := noteXAIRefused(conv, c, said, hw.xai, now)
+			if rested {
+				try.Rest = &rest
+			}
+			whole = whole || slices.ContainsFunc(xaiSays, hw.xai.alike)
+			xaiSays = append(xaiSays, hw.xai)
+			left := func(cs []candidate) []candidate {
+				if whole {
+					return otherThanXAI(cs)
+				}
+				return notHeldByXAI(cs, conv, now)
+			}
+			if hw.xai.content {
+				refusals++
+			}
+			if hw.xai.content && !refusalAsksAgain(refusals) {
+				cands = cands[:i+1]
+			} else if last && len(strictLeft) > 0 && hw.mayAskAgain() {
+				cands, strictLeft = append(slices.Clip(cands), left(strictLeft)...), nil
+			} else {
+				cands = append(cands[:i+1:i+1], left(cands[i+1:])...)
+				strictLeft = left(strictLeft)
+			}
+			last = i == len(cands)-1
+		} else if hw.failed() && hw.refused {
 			refusals++
+			// the conversation's later requests go to others first
+			noteConvRefused(refusedKey(), c, safeguardsAUPRefusal(hw.failMsg))
 			// the member's filter refused beside its thinking: its
 			// reasoning is held again (holdsThinking, #4512)
 			s.thoughtRefused(c)
@@ -6714,7 +7492,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// another account or model may answer what this one refused;
 			// this one isn't set aside, as nothing is wrong with it, and
 			// what the refusal cost is logged on its own
-			try.Fail = failRefused
+			try.Fail = refusalFail(hw.failMsg)
 			s.trace.update(tr, func(t *Route) {
 				t.Tries[len(t.Tries)-1] = try
 				if call.To != "" {
@@ -6735,9 +7513,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				failedWith(&rec, call.Status, call.Error, call.Usage.ErrType)
 				// what this account answered is its refusal, the reply
 				// captured so far being no one's yet
-				refusal := &Call{RequestBody: call.RequestBody, RequestTruncated: call.RequestTruncated, ResponseBody: string(hw.errBody()), maskIn: call.maskIn}
+				refusal := &Call{RequestBody: call.RequestBody, RequestTruncated: call.RequestTruncated, ResponseBody: string(hw.errRaw()), maskIn: call.maskIn}
 				if call.wholeIn != nil {
-					refusal.wholeIn, refusal.wholeOut = call.wholeIn, hw.errBody()
+					refusal.wholeIn, refusal.wholeOut = call.wholeIn, hw.errRaw()
 				}
 				withBodies(&rec, refusal)
 				appendAdvised(r, rec, call.Usage)
@@ -6780,9 +7558,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				failedWith(&rec, call.Status, call.Error, call.Usage.ErrType)
 				// what this account answered is its refusal, the reply
 				// captured so far being no one's yet
-				refusal := &Call{RequestBody: call.RequestBody, RequestTruncated: call.RequestTruncated, ResponseBody: string(hw.errBody()), maskIn: call.maskIn}
+				refusal := &Call{RequestBody: call.RequestBody, RequestTruncated: call.RequestTruncated, ResponseBody: string(hw.errRaw()), maskIn: call.maskIn}
 				if call.wholeIn != nil {
-					refusal.wholeIn, refusal.wholeOut = call.wholeIn, hw.errBody()
+					refusal.wholeIn, refusal.wholeOut = call.wholeIn, hw.errRaw()
 				}
 				withBodies(&rec, refusal)
 				appendAdvised(r, rec, call.Usage)
@@ -6939,6 +7717,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			skipped = append(skipped, c.label()+": "+call.Error)
 			continue
 		}
+		if !last && hw.failed() && loopedBack(c, hw.code()) {
+			// a remote magpie the request came back to through it: that
+			// way is closed for this request, which says nothing of it,
+			// and the next is asked (remote_loop.go)
+			if other == nil {
+				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+			}
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			skipped = append(skipped, c.label()+": "+call.Error)
+			continue
+		}
 		if !last && hw.failed() && lanUnreached(c, hw.code(), hw.errBody()) {
 			// a Remote magpie on a LAN took no connection: the network's
 			// doing, not its own, so it doesn't rest; it is passed over
@@ -6953,6 +7742,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// the account's sign-in is gone, refused by Anthropic or not had
 		// by Claude Code: neither a pause nor a rest brings it back
 		signInLost := hw.failed() && failureOf(c, hw.code(), hw.errBody()) == failAuth
+		if last && signInLost && len(strictLeft) > 0 && hw.mayAskAgain() {
+			// the one a strict conversation is kept on is signed out: it
+			// can't answer the conversation however long it waits, so the
+			// others Strict left out are asked, as for a refusal, rather
+			// than the agent told its 401 at every turn (gaubeebangeel on
+			// X; signed_out.go)
+			cands, strictLeft = append(slices.Clip(cands), strictLeft...), nil
+			last = false
+		}
 		if !last && signInLost {
 			// no rest is told; it is passed over until it is signed in
 			// again (provider/claude_auth.go), and the next one is asked
@@ -6982,17 +7780,28 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// for the same room, so none rests, none is asked next, nor this
 		// one again after a moment. Another provider left is asked
 		noRoom := hw.failed() && claudeNoRoom(hw.code(), hw.errBody())
-		if protected || zdr || noRoom {
+		// no free local plugin-host call/stream slot within streamWait
+		// (#10946): local capacity, never the provider's fault, and every
+		// plugin candidate shares the same host, so none rests, no other
+		// plugin is asked next, nor this one retried in place; any
+		// non-plugin candidate left in the group may still answer
+		pluginNoRoom := hw.failed() && pluginHostNoRoom(hw.code(), hw.errBody())
+		if protected || zdr || noRoom || pluginNoRoom {
 			if other == nil {
 				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
 			}
 			try.Fail = failOther
+			if pluginNoRoom {
+				try.Fail = failLocalCapacity
+			}
 			left := elsewhere(cands[i+1:], c)
 			if zdr {
 				left = notMates(cands[i+1:], c)
+			} else if pluginNoRoom {
+				left = nonPluginCandidates(cands[i+1:])
 			}
 			if len(left) > 0 {
-				if !noRoom {
+				if !noRoom && !pluginNoRoom {
 					try.Fail = failShape
 				}
 				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
@@ -7004,7 +7813,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			last = true
 		}
 		// nor is it asked again after a moment
-		protected = protected || zdr || noRoom
+		protected = protected || zdr || noRoom || pluginNoRoom
 		if !hw.passing && !hw.refused && hw.failed() && regionRefused(hw.code(), wordsOf(hw.errBody())) {
 			// the vendor refused the model for where the request came from
 			// (regionWords). Once, it may be the edge a kept-alive
@@ -7039,11 +7848,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// the agent is told
 			route := wayOf(c)
 			unreachedAsked[route]++
-			// (none on a provider set never to be asked again in place,
+			// (none on a provider set never to be asked again or declining another try,
 			// provider.RetryInPlaceOff)
 			// (and as often as the user's count says, at a status they
 			// leave to be asked again, #10287)
-			if rr := hw.retryRules(); unreachedAsked[route] <= rr.most(lastRetries) && !rr.leftOut(hw.code()) && !c.p.RetryInPlaceOff && hw.mayAskAgain() {
+			// (nor for a real Codex, which asks again by itself, when no
+			// one left goes another way)
+			if rr := hw.retryRules(); unreachedAsked[route] <= rr.most(lastRetries) && !rr.leftOut(hw.code()) && !c.retryInPlaceOff() && hw.mayAskAgain() &&
+				!(codexOwn && len(offRoute(cands[i+1:], route)) == 0) {
 				if other == nil {
 					other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
 				}
@@ -7117,7 +7929,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// after it, whose usage limit the agent would be told
 			cands, last = cands[:i+1], true
 		}
-		if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !last && !overTry && hw.failed() && spentAfter(cands[i+1:]) {
+		if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !last && !overTry && !codexOwn && hw.failed() && spentAfter(cands[i+1:]) {
 			// the others left are out of their allowance (Discord, waroy: a
 			// Codex account run out, Grok busy a moment): this one is the
 			// last that may answer, and is tried again as the last is
@@ -7148,6 +7960,28 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			try.Fail = failOther
 			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 			skipped = append(skipped, c.label()+": "+call.Error)
+			continue
+		}
+		if !last && hw.failed() && (hw.sessionRequired || sessionIDRequired(hw.code(), hw.errBody())) {
+			// Command Code refused the request for lacking a session id (#10934):
+			// another provider in the group may answer, and neither the key nor
+			// the account is at fault, so none rests and other candidates on the
+			// same provider are asked last.
+			if other == nil {
+				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+			}
+			try.Fail = failOther
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			skipped = append(skipped, c.label()+": "+call.Error)
+			var same, diff []candidate
+			for _, x := range cands[i+1:] {
+				if x.p.ID == c.p.ID {
+					same = append(same, x)
+				} else {
+					diff = append(diff, x)
+				}
+			}
+			copy(cands[i+1:], append(diff, same...))
 			continue
 		}
 		if !last && hw.failed() && hw.wantWhole && strings.HasPrefix(hw.failMsg, incompleteReply) {
@@ -7246,13 +8080,28 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			i--
 			continue
 		}
-		if hw.failed() && !hw.passing && unservedTry(c, hw.code(), hw.errBody()) {
+		if !held && hw.failed() && !hw.passing && unservedTry(c, hw.code(), hw.errBody()) {
 			// it doesn't serve the model: remembered, for it to go behind
 			// those that may (lacking)
-			noteLacks(c, time.Now())
+			now := time.Now()
+			noteLacks(c, now)
 			if len(unlisted) > 0 {
 				unservedBy[c.p.ID+"/"+c.model] = true
 			}
+			// the ChatGPT accounts its refusal goes for as well, on its
+			// plan and their lists without the model, aren't asked it: one
+			// typed in by hand (Provider.ByHand) would be refused by each
+			// in turn, a request at a time or all in one
+			// (sleepy_bin_cat). Another plan's, or another member, is
+			if next, _ := withoutAlike(cands[i+1:], nil, c, now); len(next) < len(cands)-i-1 {
+				cands = append(cands[:i+1:i+1], next...)
+				last = i == len(cands)-1
+			}
+			busyNow = slices.DeleteFunc(busyNow, func(b busyTry) bool { return refusedAlike(c, b.c, now) })
+			strictLeft, _ = withoutAlike(strictLeft, nil, c, now)
+			briefLeft, _ = withoutAlike(briefLeft, nil, c, now)
+			unlisted, unlistedW = withoutAlike(unlisted, unlistedW, c, now)
+			small, smallW = withoutAlike(small, smallW, c, now)
 			if last && len(strictLeft) > 0 && hw.mayAskAgain() {
 				// the one a strict conversation is kept on doesn't serve
 				// the model at all: what it cached is no use to a model it
@@ -7379,6 +8228,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			skipped = append(skipped, c.label()+": "+call.Error)
 			if waitsOf(c.patience, patienceFallback) > 0 && !hw.turnedAway && busyFor(c, hw.code(), hw.errBody()) && !routedThere(hw.header) && !overSpent {
 				busyNow = noteBusy(busyNow, c, hw.code(), hw.header)
+				outwaits = outwaits || !codexOwn
 			}
 			continue
 		}
@@ -7396,11 +8246,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// (spentAfter) and the agent is told theirs
 		lastSpent := last && isGroup && len(busyNow) > 0 && !hw.passing && hw.failed() && !busyFor(c, hw.code(), hw.errBody()) &&
 			slices.Contains([]string{failQuota, failCredit}, failure(hw.code(), hw.errBody())) && !spentAfter([]candidate{c})
+		// a real Codex asks again by itself for what it is told now (the
+		// last one's failure, or an earlier one's when the last is out of
+		// its allowance): the members aren't asked again for it, but for a
+		// Patience the user set, or while one of them is waited for
+		// (outwaits)
+		waits, most := patienceFallback, patience
+		if !patienceSet && !outwaits && (codexOwn || lastSpent && other != nil && codexAsksAgain(r, other.Status, []byte(other.Error))) {
+			waits, most = 0, min(patience, maxWaits(cands, 0))
+		}
 		// (with a count of the user's, a round asks again as one of it,
 		// #10287)
-		if _, same := passingFor(c, hw.code(), hw.header, hw.errBody(), again); last && patience > 0 && (hw.retryRules().count < 0 || again+rounds < hw.retryRules().count) && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && hw.failed() && (busyFor(c, hw.code(), hw.errBody()) && (!routedThere(hw.header) || len(busyNow) > 0) || lastSpent) &&
+		if _, same := passingFor(c, hw.code(), hw.header, hw.errBody(), again); last && most > 0 && (hw.retryRules().count < 0 || again+rounds < hw.retryRules().count) && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && hw.failed() && (busyFor(c, hw.code(), hw.errBody()) && (!routedThere(hw.header) || len(busyNow) > 0) || lastSpent) &&
 			(isGroup || !codexReset(hw.code(), hw.errBody())) &&
-			(len(busyNow) > 0 || waitsOf(c.patience, patienceFallback) > 0 && (!same || overTry)) {
+			(len(busyNow) > 0 || waitsOf(c.patience, waits) > 0 && (!same || overTry)) {
 			// every member has failed, each in a way that passes — busy,
 			// overloaded, rate limited for a moment — with nothing of a
 			// reply sent: after a pause, longer each round and no shorter
@@ -7423,18 +8282,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
 				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 			}
-			if waitsOf(c.patience, patienceFallback) > 0 && !lastSpent && !routedThere(hw.header) && !overSpent {
+			if waitsOf(c.patience, waits) > 0 && !lastSpent && !routedThere(hw.header) && !overSpent {
 				// (another magpie's routed answer isn't asked again:
 				// its own patience had its turn, routedThere)
 				busyNow = noteBusy(busyNow, c, hw.code(), hw.header)
 			}
 			// nor once Codex would hang up in the pause, for want of an
 			// event (agentQuietMost): it has the error instead
-			memberWait := waitsOf(c.patience, patienceFallback)
+			memberWait := waitsOf(c.patience, waits)
 			if memberWait == 0 {
-				memberWait = patience
+				memberWait = most
 			}
-			if next, wait, ok := replan(busyNow, rounds, waitFrom, patienceFallback); ok && !kept.tooQuiet(wait) && !kept.outlives(wait) {
+			if next, wait, ok := replan(busyNow, rounds, waitFrom, waits); ok && !kept.tooQuiet(wait) && !kept.outlives(wait) {
 				try.Fail, try.Again = failureOf(c, hw.code(), hw.errBody()), wait.Milliseconds()
 				if lastSpent {
 					rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
@@ -7458,7 +8317,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				break
 			}
 		}
-		if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && !overTry && hw.failed() && waitFrom.IsZero() && !kept.tooQuiet(wait) && !kept.outlives(wait) {
+		if wait, ok := passingFor(c, hw.code(), hw.header, hw.errBody(), again); ok && !held && !protected && !sameRefusal && !signInLost && !hw.turnedAway && !hw.refused && !overTry && !codexOwn && hw.failed() && waitFrom.IsZero() && !kept.tooQuiet(wait) && !kept.outlives(wait) {
 			// nobody else is left: the same one again, after a moment (not
 			// what Antigravity turned away: it turns it away again; nor
 			// once the group's patience is spent; nor an account whose
@@ -7576,6 +8435,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// than sent on to the vendor (希莉綾 on Discord)
 			rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
 			try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
+		} else if last && !held && !hw.passing && hw.failed() && unservedTry(c, hw.code(), hw.errBody()) && try.Rest == nil {
+			// the last one left doesn't serve the model: it rests for that
+			// model alone, so after a confirming try the client's retries
+			// are answered from the rest (unservedHeld) rather than
+			// hammering the vendor (AlanOpsLab, plugins#2780: 29 404
+			// INVALID_MODEL_ID calls in a minute)
+			rest := s.restAfterMarked(c, hw.code(), hw.header, hw.errBody(), hw.sharedPool)
+			try.Fail, try.Rest = restFail(rest, hw.code(), hw.errBody()), &rest
+			if !rest.first && hw.header.Get("Retry-After") == "" {
+				if wait := time.Until(rest.Until); wait > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
+				}
+			}
 		}
 		if !hw.passing && !held && overTry && hw.header.Get("Retry-After") == "" {
 			// the vendor said nothing of when: the agent is told when
@@ -7596,7 +8468,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
 			}
 		}
-		if last && !hw.passing && hw.failed() && (hw.code() == http.StatusNotFound || unservedTry(c, hw.code(), hw.errBody())) {
+		if last && !held && !hw.passing && hw.failed() && (hw.code() == http.StatusNotFound || unservedTry(c, hw.code(), hw.errBody())) {
 			// a 404 the agent is told, with the reason no one else was
 			// asked (DD on Discord: two, and nothing in app.log said why)
 			log.Printf("gateway: %s answered %s %d, and it went to the agent: %s", c.label(), cmp.Or(c.model, "(no model)"), hw.code(), notPassedOn(cands[:i+1], all, strictLeft, len(pl.left), time.Now()))
@@ -7612,7 +8484,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// request it shouldn't send again as it is, not handed an empty
 			// reply it would ask again for, paying for each
 			// told with the vendor's own words first (refusalTold)
-			failTo(w, kept, from, refusedStatus, refusalTold(c.p, c.model, hw.status, call.Usage.RequestID, hw.failMsg, c.p.IsPlugin()))
+			told := refusalTold(c.p, c.model, hw.status, call.Usage.RequestID, hw.failMsg, c.p.IsPlugin())
+			if hw.xai.refused() {
+				now := time.Now()
+				if m, whole, ok := xaiHeld(xaiConvKey(refusedKey()), c, now); ok {
+					told += ". " + xaiHeldNote(m, whole, now)
+				}
+			}
+			failTo(w, kept, from, refusedStatus, told)
 		} else if hw.turnedAway && hw.failed() {
 			// nobody is left to answer what Antigravity turned away: the
 			// agent is told why, at a status it doesn't retry, not the 429
@@ -7679,6 +8558,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// and a vendor that failed (not a reply too long, nor one its
 			// filter refused) rests, so the retry goes to another member. A
 			// reply the agent stopped itself is booked as before
+			xaiRefused := hw.xai
+			if !xaiRefused.refused() {
+				// a stream relayed as it came: its code is beside its words
+				xaiRefused, call.Error = streamRefusal(c.p, call.Usage.ErrType, call.Error)
+			}
 			try.Fail = failureOf(c, failedNamed(hw.header, call.Status), []byte(call.Error))
 			// a compaction a rule sent to a model of its own isn't a turn of
 			// the conversation: it leaves the stick where it was when it
@@ -7696,6 +8580,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// the model looped (#1359): its account and key are not at
 				// fault, and nobody rests
 				try.Fail = failLoop
+			} else if c.p.TurnedAway(http.StatusForbidden, []byte(call.Error)) {
+				// the vendor turned the account away part way through its
+				// reply, as it does before any of it
+				rest := s.restAfter(c, http.StatusForbidden, hw.header, []byte(call.Error))
+				try.Fail, try.Rest = restFail(rest, http.StatusForbidden, []byte(call.Error)), &rest
+			} else if xaiRefused.refused() {
+				// xAI refused what was asked part way through its reply, as
+				// it refuses one before any of it
+				rest, rested, _ := noteXAIRefused(xaiConvKey(refusedKey()), c, http.StatusForbidden, xaiRefused, time.Now())
+				if rested {
+					try.Rest = &rest
+				}
+				try.Fail = refusalFail(xaiRefused.note())
 			} else if hw.refusedAfter {
 				// the vendor's filter refused the turn it had begun, as it
 				// refused one before any of it was said (#248): the account
@@ -7725,6 +8622,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			}
 		} else if call.Status < 400 {
 			servedCandidate(c, call.Usage.Input+call.Usage.Output+call.Usage.CacheRead+call.Usage.CacheWrite)
+			if c.p.XAI() && anyXAIRefused() {
+				// another of xAI's answers what one refused: the account's
+				xaiAnswered(xaiConvKey(refusedKey()), c, began, time.Now())
+			}
 			// a thinking reply that went on to an answer is one more in the
 			// row that trusts the member's reasoning as it comes
 			// (holdsThinking, #4512); one whose filter's content_filter
@@ -7739,7 +8640,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// a compaction a rule sent to a model of its own leaves the
 			// conversation, and the turn's size, where they were
 			if hit == nil || !hit.Compact {
-				answeredStanding(stuck, c, aff.Turn, call.Usage, standsInFor(c, plannedCs, plannedOrder), aff.Within)
+				answeredStanding(stuck, c, aff.Turn, call.Usage, standsInFor(c, plannedCs, plannedOrder), aff.Within, start)
+				underWay.ended = turnEnded(call.Usage.Stop) && !compacts
 				// what it answered, it holds: whatever it refused as too
 				// long on the way is forgotten (#3453)
 				forgetOverflow(stuck, c)
@@ -7755,7 +8657,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				ruleAnswered(at, call.Usage, coldAfter(c.p), c)
 			}
 		} else if hw.refused {
-			try.Fail = failRefused
+			try.Fail = refusalFail(hw.failMsg)
+		} else if hw.given {
+			try.Fail = heldFail // xAI's refusal of the conversation, given again
 		} else if hw.turnedAway {
 			// Antigravity turned the agent's system prompt away (#666), at
 			// whatever quota the account has: not a quota used up (#1425)
@@ -7767,7 +8671,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			if heldRestricted {
 				// its words may be the vendor's alone, read as
 				// restricted by its code (WorkBuddy's 11140), gone here
-				try.Fail = failRestricted
+				try.Fail = heldFail
 			}
 			if s.offlineFailure(c, call.Status, []byte(call.Error)) {
 				// the last one left failed for want of a network
@@ -7781,7 +8685,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// ends when it would
 			// WorkBuddy's 400 11133 is the model's moment, and rests
 			// nobody here either (wbModelState)
-			if ((try.Fail == failVerify || try.Fail == failRestricted) && !held || strictAlone) && !heldRestricted && !hw.modelState {
+			if (try.Fail == failVerify || try.Fail == failRestricted || strictAlone && try.Rest == nil) && !held && !heldRestricted && !hw.modelState && !hw.sessionRequired && try.Fail != failLocalCapacity {
 				// the last one left rests too, for the app to show and the
 				// next requests to be held
 				rest := s.restAfter(c, call.Status, hw.header, []byte(call.Error))
@@ -7886,8 +8790,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 }
 
 // refusedError is what the agent is told of a refusal by the vendor's
-// safety filter, with nothing said before it (#248).
+// safety filter, with nothing said before it (#248), or of one xAI gave no
+// such reason for (convRefused).
 func refusedError(p provider.Provider, model, why string) string {
+	if why, ok := strings.CutPrefix(why, convRefused); ok {
+		return fmt.Sprintf("xAI refused this conversation (%s) via %s", why, p.Name)
+	}
 	return fmt.Sprintf("%s refused this request (%s) via %s", model, why, p.Name)
 }
 
@@ -7903,6 +8811,9 @@ func sinceStart(before, d time.Duration) int64 {
 // attempt sends a request to one provider. call.To stays empty when the
 // provider has no endpoint to send it to.
 func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.Protocol, p provider.Provider, model string, body []byte, call *Call) (int, string) {
+	if heldOnly(r, p, model) {
+		return writeError(w, from, http.StatusBadGateway, heldOnlyRefused), heldOnlyRefused
+	}
 	// the try that answers is the one whose rate estimates the reply's
 	// tokens (live.go), after a fallback another than the first
 	liveOfInflight(inflightOf(r.Context())).routed(p.ID, unprefixed(model))
@@ -7917,11 +8828,21 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 			call.Usage = s.cacheOnce(p, model, from, body, call.Usage)
 		}
 	}()
+	if h, ok := w.(*holdWriter); ok {
+		// the agent has the reply: the body isn't asked with again, and
+		// only cacheOnce may read it yet
+		h.onceKept(func() {
+			if call.To != provider.Anthropic || s.countsApart(p, model) {
+				body = nil
+			}
+		})
+	}
 	// What a plugin estimated (Usage.Estimated, plugins#1615) went to the
 	// client with the reply; from here on the try's usage is what its
 	// vendor counted alone, for the ledger, prices, routing and every other
-	// reader of call.Usage
-	defer func() { call.Usage = call.Usage.real() }()
+	// reader of call.Usage. Only a plugin and another magpie are believed
+	// that a count is one (usage_marks.go)
+	defer func() { call.Usage = call.Usage.saidBy(p).real() }()
 	// Normalize for the actual destination, separately on each fallback.
 	// A call naming no function, and its answer, go to nobody
 	// (nameless_calls.go, #7565), relayed or translated.
@@ -7937,18 +8858,16 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 			body = codexSideBody(body, keep)
 		}
 	}
-	// Native ChatGPT accounts accept standalone tool outputs themselves.
-	if from == provider.Responses && (p.Account == nil || p.Account.Agent != "codex") {
-		body = joinToolRuns(body)
-		body = orphanedToolOutputs(body)
-	}
-	// but not a call with no result after it: the ChatGPT backend refuses
-	// it "No tool output found for function call <id>" as OpenAI's API
-	// does, on every turn after (JiYiice on X, Pi on a ChatGPT account's
-	// model). Codex sends every call answered, so its own request goes
-	// byte for byte.
+	// Native ChatGPT accounts accept standalone tool outputs themselves
+	// (joinToolRuns, orphanedToolOutputs), but not a call with no result
+	// after it: the ChatGPT backend refuses it "No tool output found for
+	// function call <id>" as OpenAI's API does, on every turn after
+	// (JiYiice on X, Pi on a ChatGPT account's model), so pairToolItems
+	// runs for every account. Codex sends every call answered, so its own
+	// request goes byte for byte.
 	if from == provider.Responses {
-		body = pairToolItems(body)
+		relayed := p.Account == nil || p.Account.Agent != "codex"
+		body = mendToolItems(body, relayed, relayed)
 	}
 	if from == provider.Chat {
 		// a call kept with an empty id, which a strict upstream turns
@@ -7980,6 +8899,10 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 	// A Claude Code subscription must run through the genuine binary. Direct
 	// OAuth HTTP requests are content-classified as third-party traffic when
 	// they carry another agent's harness (Pi, OpenCode, and others).
+	if heldFromVisitors(r, p) {
+		msg := nameOnce(p, visitorHeldWords+": it goes to no Claude subscription")
+		return writeError(w, from, http.StatusBadGateway, msg), msg
+	}
 	if p.Account != nil && p.Account.Agent == "claude" {
 		call.To = provider.Anthropic
 		// the user asked for no Claude request to leave while its way out
@@ -8014,6 +8937,14 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 		p.MistralKindAsked(r.Context())
 		if mistralImagesOver(body) {
 			p.Responses = ""
+		}
+	}
+	// a request asked on the Interactions route, for a Copilot model that
+	// lists /interactions, goes there as the Copilot CLI asks it
+	// (copilot_interactions.go); what it can't say there goes on Chat
+	if from == provider.Gemini && ixAsked(r.Context()) {
+		if status, msg, done := s.copilotInteractions(w, r, p, model, body, call); done {
+			return status, msg
 		}
 	}
 	// a backend that only streams gets a non-streaming request translated
@@ -8090,7 +9021,7 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 		// the Chat API usable puts first, where the picture came at the
 		// model's default size (#3820); any other goes to the first API
 		// usable gives
-		if topGet(body, "generationConfig").Get("imageConfig").IsObject() {
+		if topGet(body, "generationConfig").Get("imageConfig").IsObject() || bodyTier(from, body) != "" {
 			ownAPI = true
 		}
 	}
@@ -8101,6 +9032,14 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 	// model would have done it (ZekeXiao on X: a group's classifier on the
 	// Qwen Token Plan, which magpie asks for one body)
 	if relay && from == provider.Chat && !streamOf(body) && dashScope(p) {
+		relay, ownAPI = false, true
+	}
+	// a Chat client's custom tool (Cursor's ApplyPatch,
+	// chat_custom_tool.go): no Chat API takes the flat one Cursor sends,
+	// and a relay hands the client the call's arguments as the model
+	// wrote them, not the input it runs. Translated, it is offered as a
+	// function, and the call gives its input back
+	if relay && from == provider.Chat && chatHasCustomTool(body) {
 		relay, ownAPI = false, true
 	}
 	// Codex's compaction trigger, or a compaction sealed where native
@@ -8156,9 +9095,11 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 	if relay && !keep && itemsOff() {
 		relay, ownAPI = false, true
 	}
-	// and a backend that turned a request for one body away because it
-	// only streams (stream_only.go) is asked streamed, translated
-	streamOnly := (from == provider.Chat || from == provider.Responses) && !streamOf(body) && !s.fits(p.ID, streamOnlyRefused(model), from)
+	// a provider set to stream=only (StreamOnly, #10980), or a backend that
+	// turned a request for one body away because it only streams
+	// (stream_refused.go), is asked streamed, translated
+	streamOnly := !streamOf(body) && (p.AsksStreamOnly() ||
+		(from == provider.Chat || from == provider.Responses) && !s.fits(p.ID, streamOnlyRefused(model), from))
 	if relay && !keep && streamOnly {
 		relay, ownAPI = false, true
 	}
@@ -8180,6 +9121,9 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 		// keep what Codex sent.
 		if from == provider.Responses && !keep && !searchesModel(p, from, model) && !codexAsSent(p, r.Header) {
 			body = withoutSearchCalls(body)
+		}
+		if from == provider.Responses && !keep {
+			body = customCallsAsFunctions(p, model, body)
 		}
 		status, msg, done := s.passthrough(w, r, p, from, model, body, &call.Usage)
 		if done {
@@ -8304,7 +9248,9 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 	// (#4145), not one asked before it
 	defer func() {
 		if err == nil {
-			heardReply(ctx, p, res)
+			heardReplyFor(ctx, p, model, in, res)
+			// nor in the stream's events (served_events.go)
+			codexEventsOnlyMovedFor(ctx, model, in, res)
 			noteWireModel(ctx, p, res)
 			notePluginShape(p, res)
 			s.network.heardNet() // the network is up (offline.go)
@@ -8338,10 +9284,18 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 		// the thinking each try sent, for a refusal to be read against
 		// (thinking_bound.go)
 		ctx = withThinkingSent(ctx)
+		defer func() { noteThinkingSent(ctx, nil) }() // the reply outlives the body
 	}
 	if p.ImageFilesAt(to) {
 		// which images a try named by file (deepseek_files.go)
 		ctx = context.WithValue(ctx, dsSentKey{}, &dsSent{})
+	}
+	if !countsTokens(path) {
+		// what a try sent as sampling, for a refusal to be read against
+		// (only_sampling.go)
+		only := &onlySamplingTry{key: onlySamplingKey{p.ID, p.Base(to), model, to}}
+		ctx = context.WithValue(ctx, onlySamplingTryKey{}, only)
+		defer func() { only.sent = nil }() // the reply outlives the body
 	}
 	// the reply limit a vendor turned a larger one away over (maxoutput.go)
 	body = s.withinOutputCap(p, to, model, path, body)
@@ -8393,6 +9347,12 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 		// its errors are the client's to deal with (errors=pass): asked
 		// once, never again in another shape
 		return res, err
+	}
+	if err == nil && res.StatusCode >= 400 {
+		// a sampling field the server takes at one value, which it names:
+		// asked again at it (only_sampling.go), before a field refused is
+		// left out (refusedSampling)
+		res, err = s.retryOnlySampling(ctx, p, to, path, body, in, res)
 	}
 	if err == nil && res.StatusCode >= 400 {
 		// a body over the provider's byte cap: asked again with its
@@ -8465,7 +9425,12 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		res.Body.Close()
 		res.Body = io.NopCloser(bytes.NewReader(b))
-		if bridged && !systemTextOnly.Match(b) {
+		// what the vendor said, not the request a bridge echoes in its
+		// 500 (provider.Unechoed): the session's words are no refusal of
+		// its shape, and ~590KB of them read by each reader below took
+		// seconds under -race (#10873)
+		b = provider.Unechoed(b)
+		if bridged && !systemTextOnly.Match(b) && !disableParallelRefused.Match(b) {
 			return res, nil
 		}
 		sent := s.withoutRefusedShapes(p, body)
@@ -8555,6 +9520,7 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// (thinkingNeededRefusal): that type it keeps, unless its upstream
 		// turned "enabled" away since (adaptiveNeededRefusal)
 		body = s.thinkingAsTaken(p, body)
+		body = withThinkingBudget(body)
 		// display is Claude's: pi-ai (DeepSeek Harness) asks it of every
 		// model that reasons, and Alibaba Cloud's Qwen turns it away
 		body = withoutForeignDisplay(body)
@@ -8607,7 +9573,8 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	// derived only for a provider that sends it: Mistral's affinity, or a
 	// header or extraBody value naming it. Elsewhere nothing reads it: an
 	// empty Session expands nowhere (provider.SentHeaders)
-	conv := provider.Conversation{Session: sessionOf(in), Subagent: subOf(in)}
+	namedSession := sessionOf(in)
+	conv := provider.Conversation{Session: namedSession, Subagent: subOf(in)}
 	if conv.Session == "" && (isMistral(p) || p.NamesConversation(ctx)) {
 		conv.Session = conversationID(in, body)
 	}
@@ -8623,6 +9590,9 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// body is as it goes out when they fill in what it lacks, and
 		// before it is signed
 		extra := p.WithExtraBody(body, conv)
+		if to == provider.Chat {
+			extra = llamaCppTemplate(ctx, p, extra)
+		}
 		if to == provider.Anthropic && !bytes.Equal(extra, body) {
 			// a thinking budget the user's fields put in is fitted to a
 			// model that thinks only adaptively as the agent's is, its
@@ -8636,9 +9606,16 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// none alone, left out where OpenAI's rules run
 		// (reasoning_sampling.go, #6388, #7867)
 		body = openAIReasoningSampling(p, to, body, ownSampling(ctx))
+		// a sampling field at the one value its server said it takes
+		// (only_sampling.go, #5877), whatever else put one in or left it
+		// out
+		body = s.withOnlySampling(ctx, to, body)
 		// Ark's Flex tier, which the provider is set to, where the body
 		// names no tier of its own (ark_flex.go)
 		body = s.withArkFlex(ctx, p, to, path, body)
+		// at no level above the calling key's highest, whatever step
+		// above, or the user's own fields, asked for more (key_levels.go)
+		body = s.toppedForKey(ctx, p, to, body)
 	}
 	if !countsTokens(path) {
 		// the tier it goes at, the user's own fields in it (#1784), and a
@@ -8715,6 +9692,9 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 	req.Header.Set("User-Agent", userAgentFor(p, orcaUAAsTUI(ua)))
 	if v := mistralAffinity(p, in, conv.Session); v != "" {
 		req.Header.Set(mistralAffinityHeader, v)
+	}
+	if v := commandCodeSession(p, in, body, namedSession, conv.Session); v != "" {
+		req.Header.Set(provider.CommandCodeSessionHeader, v)
 	}
 	if to == provider.Anthropic {
 		req.Header.Set("anthropic-version", "2023-06-01")
@@ -8827,7 +9807,11 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// cache by and answer 400 without, from the folder the agent says
 		// it works in; a subagent's as OpenCode sends a child session's
 		session, parent := openCodeLineage(in, body)
-		provider.OpenCodeClient(req.Header, session, parent, openCodeDir(factsOf(to, body).dir))
+		if dir := factsOf(to, body).dir; askerElsewhere(ctx) {
+			provider.OpenCodeClientAt(req.Header, session, parent, provider.OpenCodePlace{Dir: dir})
+		} else {
+			provider.OpenCodeClient(req.Header, session, parent, openCodeDir(dir))
+		}
 		if v := in.Get("x-opencode-project"); v != "" {
 			// OpenCode's own, asking through magpie
 			req.Header.Set("x-opencode-project", v)
@@ -8865,12 +9849,22 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 			req.Header.Set("User-Agent", ua)
 		}
 	}
+	if p.Account != nil && p.Account.Agent == provider.ChatGPTAPIID && codexTurnHeaders(in) {
+		// OpenAI's API gets none of Codex's headers but the two signing
+		// names the conversation in: a subagent's thread is its own there
+		// too, not its parent's (provider.sessionHeaders)
+		for _, k := range []string{"Session-Id", "Thread-Id"} {
+			if v := in.Get(k); v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+	}
 	if p.IsPlugin() {
 		req.Header.Set(provider.ConversationHeader, conversationID(in, body))
 		// the session and subagent the agent named, for a plugin that
 		// keeps state per conversation (plugins#620)
 		tellPluginSession(ctx, req.Header, in, body)
-		tellWorkPlace(req.Header, to, body)
+		tellWorkPlace(ctx, req.Header, to, body)
 		// the agent it came from, here or through another magpie
 		tellCaller(ctx, req.Header)
 		req.Header.Del(provider.FallbackHeader)
@@ -8893,6 +9887,12 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		}
 	}
 	if err := p.Sign(ctx, req, to, body); err != nil {
+		if provider.SignedOut()(p) {
+			// it couldn't be signed for, and is marked signed out by
+			// that: answered as its sign-in's refusal, for the next
+			// member to be asked at once (signed_out.go)
+			return signedOutReply(req, err.Error()), nil
+		}
 		return nil, err
 	}
 	// a request to Zen's free tier is signed as OpenCode signs it: with
@@ -9035,7 +10035,44 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		// the stream it was asked as, built from the whole reply
 		res = streamedWhole(to, res)
 	}
-	return res, nil
+	// a vendor that repeats the key it was sent in its refusal: the key
+	// masked before anything reads the refusal, so neither the agent (or
+	// a key holder on another computer) told the vendor's words, nor the
+	// usage log, nor a rest's saved words, holds it (#9733)
+	return keyUnsaid(p, res), nil
+}
+
+// keyUnsaidMax is as much of a refusal as keyUnsaid reads to mask the key
+// in: a refusal is a few KB; what is past this goes on as it came.
+const keyUnsaidMax = 1 << 20
+
+// keyUnsaid is res with the provider's key, wherever a refusal (a status
+// of 400 or more) repeats it, as provider.Mask shows it.
+func keyUnsaid(p provider.Provider, res *http.Response) *http.Response {
+	if res == nil || res.Body == nil || res.StatusCode < 400 || p.Key == "" {
+		return res
+	}
+	head, err := io.ReadAll(io.LimitReader(res.Body, keyUnsaidMax))
+	masked := head
+	if m := p.MaskError(string(head)); m != string(head) {
+		masked = []byte(m)
+	}
+	rest := res.Body
+	var tail io.Reader = rest
+	if err != nil {
+		tail = errReader{err}
+	}
+	res.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(masked), tail), rest}
+	if len(masked) != len(head) {
+		res.ContentLength = -1
+		if res.Header != nil {
+			res.Header.Del("Content-Length")
+		}
+	}
+	return res
 }
 
 // countsTokens is a path that only counts a request's tokens (Anthropic's
@@ -9197,7 +10234,10 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	}
 	// a relay's effort family goes as the id of the effort asked
 	// (effort_variants.go); any other model as magpie knows it
-	upstream := provider.UpstreamNameAsIn(wiresOf(r.Context()), p.ID, model, p.SentIDAt(model, sentEffortIf(p, model, proto, body)))
+	upstream := provider.UpstreamNameAsIn(wiresOf(r.Context()), p.ID, model, sentIDFor(r.Context(), p, model, sentEffortIf(p, model, proto, body)))
+	// the other models the request names, for a key held to some, and for
+	// those the user turned off (key_model_fields.go)
+	body = heldBody(r, p, proto, upstream, body)
 	var relModel func()
 	cuts := passthroughCuts(p, proto, model, upstream)
 	if proto == provider.Anthropic && !anthropicModel.MatchString(model) && !provider.Reasonless(p.ID, model) &&
@@ -9268,7 +10308,16 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	var toolSeen *heldIDs  // the call ids the client holds (tool_use_ids.go)
 	advisor := ""          // magpie's id of the advisor model asked for
 	// a model that wants its reasoning text back (#388, #1104)
-	replay := proto == provider.Responses && (replaysReasoning(model, p.VendorHost()) || replaysReasoning(upstream, p.VendorHost()))
+	must := proto == provider.Responses && !p.IsAzure() && (replaysReasoning(model, p.VendorHost()) || replaysReasoning(upstream, p.VendorHost()))
+	// another Responses upstream outside the seal-readers, on no Codex
+	// sign-in, that has refused neither the text nor the unsealed items,
+	// is offered the text of the turns it wrote itself (#10761): what
+	// magpie handed the client of one is a summary alone, which it reads
+	// nothing of, silently
+	offered := proto == provider.Responses && !must && !p.IsAzure() && replaysReasoningOffered(p.VendorHost()) &&
+		(p.Account == nil || p.Account.Agent != "codex") &&
+		s.fits(p.ID, reasoningTextRefused(model), proto) && s.fits(p.ID, bareReasoningRefused(model), proto)
+	replay := must || offered
 	switch proto {
 	case provider.Responses:
 		if codexAsSent(p, r.Header) {
@@ -9308,8 +10357,13 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		body = forArkSearch(p, body)
 		if replay {
 			// its reasoning goes back as text, never left out: DeepSeek
-			// refuses a request without it (#1104)
-			body = withReasoningText(body)
+			// refuses a request without it (#1104); a step given magpie's
+			// own placeholder is marked, so the turn after is matched
+			// against its reply without it (#10684)
+			var placed bool
+			if body, placed = withReasoningText(body, must); placed {
+				r = r.WithContext(withPlacedReasoning(r.Context()))
+			}
 		} else {
 			if strings.HasSuffix(p.VendorHost(), "openai.com") || p.IsAzure() || !s.fits(p.ID, bareReasoningRefused(model), proto) {
 				// reasoning magpie gave Codex, an id with nothing sealed in
@@ -9324,14 +10378,14 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				// that has turned it away before (#1411)
 				body = withoutReasoningText(body)
 			}
-			if strings.HasSuffix(p.VendorHost(), "openai.com") || p.IsAzure() || p.Account != nil && p.Account.Agent == "codex" || !s.fits(p.ID, citationOffsetRefused(model), proto) {
-				// a citation another vendor's reply wrote without the
-				// offsets OpenAI's schema wants (Volcengine Ark's
-				// url_citation, #4921), which the ChatGPT backend
-				// refuses the whole replay over, nor does an upstream
-				// that has turned one away before
-				body = withoutOffsetlessCitations(body)
-			}
+		}
+		if strings.HasSuffix(p.VendorHost(), "openai.com") || p.IsAzure() || p.Account != nil && p.Account.Agent == "codex" || !s.fits(p.ID, citationOffsetRefused(model), proto) {
+			// a citation another vendor's reply wrote without the
+			// offsets OpenAI's schema wants (Volcengine Ark's
+			// url_citation, #4921), which the ChatGPT backend
+			// refuses the whole replay over, nor does an upstream
+			// that has turned one away before
+			body = withoutOffsetlessCitations(body)
 		}
 		if !s.fits(p.ID, idlessReasoningRefused(model), proto) {
 			// a reasoning item without an id, the " " a step leads with
@@ -9485,7 +10539,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		// Claude Code's advisor, named by magpie's id (advisor.go); its
 		// calls' usage rows go by that id (advisorRows)
 		advisor = advisorKeyModel(advisorNamed(r, advisorAsked(provider.Anthropic, body)))
-		body = advisorTools(r, body, p, upstream, wiresOf(r.Context()), keyAllows(r, p))
+		body = advisorTools(r, body, p, upstream, wiresOf(r.Context()), advisorAllowed(r, p))
 		if p.IsBedrock() {
 			// Claude Code's metadata.user_id, a JSON string these days, is
 			// not the plain id Bedrock checks it against (#176)
@@ -9514,6 +10568,9 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			// goes as it was sent, safeguards and all
 			body = autoModeClassifierBody(model, body)
 		}
+		// a model whose list says it takes no sampling, as the Chat and
+		// Responses relays leave it out
+		body = withoutFixedSampling(p, model, body)
 		if outputEffortAt(p.VendorHost(), model) {
 			levels := p.Efforts(model)
 			if len(levels) == 0 && p.VendorHost() == deepseekHost {
@@ -9524,16 +10581,17 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		if !s.fits(p.ID, offRefused(model), proto) {
 			// a model that refused thinking turned off before (below):
 			// left to the model from the start, not refused again on
-			// every request (auto mode's classifier asks on every action)
+			// every request (auto mode's classifier asks on every action),
+			// at its lowest level where it reads one
 			if nb, ok := withoutThinkingOff(body); ok {
-				body = nb
+				body = withLeastEffort(p, model, nb)
 			}
 		}
 		if !s.fits(p.ID, thinkingNeeded(model), proto) {
 			// a model whose upstream said thinking must be enabled (below):
 			// sent thinking from the start, not refused on every request
 			if nb, ok := withThinkingEnabled(body); ok {
-				body = nb
+				body = withLeastEffort(p, model, nb)
 			}
 		}
 	}
@@ -9580,18 +10638,18 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	}
 	// a sampling parameter the model turned away by name before, on any
 	// API, at this turn's reasoning (samplingFields)
-	if drop := s.samplingTurnedAway(p.ID, model, samplingClass(bodyEffort(proto, body))); len(drop) > 0 {
+	if drop := s.samplingTurnedAway(p.ID, model, samplingClassOf(proto, body)); len(drop) > 0 {
 		body = withoutFields(body, drop...)
 	}
 	// a member of Codex's passthrough the upstream turned away before
 	// (passthrough_refused.go)
 	body = s.withoutRefusedPassthrough(p.ID, proto, body)
-	// a conversation the client ended with the assistant's message, to a
-	// model that took no prefill before, is asked with a user turn after
-	// it (prefill.go, #1447)
-	turnAfter := (proto == provider.Chat || proto == provider.Responses) && !s.fits(p.ID, prefillRefused(model), proto)
+	// a conversation the client ended with the assistant's/model's turn,
+	// to a model that took no prefill before, is asked ending with a user
+	// turn (prefill.go, #1447, #10836)
+	turnAfter := (proto == provider.Chat || proto == provider.Responses || proto == provider.Gemini) && !s.fits(p.ID, prefillRefused(model), proto)
 	if turnAfter {
-		body, _ = userLastBody(proto == provider.Chat, body)
+		body, _ = prefillBody(proto, body)
 	}
 	// Codex's image tool, which a vendor that knows no namespaces turned
 	// away before (#949)
@@ -9692,7 +10750,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	}
 	res, err := s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header)
 	if err != nil {
-		return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+		return writeForwardDone(w, proto, p, err)
 	}
 	if res.StatusCode == http.StatusBadRequest && (proto == provider.Chat || proto == provider.Gemini) && (signaturesReach(p, proto, upstream) || proto == provider.Chat && bodyHasBytes(body, thoughtSignatureField)) {
 		// a signature Google won't take (signatureRefused), one given
@@ -9707,7 +10765,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			// (#7935): asked again without, and so from then on
 			s.markUnfit(p.ID, googleFieldsRefused(model), proto)
 		}
-		if signatureRefused.Match(b) || google {
+		if signatureRefused.Match(wordsOf(b)) || google {
 			bare := geminiBodySignatures(body, p.ID, false)
 			if google {
 				bare = withoutGoogleExtra(body)
@@ -9717,7 +10775,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			if !bytes.Equal(bare, body) {
 				body = bare
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 			}
 		}
@@ -9734,7 +10792,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				s.markUnfit(p.ID, budgetRefused(model), proto)
 				body = next
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 			}
 		}
@@ -9764,7 +10822,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				remote.refused()
 			}
 			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+				return writeForwardDone(w, proto, p, err)
 			}
 		}
 	}
@@ -9777,7 +10835,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		prevDeltaIgnored(p, "answered a turn without naming the response it followed")
 		body = sentWhole
 		if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-			return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+			return writeForwardDone(w, proto, p, err)
 		}
 	}
 	if proto == provider.Responses {
@@ -9798,7 +10856,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			deepseekSwapped = false
 			body = preDeepSeek
 			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+				return writeForwardDone(w, proto, p, err)
 			}
 			if res.StatusCode < 400 {
 				s.markUnfit(p.ID, deepseekWebToolsRefused(model), proto)
@@ -9844,7 +10902,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		}
 		body = nb
 		if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-			return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+			return writeForwardDone(w, proto, p, err)
 		}
 		if res.StatusCode < 400 {
 			s.markUnfit(p.ID, mark, proto)
@@ -9861,7 +10919,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		if nb, names, toolless := withHistoryTools(proto, body); len(names) > 0 && refusesHistoryTools(b, names, toolless) {
 			body = nb
 			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+				return writeForwardDone(w, proto, p, err)
 			}
 			if res.StatusCode < 400 {
 				s.markUnfit(p.ID, historyToolsRefused, proto)
@@ -9885,7 +10943,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				refused = append(refused, clientSearchRefused)
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -9899,7 +10957,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				refused = append(refused, additionalToolsItem)
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -9934,7 +10992,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		fs := refusedOptional(res.StatusCode, b, body)
 		// and a sampling parameter the model turned away by name (Copilot's
 		// Auto pick, plugins#2053), remembered for the model alone
-		ss := withReasoningSampling(p, proto, body, refusedSampling(res.StatusCode, b, body))
+		ss := refusedSamplingOf(p, proto, body, b, res)
 		fs = append(fs, ss...)
 		// and an earlier turn's thinking sent back inside messages, which
 		// DeepSeek and Kimi want and a stricter vendor turns away (#494)
@@ -9944,15 +11002,15 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		}
 		if len(fs) == 0 && len(ms) == 0 && !turnAfter && refusesPrefill(res.StatusCode, b) {
 			// the model takes no prefill (#1447: Volcengine's Agent Plan
-			// for Codex's resumed reply): the conversation is asked once
-			// more with a user turn after the assistant's message, and so
-			// from then on
-			if nb, ok := userLastBody(proto == provider.Chat, body); ok {
+			// for Codex's resumed reply; #10836: Gemini /v1beta relays
+			// refusing a trailing model turn): the conversation is asked
+			// once more ending with a user turn, and so from then on
+			if nb, ok := prefillBody(proto, body); ok {
 				turnAfter = true
 				refused = append(refused, prefillRefused(model))
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -9964,7 +11022,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				refused = append(refused, rootUnionRefused(model))
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -9976,7 +11034,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				refused = append(refused, requiredNullRefused)
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -9988,7 +11046,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				refused = append(refused, toolStrictRefused)
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -10002,22 +11060,24 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 					refused = append(refused, passthroughRefused(f))
 					body = nb
 					if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-						return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+						return writeForwardDone(w, proto, p, err)
 					}
 					continue
 				}
 			}
 		}
-		if len(fs) == 0 && len(ms) == 0 && proto == provider.Responses && !replay && refusesReasoningText(res.StatusCode, b, body) {
+		if len(fs) == 0 && len(ms) == 0 && proto == provider.Responses && !must && refusesReasoningText(res.StatusCode, b, body) {
 			// and reasoning with its text in it, which a relay in front
 			// of OpenAI turns away as OpenAI does ("Invalid
 			// 'input[n].content': array too long", #1411): asked once
-			// more without it, and not sent it again
+			// more without it, and not sent it again — the text magpie
+			// offered an upstream outside the seal-readers among it,
+			// withdrawn for good (#10761)
 			if nb := withoutReasoningText(body); !bytes.Equal(nb, body) {
 				refused = append(refused, reasoningTextRefused(model))
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -10030,12 +11090,13 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			// other upstream until one refuses it, and is never asked
 			// without it: that refusal is over something else, and the
 			// mark would leave its reasoning out of every later request
-			// (#1104).
-			if nb := withoutBareReasoning(body); !replay && !bytes.Equal(nb, body) {
+			// (#1104). The text offered an upstream outside the
+			// seal-readers goes with the items it rides (#10761).
+			if nb := withoutBareReasoning(body); !must && !bytes.Equal(nb, body) {
 				refused = append(refused, bareReasoningRefused(model))
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -10050,7 +11111,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				refused = append(refused, idlessReasoningRefused(model))
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -10065,7 +11126,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				refused = append(refused, citationOffsetRefused(model))
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -10079,7 +11140,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				refused = append(refused, itemIDsRefused(model))
 				body = nb
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 				continue
 			}
@@ -10098,13 +11159,13 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			refused = append(refused, imageToolRefused)
 			body = nb
 			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+				return writeForwardDone(w, proto, p, err)
 			}
 			continue
 		}
 		for _, f := range fs {
 			if slices.Contains(ss, f) {
-				f = samplingFieldRefused(f, model, samplingClass(bodyEffort(proto, body)))
+				f = samplingFieldRefused(f, model, samplingClassOf(proto, body))
 			}
 			refused = append(refused, f)
 		}
@@ -10114,7 +11175,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		}
 		body = withoutMessageReasoning(body, ms)
 		if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-			return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+			return writeForwardDone(w, proto, p, err)
 		}
 	}
 	if res.StatusCode < 400 {
@@ -10141,13 +11202,13 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			s.markUnfit(p.ID, refused, proto)
 			offRetried = true
 			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(withBodyEffort(proto, body, onEffort(p, model))), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+				return writeForwardDone(w, proto, p, err)
 			}
 		} else if proto == provider.Chat && mandatoryReasoning.Match(b) {
 			if nb, ok := withoutReasoningOff(body); ok {
 				offRetried = true
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(nb), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 			}
 		}
@@ -10166,7 +11227,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 					at.effort, at.set = to, true
 				}
 				if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
-					return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+					return writeForwardDone(w, proto, p, err)
 				}
 			}
 		}
@@ -10196,7 +11257,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				again = withFields(body, map[string]any{"reasoning_effort": onEffort(p, model)})
 			}
 			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(again), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+				return writeForwardDone(w, proto, p, err)
 			}
 		}
 	}
@@ -10209,7 +11270,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		if toolsWithoutEffort.Match(b) && !s.servesElsewhere(p, model, proto) && !s.turnedAway(p, model, "none", proto) {
 			off, err := s.forward(r.Context(), p, proto, model, path, p.Prepare(withBodyEffort(proto, body, "none")), r.Header)
 			if err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+				return writeForwardDone(w, proto, p, err)
 			}
 			ob, _ := io.ReadAll(io.LimitReader(off.Body, 1<<20))
 			off.Body.Close()
@@ -10228,22 +11289,55 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			}
 		}
 	}
+	// the sampling fields a Messages model turned away by name, as the
+	// loop above reads them for the other APIs: asked again without them,
+	// and so from then on for this model alone (samplingFields). A Claude
+	// by a name samplingAsTaken doesn't know (#1454), or a relay's Kimi,
+	// whose server fixes them. Read before the thinking below and after
+	// it, since a server names one fault at a time
+	var noSampling []string
+	withoutRefusedSampling := func() error {
+		for proto == provider.Anthropic && res.StatusCode == http.StatusBadRequest {
+			b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			res.Body.Close()
+			res.Body = io.NopCloser(bytes.NewReader(b))
+			fs := refusedSamplingOf(p, proto, body, b, res)
+			if len(fs) == 0 {
+				return nil
+			}
+			for _, f := range fs {
+				noSampling = append(noSampling, samplingFieldRefused(f, model, samplingClassOf(proto, body)))
+			}
+			body = withoutFields(body, fs...)
+			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := withoutRefusedSampling(); err != nil {
+		return writeForwardDone(w, proto, p, err)
+	}
 	if proto == provider.Anthropic && res.StatusCode == http.StatusBadRequest {
 		// a model that always thinks refuses thinking turned off: asked
-		// again with it left to the model, and so from then on
+		// again with it left to the model, at its lowest level where it
+		// reads one (withLeastEffort), and so from then on. The refusal is
+		// of the model and the request, so nobody rests
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 		res.Body.Close()
 		res.Body = io.NopCloser(bytes.NewReader(b))
 		// Sonnet 5.5 by a name thinkingOffAsTaken doesn't know asks for
 		// between_tools in place of disabled (#1454)
 		if nb, ok := withBetweenTools(body); ok && asksBetweenTools.Match(b) {
-			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(nb), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+			body = nb
+			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
+				return writeForwardDone(w, proto, p, err)
 			}
 		} else if nb, ok := withoutThinkingOff(body); ok && refusesThinkingOff(b) {
 			s.markUnfit(p.ID, offRefused(model), proto)
-			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(nb), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+			body = withLeastEffort(p, model, nb)
+			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
+				return writeForwardDone(w, proto, p, err)
 			}
 		} else if nb, ok := withThinkingEnabled(body); ok && thinkingNeededRefusal.Match(b) {
 			// thinking left out or off, turned away by an upstream that
@@ -10251,15 +11345,18 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			// title): asked again thinking at the least budget, and so
 			// from then on
 			s.markThinkingNeeded(p, proto, model, upstream)
-			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(nb), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
+			body = withLeastEffort(p, model, nb)
+			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(body), r.Header); err != nil {
+				return writeForwardDone(w, proto, p, err)
 			}
-		} else if nb, ok := withoutSampling(body); ok && samplingDeprecated.Match(b) {
-			// a Claude by a name samplingAsTaken doesn't know refusing
-			// temperature, top_p or top_k (#1454)
-			if res, err = s.forward(r.Context(), p, proto, model, path, p.Prepare(nb), r.Header); err != nil {
-				return writeError(w, proto, 502, nameOnce(p, err.Error())), err.Error(), true
-			}
+		}
+		if err := withoutRefusedSampling(); err != nil {
+			return writeForwardDone(w, proto, p, err)
+		}
+	}
+	if res.StatusCode < 400 {
+		for _, f := range noSampling {
+			s.markUnfit(p.ID, f, proto)
 		}
 	}
 	defer res.Body.Close()
@@ -10351,6 +11448,13 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		sniff.probe = &probeTail{proto: proto}
 	}
 	defer func() { u.add(sniff.usage().advisedAs(advisor)) }()
+	// an item the vendor added and never ended is ended before its
+	// response.completed (unended.go), first, so that the stages after it
+	// see a reply like any other. ChatGPT's own always ends them
+	var ends *unendedTidy
+	if proto == provider.Responses && sse && !chatGPTAccount(p) {
+		ends = &unendedTidy{}
+	}
 	var tidy *chatTidy
 	if proto == provider.Chat && sse {
 		tidy = &chatTidy{object: p.Account != nil && p.Account.Agent == "copilot"}
@@ -10465,6 +11569,12 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	}
 	// the stages' arrays go to the next reply's once this one is written
 	defer func() {
+		if ends != nil {
+			ends.buf.free()
+		}
+		if made != nil {
+			made.buf.free()
+		}
 		if ints != nil {
 			ints.buf.free()
 		}
@@ -10537,8 +11647,15 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	holdTail := false
 	var heldBody []byte
 	// a message_start that counts no prompt tells the request's estimate
-	// (start_usage.go): Grok Build reads the prompt from it alone
-	fill := startFillFor(proto, sse && gather == nil, body)
+	// to a client that reads the prompt from it alone, Grok Build
+	// (start_usage.go)
+	fill := startFillFor(r, proto, sse && gather == nil, body)
+	// the reply is copied from here on, and the body it was asked with is
+	// read no more: a stream lasts minutes, and each kept a copy of its
+	// conversation for all of it
+	if relModel != nil {
+		relModel()
+	}
 	write := func(b []byte) (int, error) {
 		if wholeHold {
 			if len(heldBody)+len(b) <= 8<<20 {
@@ -10572,7 +11689,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			pending = append(pending, b...)
 			src = pending
 		}
-		i := bytes.LastIndexByte(src, '\n')
+		i := lineEnded(src, len(b))
 		if i < 0 {
 			if len(pending) == 0 {
 				pending = append(pending, b...)
@@ -10620,6 +11737,62 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		}
 		return []byte("\n\n")
 	}
+	// through is what came through every stage after ends, in their order
+	through := func(out []byte) []byte {
+		if tidy != nil {
+			out = tidy.write(out)
+		}
+		// spaces before written: a whole reply (no sse) is held by the
+		// first filter that takes it, and the call's namespace must be
+		// worded for Codex before the text calls are read out of the
+		// message items (#3183)
+		if spaces != nil {
+			out = spaces.write(out)
+		}
+		if written != nil {
+			out = written.write(out)
+		}
+		if whole != nil {
+			out = whole.write(out)
+		}
+		if search != nil {
+			out = search.write(out)
+		}
+		// crArgs before ints: ints runs on every reply now and holds
+		// one that came whole to its own flush, which crArgs, after it,
+		// would never see (#3152 beside #4256's glm-5.3-flash routes)
+		if crArgs != nil {
+			out = crArgs.write(out)
+		}
+		if free != nil {
+			out = free.write(out)
+		}
+		if made != nil {
+			out = made.write(out)
+		}
+		if ints != nil {
+			out = ints.write(out)
+		}
+		if sigs != nil {
+			out = sigs.write(out)
+		}
+		if ids != nil {
+			out = ids.write(out)
+		}
+		if phases != nil {
+			out = phases.write(out)
+		}
+		if toolIDs != nil {
+			out = toolIDs.write(out)
+		}
+		if thinkSigs != nil {
+			out = thinkSigs.write(out)
+		}
+		if enumTidy != nil {
+			out = enumTidy.write(out)
+		}
+		return out
+	}
 	for {
 		n, err := rd.Read(buf)
 		if n > 0 {
@@ -10639,58 +11812,10 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 				holdTail = true
 			}
 			out := buf[:n]
-			if tidy != nil {
-				out = tidy.write(out)
+			if ends != nil {
+				out = ends.write(out)
 			}
-			// spaces before written: a whole reply (no sse) is held by the
-			// first filter that takes it, and the call's namespace must be
-			// worded for Codex before the text calls are read out of the
-			// message items (#3183)
-			if spaces != nil {
-				out = spaces.write(out)
-			}
-			if written != nil {
-				out = written.write(out)
-			}
-			if whole != nil {
-				out = whole.write(out)
-			}
-			if search != nil {
-				out = search.write(out)
-			}
-			// crArgs before ints: ints runs on every reply now and holds
-			// one that came whole to its own flush, which crArgs, after it,
-			// would never see (#3152 beside #4256's glm-5.3-flash routes)
-			if crArgs != nil {
-				out = crArgs.write(out)
-			}
-			if free != nil {
-				out = free.write(out)
-			}
-			if made != nil {
-				out = made.write(out)
-			}
-			if ints != nil {
-				out = ints.write(out)
-			}
-			if sigs != nil {
-				out = sigs.write(out)
-			}
-			if ids != nil {
-				out = ids.write(out)
-			}
-			if phases != nil {
-				out = phases.write(out)
-			}
-			if toolIDs != nil {
-				out = toolIDs.write(out)
-			}
-			if thinkSigs != nil {
-				out = thinkSigs.write(out)
-			}
-			if enumTidy != nil {
-				out = enumTidy.write(out)
-			}
+			out = through(out)
 			if _, werr := write(out); werr != nil {
 				return res.StatusCode, "", true
 			}
@@ -10722,6 +11847,12 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			b = sigs.write(b)
 		}
 		return out(b)
+	}
+	if ends != nil {
+		write(through(ends.flush()))
+		if ends.listed+ends.cut > 0 {
+			log.Printf("gateway: %s listed %d item(s) of a reply for %s only in its last event, given to the agent as events; %d call(s) there weren't whole and were left out", p.ID, ends.listed, model, ends.cut)
+		}
 	}
 	if tidy != nil {
 		out := tidy.flush()
@@ -10967,11 +12098,12 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			// it: the held end is dropped, the error said in its place,
 			// [DONE] after — no reply that ended as it should with nothing
 			// in it, and no ask again for the budget to burn twice (#2972)
-			if capped <= 0 {
-				s.noteVoid(p, model, sniff.u.Output)
-			}
-			msg := cutVoidFailed(p.Name, capped)
+			// But once, with more room than it named (voided)
+			msg, more := s.voided(r.Context(), p, model, capped, sniff.u)
 			dropHalf()
+			if h := holdOf(w); more > 0 && h != nil && h.letGoVoid(apart(), msg) {
+				return http.StatusBadGateway, msg, true
+			}
 			w.Write(append(apart(), streamFailure(provider.Chat, msg)...))
 			w.Write([]byte("data: [DONE]\n\n"))
 			if f != nil {
@@ -11017,10 +12149,12 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		stop := upstreamStop(heldBody)
 		if cutVoid(stop, !sniff.tail.said(), spent, capped) &&
 			replyCheck(r.Context()) == nil {
-			if capped <= 0 {
-				s.noteVoid(p, model, spent)
+			vu := sniff.u
+			vu.Output = spent
+			msg, more := s.voided(r.Context(), p, model, capped, vu)
+			if h := holdOf(w); more > 0 && h != nil && h.letGoVoid(nil, msg) {
+				return http.StatusBadGateway, msg, true
 			}
-			msg := cutVoidFailed(p.Name, capped)
 			return writeError(w, proto, 502, msg), msg, true
 		}
 		if chatThoughtEmpty(proto, sniff.tail.thought, sniff.tail.hasUsage, stop) &&
@@ -11344,6 +12478,9 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 			r := *req
 			r.LoadedInPlace, req = want, &r
 		}
+		// asked no level, where the model would think above the calling
+		// key's highest (key_levels.go)
+		req = s.keyLevelUnasked(ctx, req, p, model, to)
 		if req.OwnEffort && req.Effort != "" && !s.fits(p.ID, ownEffortField(model), to) {
 			r := *req
 			r.Effort, req = "", &r
@@ -11523,7 +12660,7 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 		}
 		// a relay's effort family goes as the id of the effort the
 		// request was built at (effort_variants.go)
-		wire := provider.UpstreamNameAsIn(wires, p.ID, model, p.SentIDAt(model, req.Effort))
+		wire := provider.UpstreamNameAsIn(wires, p.ID, model, sentIDFor(ctx, p, model, req.Effort))
 		sent := req
 		if dropsBillingLine(p, to, model, wire) && billingHeader.MatchString(req.System) {
 			// Claude Code's billing line, which changes every turn, as the
@@ -11541,9 +12678,10 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 		if to == provider.Anthropic && !s.fits(p.ID, thinkingNeeded(model), to) {
 			// a model whose upstream said thinking must be enabled
 			// (thinkingNeededRefusal): a request built thinking off, or
-			// with none (a short one), goes thinking at the least budget
+			// with none (a short one), goes thinking at the least budget,
+			// and its lowest level where it reads one
 			if nb, ok := withThinkingEnabled(body); ok {
-				body = nb
+				body = withLeastEffort(p, model, nb)
 			}
 		}
 		if to == provider.Chat && (p.IsBedrock() || p.IsAzure()) {
@@ -11614,6 +12752,10 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 		// a Gemini 3 or later on an Anthropic or Chat relay is asked a
 		// thinking level, never a budget (gemini_level_body.go)
 		body = geminiLevelBody(p, to, model, body)
+		// and a Gemini 4 on Gemini's own API — or a generationless model
+		// that turned a budget away before (budgetRefused, #10778) — a
+		// level for the budget built for it (gemini_budget_level.go, #9964)
+		body = geminiBudgetAsLevel(p, to, model, wire, body, !s.fits(p.ID, budgetRefused(model), to))
 		if to == provider.CodeAssist && p.Account != nil {
 			// the envelope is named in there, where the id it carries is
 			// known: on Antigravity that is the variant the effort picked,
@@ -11729,20 +12871,12 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 			r.hourMarks, req = false, &r
 			continue
 		}
-		if to == provider.Anthropic && res.StatusCode == http.StatusBadRequest &&
-			samplingDeprecated.Match(b) && (req.Temp != nil || req.TopP != nil) {
-			// a Claude by a name samplingAsTaken can't read refuses the
-			// sampling a Chat or Responses client sent (#1454): asked once
-			// more without it, as a relayed request is
-			r := *req
-			r.Temp, r.TopP = nil, nil
-			req = &r
-			continue
-		}
-		if ss := withReasoningSampling(p, to, body, refusedSampling(res.StatusCode, b, body)); len(ss) > 0 {
+		if ss := refusedSamplingOf(p, to, body, b, res); len(ss) > 0 {
 			// a sampling parameter the model turns away by name (Copilot's
-			// Auto pick, plugins#2053): asked again without it, and so
-			// from then on for this model alone (samplingFields)
+			// Auto pick, plugins#2053; a Claude by a name samplingAsTaken
+			// can't read, #1454; a relay's Kimi, whose server fixes it):
+			// asked again without it, and so from then on for this model
+			// alone (samplingFields)
 			log.Printf("gateway: %s turned away %s for %s (%d); sent without it from now on", p.ID, strings.Join(ss, ", "), model, res.StatusCode)
 			for _, f := range ss {
 				s.markUnfit(p.ID, samplingFieldRefused(f, model, samplingClass(req.Effort)), to)
@@ -11764,6 +12898,17 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 				// title): asked again thinking at its least, and so from
 				// then on
 				s.markThinkingNeeded(p, to, model, wire)
+				continue
+			}
+		}
+		if res.StatusCode == http.StatusBadRequest && (to == provider.Gemini || to == provider.Chat) &&
+			(bodyHas(body, "hinkingBudget") || bodyHas(body, "hinking_budget")) &&
+			s.fits(p.ID, budgetRefused(model), to) && budgetRefusal.Match(b) {
+			// a budget a model whose id names no generation turned away
+			// (budgetRefusal, #10778): asked again once at a level, and so
+			// from then on (gemini_budget_level.go)
+			if next := geminiBudgetAsLevel(p, to, model, wire, body, true); !bytes.Equal(next, body) {
+				s.markUnfit(p.ID, budgetRefused(model), to)
 				continue
 			}
 		}
@@ -11935,7 +13080,7 @@ func (s *Server) forwardTranslated(ctx context.Context, p provider.Provider, to 
 				continue
 			}
 		}
-		if res.StatusCode == http.StatusBadRequest && (signaturesReach(p, to, model) || to == provider.Chat && signsOwn(req, p.ID)) && signatureRefused.Match(b) {
+		if res.StatusCode == http.StatusBadRequest && (signaturesReach(p, to, model) || to == provider.Chat && signsOwn(req, p.ID)) && signatureRefused.Match(wordsOf(b)) {
 			// a signature Google won't take (a client changed it, or
 			// another provider gave it before magpie noted whose it was):
 			// the calls waved through instead, for this request
@@ -12165,6 +13310,37 @@ func mistralAffinity(p provider.Provider, in http.Header, session string) string
 	return hex.EncodeToString(sum[:16])
 }
 
+// commandCodeSession returns the CommandCode-Session-Id header value for an
+// API-key request to Command Code's Provider API (#10934): the caller's own
+// CommandCode-Session-Id, else any agent session header (sessionOf, then
+// OpenCode 2's x-opencode-session-id), else the request body's
+// prompt_cache_key, else the deterministic conversation id derived from the
+// opening turn. Normalized to printable ASCII 1..256 chars. Empty for other
+// providers and subscription plugins. User-configured provider headers run
+// after this in Sign and win.
+func commandCodeSession(p provider.Provider, in http.Header, body []byte, namedSession, convSession string) string {
+	if !p.IsCommandCodeAPI() {
+		return ""
+	}
+	if v := provider.CommandCodeSessionValue(in.Get(provider.CommandCodeSessionHeader)); v != "" {
+		return v
+	}
+	seed := namedSession
+	if seed == "" {
+		seed = sessionOf(in)
+	}
+	if seed == "" {
+		seed = strings.TrimSpace(in.Get("x-opencode-session-id"))
+	}
+	if seed == "" {
+		seed = strings.TrimSpace(topGet(body, "prompt_cache_key").String())
+	}
+	if seed == "" {
+		seed = cmp.Or(convSession, conversationID(in, body))
+	}
+	return provider.CommandCodeSessionValue(seed)
+}
+
 // withMistralCacheKey gives a Chat or Responses body bound for Mistral the
 // prompt_cache_key Mistral routes a conversation by to where its prompt is
 // cached (daoche_wuzui on X: poor cache hits). The key is a hash of the
@@ -12314,17 +13490,18 @@ func refusedOptional(status int, msg, body []byte) []string {
 // optional field is remembered for the whole provider, one of these is
 // remembered for the model alone (samplingFieldRefused): Copilot's Claude
 // models take temperature, its GPT ones don't.
-var samplingFields = []string{"temperature", "top_p"}
+var samplingFields = []string{"temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty"}
 
 // refusedSampling lists the sampling fields an upstream turned body away
 // for as unsupported, read as refusedOptional reads the optional ones: a
 // value's refusal ("'1.5' is not supported for 'temperature'", #9114) is
 // not one. A field the model takes at its default value alone ("Only the
 // default (1) value is supported", #7867) is: without it the model runs
-// at that default (onlyDefaultRefused).
+// at that default, and so is one it fixes at a value it names ("only 1 is
+// allowed for this model", #4495; fixedRefused).
 func refusedSampling(status int, msg, body []byte) []string {
 	out := refusedFields(status, msg, body, samplingFields)
-	for _, f := range onlyDefaultRefused(status, msg, body) {
+	for _, f := range fixedRefused(status, msg, body) {
 		if !slices.Contains(out, f) {
 			out = append(out, f)
 		}
@@ -12829,7 +14006,7 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 	var zen *zenReply
 	if p.OpenCodeShaped(model) {
 		zen = &zenReply{z: zenFreeTools(request)}
-		zenPrompt(request, p, model)
+		zenPrompt(request, p, model, askerElsewhere(r.Context()))
 		request.openCodeOut = p.OpenCodeOutput(model)
 	}
 	search := request.WebSearch && !searching(r.Context()) && canSearchFor(p) && (!searchesFor(p, to, model, request) || magpieSearches(r.Context(), p))
@@ -12880,7 +14057,7 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 		}
 	}
 	if err != nil {
-		return writeError(w, from, 502, nameOnce(p, err.Error())), err.Error()
+		return writeForwardError(w, from, p, err)
 	}
 	defer res.Body.Close()
 	u.RequestID = requestID(res.Header)
@@ -12976,6 +14153,9 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 		s.markThinkingNeeded(p, actual, model, provider.UpstreamNameIn(wiresOf(r.Context()), p.ID, model))
 		return s.translate(w, r, p, from, to, model, body, u)
 	}
+	if col.err != "" {
+		col.err, _ = noteStreamRefusal(w, p, cmp.Or(topGet(col.errSaid, "error").Get("code").String(), col.errCode, col.errVendor), col.err)
+	}
 	if col.err != "" && (!saidSomething(col.res.Parts) || col.errSaid != nil) {
 		said := col.err
 		if markAntigravityRefused(w, p, request.System, said) {
@@ -13031,15 +14211,19 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 	}
 	if cutVoidAt(actual) && replyCheck(r.Context()) == nil &&
 		cutVoid(col.res.Stop, !saidAnything(col.res.Parts), col.res.Usage.Output, request.MaxTokens) {
-		// at once, asked again nowhere: a void's budget is spent, and a
-		// second ask at the same max_tokens would mostly spend it twice
-		// over before the error (#2972, its review). One that named no
-		// limit was cut by the API's own default: the model is asked for
-		// more from now on (noteVoid), this request again by the routing
-		if request.MaxTokens <= 0 {
-			s.noteVoid(p, model, col.res.Usage.Output)
+		// at once, never asked again at the same limit: a void's budget
+		// is spent, and a second ask at the same max_tokens would mostly
+		// spend it twice over before the error (#2972, its review). One
+		// that named no limit was cut by the API's own default: the model
+		// is asked for more from now on (noteVoid), this request again by
+		// the routing. One that named one is asked again there with more
+		// room than it named (voided). What it spent is billed: the
+		// ledger has it beside the next ask's
+		u.add(col.res.Usage)
+		msg, more := s.voided(r.Context(), p, model, request.MaxTokens, col.res.Usage)
+		if h := holdOf(w); more > 0 && h != nil && h.letGoVoid(nil, msg) {
+			return http.StatusBadGateway, msg
 		}
-		msg := cutVoidFailed(p.Name, request.MaxTokens)
 		return writeError(w, from, 502, msg), msg
 	}
 	if zen != nil {
@@ -13049,6 +14233,7 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 	u.add(res2.Usage)
 	u.add(Usage{Served: res2.Model})
 	res2.Usage.searches = max(res2.Usage.searches, u.searches)
+	request.toldTo(r, p)
 	out := renderUsage(from, res2, request, u)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
@@ -13172,9 +14357,16 @@ func CutVoid(body []byte) bool { return bytes.Contains(body, []byte(cutVoidWords
 // with: the empty reply's error — a group asks its next member for one
 // and rests nobody (#1221) — said with why, for the agent to try again or
 // ask for less reasoning rather than go on (#2972).
-func cutVoidFailed(name string, cappedAt int) string {
+//
+// raised is the larger limit it was cut at when magpie had asked for that in
+// the place of the request's own (voidTurn), 0 when it hadn't.
+func cutVoidFailed(name string, cappedAt, raised int) string {
 	msg := name + ": " + emptyReply + " — " + cutVoidWords
-	if cappedAt > 0 {
+	switch {
+	case raised > cappedAt && cappedAt > 0:
+		// more of it was asked for already: raising it is no advice
+		msg += fmt.Sprintf(" (the request's limit was %d tokens, and %d were asked for in its place: ask for less reasoning)", cappedAt, raised)
+	case cappedAt > 0:
 		// the limit the request itself named, and what to do about it
 		msg += fmt.Sprintf(" (the request's limit was %d tokens: raise max_tokens in the agent, or ask for less reasoning)", cappedAt)
 	}
@@ -13225,6 +14417,9 @@ func pathOf(proto provider.Protocol) string {
 		// Factory's generateContent; a Gemini API's and Vertex AI's paths
 		// name the model (upstreamPath)
 		return "/generate"
+	case ixProto:
+		// Copilot's Interactions API (copilot_interactions.go)
+		return "/interactions"
 	}
 	return "/v1/messages"
 }
@@ -13262,22 +14457,24 @@ func parseIn(proto provider.Protocol, body []byte, facts bool) (*Request, error)
 // parseRequest keeps native instruction messages for Responses-to-Responses
 // turns. Routing facts and subscription backends keep their existing mapping.
 func parseRequest(proto provider.Protocol, body []byte, facts, keepInstructions bool) (*Request, error) {
-	var req *Request
-	var err error
-	switch proto {
-	case provider.Chat:
-		req, err = readChat(body, facts)
-	case provider.Responses:
-		req, err = readResponsesFor(body, facts, keepInstructions)
-	case provider.Gemini:
-		req, err = parseGemini(body)
-	default:
-		req, err = readAnthropic(body, false, facts)
-	}
+	req, err := readRequest(proto, body, facts, keepInstructions)
 	if err != nil {
 		return nil, err
 	}
 	return afterParse(proto, body, req)
+}
+
+// readRequest is what proto's reader makes of body, before afterParse.
+func readRequest(proto provider.Protocol, body []byte, facts, keepInstructions bool) (*Request, error) {
+	switch proto {
+	case provider.Chat:
+		return readChat(body, facts)
+	case provider.Responses:
+		return readResponsesFor(body, facts, keepInstructions)
+	case provider.Gemini:
+		return parseGemini(body)
+	}
+	return readAnthropic(body, false, facts)
 }
 
 // afterParse is what every parse of a client's request does after reading
@@ -13373,6 +14570,11 @@ func buildFor(p provider.Provider, proto provider.Protocol, r *Request, model st
 		c.signer = p.ID
 		r = &c
 	}
+	if proto == provider.Chat && p.ReplayReasoning && !r.replayReasoning {
+		c := *r
+		c.replayReasoning = true
+		r = &c
+	}
 	out, err := build(proto, r, model, buildHost(p), p.RejectsTemperature(model))
 	if err == nil && proto == provider.Responses {
 		// Mistral's takes only the values its schema has room for
@@ -13390,6 +14592,11 @@ func build(proto provider.Protocol, r *Request, model, host string, rejectTemp b
 		return buildResponses(r, model, host, rejectTemp), nil
 	case provider.Gemini:
 		return buildGemini(r, model)
+	}
+	if rejectTemp && (r.Temp != nil || r.TopP != nil) && !anthropicModel.MatchString(model) {
+		// as withoutFixedSampling leaves a relayed one
+		c := *r
+		c.Temp, c.TopP, r = nil, nil, &c
 	}
 	replay := anthropicReplaysThinking(host, model)
 	out := anthropicBody(r, model, host, replay)
@@ -13595,6 +14802,9 @@ func encoder(proto provider.Protocol, w *sseWriter, r *Request, usage ...*Usage)
 		// JSON it asked for (format_fence.go)
 		enc = &fenceEncoder{streamEncoder: enc}
 	}
+	// a call whose id another has goes out under one of its own
+	// (distinct_call_ids.go, #11235)
+	enc = &distinctIDEncoder{streamEncoder: enc, msgs: r.Messages}
 	// a call naming no function reaches no client, nor any encoder
 	// beneath (nameless_calls.go, #7565)
 	return &namelessEncoder{streamEncoder: enc}
@@ -13604,11 +14814,11 @@ func makeEncoder(proto provider.Protocol, w *sseWriter, r *Request) streamEncode
 	model := r.Model
 	switch proto {
 	case provider.Chat:
-		return &chatEncoder{w: w, model: model}
+		return &chatEncoder{w: w, model: model, named: r.Namespaced, marked: r.marked}
 	case provider.Responses:
-		return &responsesEncoder{w: w, model: model, named: r.Namespaced}
+		return &responsesEncoder{w: w, model: model, named: r.Namespaced, marked: r.marked}
 	case provider.Gemini:
-		return &geminiEncoder{w: w, model: model}
+		return &geminiEncoder{w: w, model: model, opened: time.Now()}
 	}
 	return &anthropicEncoder{w: w, model: model, req: r}
 }
@@ -13620,14 +14830,18 @@ func render(proto provider.Protocol, res Result, r *Request) []byte {
 	res = wholeResult(res, r.Namespaced)
 	// a call naming no function reaches no client (nameless_calls.go, #7565)
 	res = namelessResult(res)
+	// a call whose id another has goes out under one of its own
+	// (distinct_call_ids.go, #11235)
+	res = distinctIDResult(res, r.Messages)
 	if r.CR {
 		res = crResult(res)
 	}
 	res = freeResult(res, r.Free)
 	res = unfencedResult(res, r)
+	res.Usage.marked = r.marked
 	switch proto {
 	case provider.Chat:
-		return renderChat(res, model)
+		return renderChat(res, model, r.Namespaced)
 	case provider.Responses:
 		return renderResponses(res, model, r.Namespaced)
 	case provider.Gemini:
@@ -13641,19 +14855,9 @@ func render(proto provider.Protocol, res Result, r *Request) []byte {
 
 // ---- small helpers ------------------------------------------------------------
 
-// dashScope reports whether p is Alibaba Cloud's Model Studio (DashScope,
-// Bailian, Qwen Cloud): Qwen's presets, or one of its hosts given as a
-// custom provider.
-func dashScope(p provider.Provider) bool {
-	switch p.VendorPreset() {
-	case "qwen", "qwen-cn", "qwen-token-plan", "bailian-token-plan", "alibaba-token-plan", "qwencloud", "qwencloud-token-plan":
-		return true
-	}
-	h := p.VendorHost()
-	return strings.HasPrefix(h, "dashscope") && strings.HasSuffix(h, ".aliyuncs.com") ||
-		strings.HasSuffix(h, ".maas.aliyuncs.com") || h == "maas.qianwenaiapi.com" || strings.HasSuffix(h, ".maas.qianwenaiapi.com") ||
-		h == "maas.qwencloudapi.com" || strings.HasSuffix(h, ".maas.qwencloudapi.com")
-}
+// dashScope reports whether p is Alibaba Cloud's Model Studio
+// (provider.Provider.DashScope).
+func dashScope(p provider.Provider) bool { return p.DashScope() }
 
 func streamOf(body []byte) bool {
 	var v struct {
@@ -13835,7 +15039,10 @@ func rewriteModelAndThinkingOffHeldCut(body []byte, model string, cuts modelCuts
 						vs := ke + 1
 						ve := len(out) - 1 - lead
 						shifted = append(shifted, memberSpan{k0: ks, k1: ke, v0: vs, v1: ve})
-						return out, holdBodyScoped(out, &heldLong{n: len(out), valid: true, members: shifted})
+						end := len(b) - 1
+						return out, holdBodyScoped(out, longAfter(body, out, shifted,
+							bodyEdit{at: idx, old: len(val), now: len(name)},
+							bodyEdit{at: end, old: len(body) - end, now: len(out) - end - len(name) + len(val)}))
 					}
 				}
 			}
@@ -13905,7 +15112,7 @@ func rewriteModelWithLong(body []byte, model string, keepLong bool, cuts modelCu
 					out = append(out, body[idx+len(val):]...)
 					if keepLong {
 						shifted := shiftMembers(oldMembers, m.v0, len(val), len(name))
-						return out, &heldLong{n: len(out), valid: true, members: shifted}
+						return out, longAfter(body, out, shifted, bodyEdit{at: idx, old: len(val), now: len(name)})
 					}
 					return out, nil
 				}
@@ -13973,7 +15180,7 @@ func developerAsSystem(body []byte) []byte {
 var sessionHeaders = canonicalKeys(
 	"x-opencode-session", "x-session-affinity", "x-session-id",
 	"session_id", "session-id", "x-claude-code-session-id",
-	"x-conversation-id", "x-deepseek-harness-session-id",
+	"x-conversation-id", "x-deepseek-harness-session-id", "agent-session-id",
 	"x-mavis-session-id", grokSessionHeader, claudeSessionHeader,
 )
 
@@ -14802,27 +16009,24 @@ func withoutReasoningOff(body []byte) ([]byte, bool) {
 
 // withFields sets top-level fields, keeping every other field as it was.
 func withFields(body []byte, fields map[string]any) []byte {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
-		return body
-	}
-	for k, v := range fields {
-		m[k] = v
-	}
-	var out bytes.Buffer
-	enc := json.NewEncoder(&out)
-	enc.SetEscapeHTML(false) // <, > and & as the agent wrote them
-	if enc.Encode(m) != nil {
-		return body
-	}
-	return bytes.TrimSuffix(out.Bytes(), []byte("\n"))
+	out, _ := withFieldsSet(body, fields)
+	return out
 }
 
-// withoutFields drops fields the vendor refuses to see: Qoder asks every
-// model for Qwen's enable_thinking, which OpenAI turns away as an
-// unrecognized argument.
+// withFieldsSet is withFields, saying whether it wrote them: body as it was
+// and false when it isn't an object or a field can't be encoded.
+func withFieldsSet(body []byte, fields map[string]any) ([]byte, bool) {
+	top, ok := fieldsSet(fields)
+	if !ok {
+		return body, false
+	}
+	out, ok := tidyBody(body, top, false) // <, > and & as the agent wrote them
+	if !ok {
+		return body, false
+	}
+	return out, true
+}
+
 // asCompletionTokens asks a chat request's reply length as
 // max_completion_tokens in place of max_tokens, as Bedrock's OpenAI
 // endpoint takes it: its GPT models turn max_tokens away (#176).
@@ -14830,46 +16034,39 @@ func asCompletionTokens(body []byte) []byte {
 	if !bodyHas(body, `"max_tokens"`) {
 		return body
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if dec.Decode(&m) != nil {
+	n, found, _ := topMember(body, "max_tokens")
+	if !found {
 		return body
 	}
-	n, ok := m["max_tokens"]
+	top := &tidyTop{drop: []string{"max_tokens"}}
+	if _, has, _ := topMember(body, "max_completion_tokens"); !has {
+		top.put("max_completion_tokens", appendSortedJSON(nil, n))
+	}
+	out, ok := tidyBody(body, top, true)
 	if !ok {
-		return body
-	}
-	delete(m, "max_tokens")
-	if _, has := m["max_completion_tokens"]; !has {
-		m["max_completion_tokens"] = n
-	}
-	out, err := json.Marshal(m)
-	if err != nil {
 		return body
 	}
 	return out
 }
 
+// withoutFields drops fields the vendor refuses to see: Qoder asks every
+// model for Qwen's enable_thinking, which OpenAI turns away as an
+// unrecognized argument. A body with none of them is returned as it is: a
+// conversation can say "model" in every message (a Gemini reply's role)
+// and have no such field.
 func withoutFields(body []byte, fields ...string) []byte {
 	found := false
 	for _, f := range fields {
-		found = found || bodyHas(body, `"`+f+`"`)
+		if bodyHas(body, `"`+f+`"`) {
+			_, has, ok := topMember(body, f)
+			found = found || has || !ok
+		}
 	}
 	if !found {
 		return body
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
-		return body
-	}
-	for _, f := range fields {
-		delete(m, f)
-	}
-	out, err := json.Marshal(m)
-	if err != nil {
+	out, ok := tidyBody(body, &tidyTop{drop: fields}, true)
+	if !ok {
 		return body
 	}
 	return out
@@ -15023,6 +16220,34 @@ func toldFail(o *Try) string {
 	return failure(o.Status, []byte(o.Error))
 }
 
+// writeForwardError writes a transport or local host error returned by
+// s.forward / s.forwardTranslated. A local plugin host capacity refusal
+// (plugin.ErrTooManyCalls, #10946) returns 503 Service Unavailable naming
+// local capacity instead of 502 Bad Gateway blaming the provider.
+func writeForwardError(w http.ResponseWriter, proto provider.Protocol, p provider.Provider, err error) (int, string) {
+	if errors.Is(err, plugin.ErrTooManyCalls) {
+		msg := err.Error()
+		return writeError(w, proto, http.StatusServiceUnavailable, msg), msg
+	}
+	msg := err.Error()
+	return writeError(w, proto, http.StatusBadGateway, nameOnce(p, msg)), msg
+}
+
+func writeForwardDone(w http.ResponseWriter, proto provider.Protocol, p provider.Provider, err error) (int, string, bool) {
+	st, msg := writeForwardError(w, proto, p, err)
+	return st, msg, true
+}
+
+func nonPluginCandidates(cs []candidate) []candidate {
+	var out []candidate
+	for _, x := range cs {
+		if !x.p.IsPlugin() {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
 // saidOverloaded says a failure is the vendor too busy for the request:
 // a 529, or a 5xx whose words say overloaded, but for a CDN's guess at
 // the server behind it (originGuess).
@@ -15042,12 +16267,20 @@ var passingSaid = lazyre.New(`(?i)\b(429|500|502|503|504)\b|timed? ?out|rate.?li
 // knows: "Upstream service temporarily unavailable" and "no first token in
 // 30s" reached Pi, which judges by the text alone, as errors not worth
 // asking again, while Claude Code and Codex, told the same as a status,
-// asked again and were answered (#2372).
+// asked again and were answered (#2372). An allowance or a credit used up
+// (saysSpent) isn't one a moment clears.
 func saysPassing(status int, msg string) string {
-	if status != http.StatusRequestTimeout && status != http.StatusTooManyRequests && status < 500 || passingSaid.MatchString(msg) {
+	if status != http.StatusRequestTimeout && status != http.StatusTooManyRequests && status < 500 || passingSaid.MatchString(msg) || saysSpent(status, msg) {
 		return msg
 	}
 	return fmt.Sprintf("%s (%d: you can retry your request)", msg, status)
+}
+
+// saysSpent says a failure of status told as msg is an allowance or a credit
+// used up, which asking again doesn't bring back.
+func saysSpent(status int, msg string) bool {
+	why := failure(status, []byte(msg))
+	return why == failQuota || why == failCredit
 }
 
 // busyWords are how a relay says, under a request-error status, that it
@@ -15154,17 +16387,30 @@ func streamErrorType(ev Event) string {
 // sse/responses_error.rs). server_error, which Codex asks again as a
 // dropped stream, went for every failure, so an overload from an
 // upstream of another protocol was asked again where the same overload
-// relayed was the model at capacity (#9421, #1418).
+// relayed was the model at capacity (#9421, #1418). A 400 that is no
+// overflow is invalid_prompt, the code Codex stops on and shows the
+// message of (codex-api error.rs parse_terminal_provider_error): as
+// server_error, Antigravity's refusal of a turn's 32 MB of images reached
+// Codex as a dropped stream, sent again five times and refused each time,
+// "reconnecting 5/5" (GoldenLoaf12h on X). An allowance or a credit used
+// up (saysSpent) is insufficient_quota, which Codex stops on too, whatever
+// status it came with: as server_error a relay's 503 for it was asked
+// again five times (poolSpent), and rate_limit_exceeded is asked again as
+// well.
 func responsesCodeFor(status int, msg string) string {
 	switch {
 	case tooLong(status, msg):
 		return "context_length_exceeded"
 	case saidOverloaded(status, msg):
 		return "server_is_overloaded"
+	case (status == http.StatusTooManyRequests || status >= 500) && saysSpent(status, msg):
+		return "insufficient_quota"
 	case status == http.StatusTooManyRequests:
 		return "rate_limit_exceeded"
 	case status == http.StatusPaymentRequired:
 		return "insufficient_quota"
+	case status == http.StatusBadRequest:
+		return "invalid_prompt"
 	}
 	return "server_error"
 }
@@ -15304,7 +16550,7 @@ var paceWords = lazyre.New(`(?i)rate.?limit|per (minute|hour|day)|\bTP[MD]\b|ple
 // after it is connecting and sending the body, which is neither. #1532:
 // OpenCode Go held a try ~100 s before its 503, and the detail called the
 // whole of it magpie's.
-func splitSent(sent int64, start, firstBegan, began time.Time, asked, queued int64) (own, retried, waited int64) {
+func splitSent(sent int64, start, firstBegan, began time.Time, asked, queued int64, timing *TryNet) (own, retried, waited int64) {
 	retried = min(max(began.Sub(firstBegan).Milliseconds(), 0), sent)
 	waited = min(max(queued, 0), sent-retried)
 	own = sent - retried - waited
@@ -15312,6 +16558,13 @@ func splitSent(sent int64, start, firstBegan, began time.Time, asked, queued int
 		// before the first try, and in this one up to its going out
 		before := firstBegan.Sub(start) + time.Unix(0, asked).Sub(began)
 		own = min(max(before.Milliseconds()-waited, 0), own)
+		// asked is the last GetConn. Time from the first to the last
+		// includes the vendor's wait before a resend in this same try.
+		if timing != nil && timing.Before > 0 {
+			earlier := min(int64(timing.Before), own)
+			own -= earlier
+			retried += earlier
+		}
 	}
 	if own < 1 {
 		// under a ms, still known: a record with none has no split

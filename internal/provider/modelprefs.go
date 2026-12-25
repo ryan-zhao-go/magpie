@@ -361,6 +361,9 @@ func setModelReasonless(ref string, on bool) (bool, error) {
 // Reasonless reports whether the user said pid's model takes no reasoning
 // ask (SetModelReasonless).
 func Reasonless(pid, model string) bool {
+	if s := heldSettingsRef(); s != nil {
+		return s.ModelReasonless[pid+"/"+model]
+	}
 	return heldSettings().ModelReasonless[pid+"/"+model]
 }
 
@@ -588,7 +591,12 @@ func (p Provider) apiSet(model string) (Protocol, bool) {
 	if proto, ok := p.modelAPIs[model]; ok {
 		return proto, proto != ""
 	}
-	proto := Protocol(heldSettings().ModelAPIs[p.ID+"/"+model])
+	var proto Protocol
+	if s := heldSettingsRef(); s != nil {
+		proto = Protocol(s.ModelAPIs[p.ID+"/"+model])
+	} else {
+		proto = Protocol(heldSettings().ModelAPIs[p.ID+"/"+model])
+	}
 	return proto, proto != ""
 }
 
@@ -650,6 +658,9 @@ type ModelPref struct {
 	// Tier is the model's own speed, as SetModelTier: "" usual, "priority"
 	// or "ultrafast".
 	Tier *string `json:"tier,omitempty"`
+	// Note is the model's own one-line note, as SetModelNote: shown in
+	// Claude Desktop's model menu only.
+	Note *string `json:"note,omitempty"`
 	// Override is the reasoning levels the model takes, in place of its
 	// vendor's list's (#8107), as `magpie model spec --reasoning-override`
 	// takes them: none gives the vendor's back
@@ -737,6 +748,12 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 			// its requests
 			if m.System != nil {
 				if _, err := setModelSystemPrompt(ref, *m.System); err != nil {
+					return err
+				}
+			}
+			// nor is its note, which only the gateway's model list reads
+			if m.Note != nil {
+				if _, err := setModelNote(ref, *m.Note); err != nil {
 					return err
 				}
 			}
@@ -878,7 +895,7 @@ func setModelSame(ref, same string) (bool, error) {
 // (StudyingPython on X). It is in KeyRatesKey, as the request index's own
 // files are what its disk cache is named by (rowSource).
 func priceLinksKey() string {
-	same := settings.Shared().ModelSameAs
+	same := heldSettings().ModelSameAs
 	if len(same) == 0 {
 		return ""
 	}
@@ -928,7 +945,7 @@ func SetPriceLike(model, like string) error {
 
 // ImageOverride is the user's answer for whether pid's model takes images.
 func ImageOverride(pid, model string) (bool, bool) {
-	return ImageOverrideIn(settings.Shared(), pid, model)
+	return ImageOverrideIn(heldSettings(), pid, model)
 }
 
 // ImageOverrideIn is ImageOverride from settings s already read: a list of
@@ -1045,16 +1062,27 @@ func (e Entry) firstLabel() string {
 // "routing group"), and whether the name, one the user gave, carries the
 // provider's already, so it is said alone.
 func (e Entry) labelParts() (name, by string, said bool) {
-	by, name = e.Provider.Name, e.Name
+	by, name = e.Provider.Shown(), cmp.Or(e.Listed, e.Name)
 	if e.Group != "" {
 		by = "routing group"
 	} else if up := e.upstream(); up != "" {
-		by = e.Provider.Name + " › " + up
+		by = e.Provider.Shown() + " › " + up
 		if e.Default == "" {
 			name = e.PlainName()
 		}
 	}
 	return name, by, e.Default != "" && strings.Contains(strings.ToLower(name), strings.ToLower(by))
+}
+
+// ProviderLabel is the provider's name as Label writes it after the
+// model's, for a list that shows the two apart (the chat page's picker):
+// "" for a routing group, and for a name of the user's own that carries it
+// already.
+func (e Entry) ProviderLabel() string {
+	if _, by, said := e.labelParts(); !said && e.Group == "" {
+		return by
+	}
+	return ""
 }
 
 // upstream is the provider a Remote magpie's model is served by there,
@@ -1064,7 +1092,7 @@ func (e Entry) upstream() string {
 	if e.Group != "" || !e.Provider.UpstreamProviders || !e.Provider.IsRemoteMagpie() {
 		return ""
 	}
-	return e.By
+	return cmp.Or(e.ByShown, e.By)
 }
 
 // ServedBy is the provider this magpie's list tells another magpie serves
@@ -1079,6 +1107,18 @@ func (e Entry) ServedBy() string {
 		return e.By
 	}
 	return e.Provider.Name
+}
+
+// ServedByShown is ServedBy as this magpie's own lists say it
+// (magpie_by_shown): the name the user gave a subscription (Provider.Shown).
+func (e Entry) ServedByShown() string {
+	switch {
+	case e.Group != "":
+		return catalog.ByGroup
+	case e.Provider.IsRemoteMagpie() && e.By != "":
+		return cmp.Or(e.ByShown, e.By)
+	}
+	return e.Provider.Shown()
 }
 
 // RemoteGroup reports whether the entry is one of a Remote magpie's
@@ -1173,6 +1213,40 @@ func LabelsFor(agent string, es []Entry) []string {
 	return out
 }
 
+// VendorLabels are labels, what LabelsFor(agent, es) gave, with no name in
+// them that the user gave a subscription (Provider.Shown): its vendor's
+// stands there. For where a model's label goes into what a model reads
+// (Codex writes its description into spawn_agent's), and for another
+// magpie, which is told both.
+func VendorLabels(agent string, es []Entry, labels []string) []string {
+	var named []Entry
+	of := map[*Provider]*Provider{} // one copy a provider, not one a model
+	for i, e := range es {
+		shown := e.Provider != nil && e.Provider.ShownAs != ""
+		if !shown && e.Listed == "" && e.ByShown == "" {
+			continue
+		}
+		if named == nil {
+			named = slices.Clone(es)
+		}
+		if shown {
+			p := of[e.Provider]
+			if p == nil {
+				q := *e.Provider
+				q.ShownAs = ""
+				p, of[e.Provider] = &q, &q
+			}
+			e.Provider = p
+		}
+		e.Listed, e.ByShown = "", ""
+		named[i] = e
+	}
+	if named == nil {
+		return labels
+	}
+	return LabelsFor(agent, named)
+}
+
 // NameCount is how many of the models, and how many of the routing
 // groups, an agent's list shows by one name (Entry.PlainName, in lower
 // case). Under Off and Not on names I set, a model's name stands alone
@@ -1203,9 +1277,13 @@ func countNames(es []Entry) map[string]NameCount {
 // shows ("" every agent's), for magpie's window to say what a group or a
 // model is called there: the Routing page said a group named as a model
 // was listed as its name alone, under Off, while the agents' lists said
-// "GPT 6.1 Sol · routing group" (an X user).
+// "GPT 6.1 Sol · routing group" (an X user). Kept with the catalog it
+// counts (keptOf), shared and only for reading: counted again for every
+// Providers poll, it was ~6% of what the page allocated.
 func NamesListed(agent string) map[string]NameCount {
-	return countNames(catalogKept(agent).shown)
+	return keptOf("names-listed\x00"+agent, func() map[string]NameCount {
+		return countNames(catalogKept(agent).shown)
+	})
 }
 
 // idLabels are Labels by the ids models are asked for by (SuffixID,
@@ -1255,7 +1333,7 @@ func ShownName(s settings.Settings, ref, name string) string {
 // its ID, unless the user named it or it is a routing group.
 func (e Entry) Shown(s settings.Settings) string {
 	if !s.IDNames || e.Default != "" || e.Group != "" {
-		return e.Name
+		return cmp.Or(e.Listed, e.Name)
 	}
 	return e.ID
 }
@@ -1264,8 +1342,10 @@ func (e Entry) Shown(s settings.Settings) string {
 // list names name (LabelsFor), for an agent that asks for a model by the
 // name its list shows: WorkBuddy shows a model's id after its name
 // ("GLM-5.3:workbuddy/glm-5.3", elis_pina on X), so with the provider left
-// out of the names it is given the name as the id too. false when no model
-// shown, or more than one, is named so.
+// out of the names it is given the name as the id too. A name of now goes
+// before one it was given before (NoteNamesGiven), which a conversation
+// started then still asks for, and a model's own id before that. false
+// when no model shown, or more than one, is named so and none was.
 func AgentNamed(agent, name string) (string, bool) {
 	if name == "" {
 		return "", false
@@ -1277,7 +1357,15 @@ func AgentNamed(agent, name string) (string, bool) {
 			id, n = shown[i].ID, n+1
 		}
 	}
-	return id, n == 1
+	if n == 1 {
+		return id, true
+	}
+	id = NameGiven(agent, name)
+	if id == "" || slices.ContainsFunc(shown, func(e Entry) bool { return e.ID == name }) ||
+		!slices.ContainsFunc(shown, func(e Entry) bool { return e.ID == id }) {
+		return "", false
+	}
+	return id, true
 }
 
 // PlainName is the entry's name alone: a remote magpie's model's without

@@ -18,6 +18,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -529,6 +530,7 @@ func (c *continuation) unecho(s string) string {
 func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p provider.Provider, from, to provider.Protocol, request *Request, model string, zen *zenReply, u *Usage) (int, string) {
 	sw := newSSEWriter(w)
 	sw.member = memberWriterOf(r)
+	request.toldTo(r, p)
 	enc := encoder(from, sw, request, u)
 	free := request.Free
 	cont := &continuation{mode: prefillHow(p, to, model)}
@@ -540,6 +542,10 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 	var failedStatus int
 	// failedVendor: the vendor's own code for the error held (VendorCode)
 	var failedVendor string
+	// failedWait, failedResets: the wait the error held named (Wait,
+	// Resets), for the client's error to say too
+	var failedWait time.Duration
+	var failedResets time.Time
 	// errNamed: the status the last try's error event named for itself,
 	// 0 when it named none or the try failed otherwise
 	var errNamed int
@@ -558,6 +564,9 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 	// named: the reply limit the client named, which a void's error
 	// names (a limit asked for in its place, voidRoom, isn't the agent's)
 	named := request.MaxTokens
+	// voided: what the reply's void failed with, once it is asked again
+	// for more than it named (Server.voided)
+	voided := ""
 	empties := 0 // the times such a reply was asked again here
 	said, stop := false, ""
 	var kept []Event       // the reply's end, while nothing is said in it
@@ -610,10 +619,13 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 				h.mu.Unlock()
 			}
 		case KError:
-			if ev.Code == "" && cont.possible() && !inGroupTry(r.Context()) {
+			var final bool
+			ev.Text, final = noteStreamRefusal(w, p, cmp.Or(ev.Code, ev.VendorCode), ev.Text)
+			if ev.Code == "" && !final && cont.possible() && !inGroupTry(r.Context()) {
 				// held while the reply may yet go on; sent when it can't
 				failed, failedCode, failedStatus, cut = ev.Text, ev.Code, ev.Status, true
 				errNamed, failedVendor = ev.Status, ev.VendorCode
+				failedWait, failedResets = ev.Wait, ev.Resets
 				return
 			}
 			failed, failedCode, failedStatus = ev.Text, ev.Code, ev.Status
@@ -666,6 +678,7 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 		cutBy, cutCode, cutErr := failed, failedCode, serr
 		failed, failedCode, failedStatus, cut, serr = "", "", 0, false, nil
 		errNamed, failedVendor, spent = 0, "", false
+		failedWait, failedResets = 0, time.Time{}
 		var held func() // what a textCallSee of this try holds back
 		var tail chatTail
 		req := request
@@ -673,9 +686,17 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 			req = cont.request(request)
 		}
 		res, actual, err := s.forwardTranslated(r.Context(), p, to, req, model, r.Header)
+		if voided != "" && !cont.resume && r.Context().Err() == nil {
+			if said, ok := voidAskOf(r.Context()).failedAgain(res, err); ok {
+				// the ask with more room failed before a word of it: the
+				// reply ends as the void it was, in the stream it began
+				failed = cmp.Or(said, voided)
+				break
+			}
+		}
 		if err != nil {
 			if !cont.resume {
-				return writeError(w, from, 502, nameOnce(p, err.Error())), err.Error()
+				return writeForwardError(w, from, p, err)
 			}
 			serr = err
 		}
@@ -735,6 +756,10 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 				b, _ := io.ReadAll(io.LimitReader(rd, 1<<20))
 				res.Body.Close()
 				failed = p.Name + " " + didNotStream + ": " + provider.APIError(b, "unexpected reply")
+				if voided != "" && !cont.resume {
+					failed = voided
+					break
+				}
 				if !cont.resume {
 					return writeError(w, from, 502, failed), failed
 				}
@@ -871,10 +896,28 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 				break
 			}
 			if voids && replyCheck(r.Context()) == nil && cutVoid(stop, !said, this.Output, request.MaxTokens) {
-				// a void cut at its length fails at once, asked again
-				// nowhere: its budget is spent, and a second ask at the
-				// same max_tokens would mostly spend it twice over before
-				// the error (#2972, its review)
+				// a void cut at its length fails at once, never asked again
+				// at the same limit: its budget is spent, and a second ask
+				// at the same max_tokens would mostly spend it twice over
+				// before the error (#2972, its review)
+				if named > 0 {
+					// asked again here, once, for more than the request
+					// named (voided), the reasoning the client has staying
+					// and the next try's following it
+					msg, more := s.voided(r.Context(), p, model, request.MaxTokens, this)
+					if more > 0 && r.Context().Err() == nil {
+						roomed := *request
+						roomed.MaxTokens, request = more, &roomed
+						voided = msg
+						before, this = before.plus(this, false), Usage{}
+						kept, stop = nil, ""
+						voidAskOf(r.Context()).askedAgain(more, msg)
+						enc.keepalive()
+						continue
+					}
+					failed = msg
+					break
+				}
 				if request.MaxTokens <= 0 && s.noteVoid(p, model, this.Output) && r.Context().Err() == nil {
 					// the request named no limit, and the API's own
 					// default cut it: asked again here, once, for the
@@ -889,7 +932,7 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 						continue
 					}
 				}
-				failed = cutVoidFailed(p.Name, named)
+				failed = cutVoidFailed(p.Name, 0, 0)
 				break
 			}
 			for _, ev := range kept {
@@ -950,7 +993,16 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 		noteSaidStatus(w, errNamed)
 	}
 	if !errSent {
-		enc.event(Event{Kind: KError, Text: failed, Code: failedCode, Status: errNamed, VendorCode: failedVendor})
+		enc.event(Event{Kind: KError, Text: failed, Code: failedCode, Status: errNamed, VendorCode: failedVendor, Wait: failedWait, Resets: failedResets})
+	}
+	if sw.answered != 0 {
+		// a Gemini client answered the error's status, nothing of the
+		// stream begun (geminiEncoder): booked by the error object it
+		// was told, as the same error said in the stream was (the
+		// holdWriter's frame, call.Error), so an insufficient_quota
+		// still fails as out of credit, not as a rate limit by its
+		// message alone
+		return sw.answered, nameOnce(p, cmp.Or(sw.answeredSaid, failed))
 	}
 	return 200, failed
 }

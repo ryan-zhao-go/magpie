@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 )
@@ -150,6 +151,19 @@ func codexProxyFor(cfg, base string) (proxy, from string) {
 	return p, k
 }
 
+// CodexProxyCatches says whether this machine's Codex, configured by the
+// config.toml at cfg, sends its requests for base through a proxy
+// (codexProxyFor): its MCP client reads the same settings, so an MCP
+// server at base is asked through that proxy too, and the Library gives
+// Codex magpie's MCP router as a command then (library.hubBridged). Only
+// what is set is read, nothing is asked of the proxy: one that passes
+// 127.0.0.1 on now may not after a switch of its mode, and the command
+// reaches magpie either way.
+func CodexProxyCatches(cfg, base string) bool {
+	p, _ := codexProxyFor(cfg, base)
+	return p != ""
+}
+
 func systemProxyName() string {
 	if codexProxyOS == "windows" {
 		return "Windows' proxy settings"
@@ -233,7 +247,7 @@ func realProxyProbe(base, proxy string) bool {
 	if strings.HasPrefix(strings.ToLower(p.Scheme), "socks") {
 		p.Scheme = "http"
 	}
-	c := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(p)}}
+	c := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(p), DialContext: netguard.Dial(nil), ForceAttemptHTTP2: true}}
 	u, nonce := selfAsk(base)
 	res, err := c.Get(u)
 	if err != nil {

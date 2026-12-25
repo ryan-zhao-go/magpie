@@ -22,6 +22,8 @@ import (
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/filememo"
+	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/urlmemo"
 )
 
 // A vendor's own /models endpoint is the truth about what it serves today;
@@ -36,8 +38,13 @@ func LivePath(provider string) string {
 
 type liveFile struct {
 	Fetched time.Time `json:"fetched"`
-	Base    string    `json:"base"`
-	Models  []Model   `json:"models"`
+	// Hidden is the ids the vendor's list has but marks hidden, each once,
+	// a space between them: they aren't in Models, which is what it offers
+	// (SaveLiveHiding, LiveHidden). On one line after Fetched, which
+	// liveKey leaves out with it.
+	Hidden string  `json:"hidden,omitempty"`
+	Base   string  `json:"base"`
+	Models []Model `json:"models"`
 	// Sides, for a provider whose protocols are served at bases of their
 	// own, is what each of those bases listed, before the lists were
 	// merged into Models. A base that can't be asked keeps its own part
@@ -160,14 +167,22 @@ func LiveKey(provider string) (key string, ok bool) {
 }
 
 // liveKey hashes a saved list's bytes without its fetch time, the first
-// key saveLive writes. A list saved before Since was kept is dated by its
-// fetch (LiveSince), so its fetch time is part of what it holds.
+// key saveLive writes, and the ids it hides, the second: no call is priced
+// or named by those, and Usage's index of a long history isn't read again
+// for them. A list saved before Since was kept is dated by its fetch
+// (LiveSince), so its fetch time is part of what it holds.
 func liveKey(b []byte, dropFetched bool) string {
 	h := sha256.New()
 	if i := bytes.Index(b, []byte(`"fetched":`)); dropFetched && i >= 0 {
 		if j := bytes.IndexByte(b[i:], '\n'); j >= 0 {
+			rest := b[i+j:]
+			if next := rest[1:]; bytes.HasPrefix(bytes.TrimLeft(next, " "), []byte(`"hidden":`)) {
+				if k := bytes.IndexByte(next, '\n'); k >= 0 {
+					rest = next[k:]
+				}
+			}
 			h.Write(b[:i])
-			h.Write(b[i+j:])
+			h.Write(rest)
 			return hex.EncodeToString(h.Sum(nil))
 		}
 	}
@@ -462,8 +477,17 @@ func Unique(ms []Model) []Model {
 		if k.Prefers == "" {
 			k.Prefers = m.Prefers
 		}
+		if k.Ends == "" {
+			k.Ends = m.Ends
+		}
 		if k.ImageInput == nil && m.ImageInput != nil {
 			k.ImageInput, k.Images = m.ImageInput, m.Images
+		}
+		if m.Draws {
+			k.Draws = true
+		}
+		if m.Films {
+			k.Films = true
 		}
 		for _, key := range m.Keys {
 			if !slices.Contains(k.Keys, key) {
@@ -476,13 +500,30 @@ func Unique(ms []Model) []Model {
 
 // SaveLive stores a fetched list; an empty list forgets it.
 func SaveLive(provider, base string, models []Model) error {
-	return saveLive(provider, base, "", models, nil)
+	return saveLive(provider, base, "", models, nil, nil)
 }
 
 // SaveLiveAsked is SaveLive for a list whose answer depends on what it was
 // asked as (liveFile.Asked), kept beside it for LiveAsked.
 func SaveLiveAsked(provider, base, asked string, models []Model) error {
-	return saveLive(provider, base, asked, models, nil)
+	return saveLive(provider, base, asked, models, nil, nil)
+}
+
+// SaveLiveHiding is SaveLiveAsked for a list that also names models it
+// marks hidden, kept by their ids alone (LiveHidden).
+func SaveLiveHiding(provider, base, asked string, models []Model, hidden []string) error {
+	return saveLive(provider, base, asked, models, nil, hidden)
+}
+
+// LiveHidden is the ids the provider's fetched list has but marks hidden
+// (SaveLiveHiding); none when there is no list, or it was saved before
+// they were kept.
+func LiveHidden(provider string) []string {
+	f, err := readLive(provider)
+	if err != nil {
+		return nil
+	}
+	return strings.Fields(f.Hidden)
 }
 
 // LiveAsked is what the provider's fetched list was asked as
@@ -509,6 +550,28 @@ func LiveSince(provider, model string) (since time.Time, ok bool) {
 		return t, true
 	}
 	return f.Fetched, true
+}
+
+// LiveEnds is the last day (2006-01-02) the provider's fetched list gives
+// model (Model.Ends), "" when it says none.
+func LiveEnds(provider, model string) string {
+	f, err := readLive(provider)
+	if err != nil {
+		return ""
+	}
+	for i := range f.Models {
+		if f.Models[i].ID == model {
+			return f.Models[i].Ends
+		}
+	}
+	return ""
+}
+
+// LiveListedSince is whether the provider's list was fetched after t and
+// has model.
+func LiveListedSince(provider, model string, t time.Time) bool {
+	f, err := readLive(provider)
+	return err == nil && f.Fetched.After(t) && slices.ContainsFunc(f.Models, func(m Model) bool { return m.ID == model })
 }
 
 // LiveNewest is when the newest model in provider's list was first in it
@@ -565,10 +628,10 @@ func LiveRecent(provider string, d time.Duration, now time.Time) map[string]bool
 // their own asks every base, and a base that can't be asked next time has to
 // know which of the models were its own to keep (#904).
 func SaveLiveSides(provider, base string, models []Model, sides map[string][]Model) error {
-	return saveLive(provider, base, "", models, sides)
+	return saveLive(provider, base, "", models, sides, nil)
 }
 
-func saveLive(provider, base, asked string, models []Model, sides map[string][]Model) error {
+func saveLive(provider, base, asked string, models []Model, sides map[string][]Model, hidden []string) error {
 	p := LivePath(provider)
 	if len(models) == 0 {
 		err := os.Remove(p)
@@ -593,7 +656,8 @@ func saveLive(provider, base, asked string, models []Model, sides map[string][]M
 		}
 	}
 	now := time.Now()
-	f := liveFile{Fetched: now, Base: base, Models: models, Sides: sides, Kinded: true,
+	hidden = slices.Compact(slices.Sorted(slices.Values(hidden)))
+	f := liveFile{Fetched: now, Hidden: strings.Join(hidden, " "), Base: base, Models: models, Sides: sides, Kinded: true,
 		Since: liveSince(provider, models, now), Asked: asked}
 	same := sameLive(p, f)
 	b, _ := json.MarshalIndent(f, "", "  ")
@@ -853,6 +917,9 @@ func listURLs(base string, anthropic bool) []string {
 		}
 		urls = append(urls, u)
 	}
+	if anthropic && listsUnderV1(base) {
+		add(base + "/v1/models")
+	}
 	add(base + "/models")
 	if anthropic || !Versioned(base) {
 		add(base + "/v1/models")
@@ -869,6 +936,46 @@ func listURLs(base string, anthropic bool) []string {
 		}
 	}
 	return urls
+}
+
+// messagesListUnderV1 are the hosts whose Messages API keeps its model
+// list at the base's /v1/models and has nothing at its /models. Each was
+// asked without a key on 2026-12-23: /models answered 404, as a path made
+// up under it did, and /v1/models 200 or 401. OpenCode's docs give
+// https://opencode.ai/inference/go/v1/models, and Anthropic's
+// https://api.anthropic.com/v1/models.
+var messagesListUnderV1 = map[string]bool{
+	"ai-gateway.vercel.sh":          true,
+	"api-maas.teleai.com.cn":        true,
+	"api.aiand.com":                 true,
+	"api.anthropic.com":             true,
+	"api.commandcode.ai":            true,
+	"api.fireworks.ai":              true,
+	"api.kimi.ai":                   true,
+	"api.kimi.com":                  true,
+	"api.minimax.io":                true,
+	"api.minimaxi.com":              true,
+	"api.stepfun.ai":                true,
+	"api.stepfun.com":               true,
+	"api.x.ai":                      true,
+	"cf.api.fan":                    true,
+	"opencode.ai":                   true,
+	"openrouter.ai":                 true,
+	"tokenhub-intl.tencentmaas.com": true,
+	"tokenhub.tencentmaas.com":      true,
+}
+
+// listsUnderV1 reports whether an Anthropic base's list is asked at its
+// /v1/models first (messagesListUnderV1). OpenCode Go's was asked at
+// …/anthropic/models first and answered 404 on every fetch, six hours
+// apart, before the list beside it answered (jinpwng on X, #11236). Every
+// other base is asked at /models first, as before: a relay answering both
+// may list less at one than at the other, and which of the two a provider
+// has saved is not to change under it. A base with a version in it says
+// itself where its list is.
+func listsUnderV1(base string) bool {
+	u, err := url.Parse(base)
+	return err == nil && messagesListUnderV1[strings.ToLower(u.Hostname())] && !Versioned(base)
 }
 
 // RelayOpenAIList is the model list of a relay that serves OpenAI's API
@@ -969,24 +1076,50 @@ func fetchOne(ctx context.Context, url, key string, anthropic bool, headers map[
 // A caller that has to ask the list itself, for the headers it takes or
 // the shape it reads, pages it here rather than with a rule of its own
 // (provider.kiloModels).
+//
+// A vendor that takes a smaller page than PageLimit is still read to the
+// end: a page refused for the size asked is asked again at a smaller one
+// (smallerPage), and the pages after it at that size (Ledun on X: Ant
+// Digital's MaaS answers limit=1000 "400 limit must be between 1 and
+// 100", and the list was left unread).
 func Paged(list string, page func(at string) (more bool, last string, err error)) error {
 	after := ""
+	size := PageLimit
 	for n := 0; ; n++ {
-		at := list
-		if after != "" {
-			u, err := url.Parse(list)
-			if err != nil {
-				return fmt.Errorf("%s: not a URL to page: %w", list, err)
+		var more bool
+		var last string
+		for {
+			at := list
+			if after != "" {
+				u, err := url.Parse(list)
+				if err != nil {
+					return fmt.Errorf("%s: not a URL to page: %w", list, err)
+				}
+				q := u.Query()
+				q.Set("after_id", after)
+				if size > 0 {
+					q.Set("limit", strconv.Itoa(size))
+				} else {
+					q.Del("limit")
+				}
+				u.RawQuery = q.Encode()
+				at = u.String()
 			}
-			q := u.Query()
-			q.Set("after_id", after)
-			q.Set("limit", strconv.Itoa(PageLimit))
-			u.RawQuery = q.Encode()
-			at = u.String()
-		}
-		more, last, err := page(at)
-		if err != nil {
-			return err
+			var err error
+			more, last, err = page(at)
+			if err == nil {
+				break
+			}
+			// the first page is asked as the list stands, with no size of
+			// magpie's to lower
+			smaller, ok := 0, false
+			if after != "" {
+				smaller, ok = smallerPage(err, size)
+			}
+			if !ok {
+				return err
+			}
+			size = smaller
 		}
 		if !more {
 			return nil
@@ -994,12 +1127,49 @@ func Paged(list string, page func(at string) (more bool, last string, err error)
 		if last == "" || last == after {
 			return fmt.Errorf("%s: only a page of the model list (has_more, last id %q), not the whole list", list, last)
 		}
-		if n+1 >= modelPages {
-			return fmt.Errorf("%s: still paging after %d pages of the model list (last id %q)", list, modelPages, last)
+		// as many models as modelPages pages of PageLimit, at the size
+		// asked now (the vendor's own, when none is, taken as 100 or more)
+		if pages := modelPages * PageLimit / max(size, 100); n+1 >= pages {
+			return fmt.Errorf("%s: still paging after %d pages of the model list (last id %q)", list, pages, last)
 		}
 		after = last
 	}
 }
+
+// smallerPage is the page size to ask a list again at, after a page
+// asked at size (0: no size asked) was refused for it: a vendor whose
+// pages are smaller than magpie asks answers 400 (Ant Digital's MaaS:
+// "limit must be between 1 and 100") or 422, a validator's status. The
+// size the refusal names comes first (the largest number in its words
+// that is under size), then 100, the most OpenAI-style lists take, then
+// no size at all, the vendor's own; ok is false when none is left to try,
+// or the refusal is not one of a page size: another status, or words
+// about something else (Google's 400 "API key not valid" is not asked
+// again three times).
+func smallerPage(err error, size int) (int, bool) {
+	var le *ListError
+	if size <= 0 || !errors.As(err, &le) || (le.Status != http.StatusBadRequest && le.Status != http.StatusUnprocessableEntity) {
+		return 0, false
+	}
+	if m := strings.ToLower(le.Msg); m != "" && !strings.Contains(m, "limit") && !strings.Contains(m, "page") && !strings.Contains(m, "size") {
+		return 0, false
+	}
+	named := 0
+	for _, d := range pageDigits.FindAllString(le.Msg, -1) {
+		if n, err := strconv.Atoi(d); err == nil && n > 1 && n < size && n > named {
+			named = n
+		}
+	}
+	switch {
+	case named > 0:
+		return named, true
+	case size > 100:
+		return 100, true
+	}
+	return 0, true
+}
+
+var pageDigits = lazyre.New(`[0-9]+`)
 
 // fetchPage asks one page of the model list at url, and says whether
 // another page follows, and the id it starts after. The caller bounds the
@@ -1058,7 +1228,7 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 		}
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, false, "", &ListError{URL: url, Status: res.StatusCode, StatusText: res.Status, Msg: errorMessage(b)}
+		return nil, false, "", listRefused(ctx, url, res, b)
 	}
 	var v struct {
 		Data    []liveModel `json:"data"`
@@ -1159,9 +1329,14 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 		// modalities at all (#4954)
 		// and xAI's own grok-imagine-video, which its list marks as
 		// nothing (xaiFilms)
-		films := r.Kind == "video" || r.Kind == "" && (r.Domain == "VideoGeneration" || slices.Contains(outs, "video") && !slices.Contains(outs, "text")) || FilmsID(id) || r.Kind == "" && xaiFilms(url, id)
-		drawer := !films && !decision && (DrawsID(id) && !strings.Contains(strings.ToLower(id), "deep-research") || r.Kind == "image" ||
-			r.Kind == "" && (r.Domain == "ImageGeneration" || slices.Contains(outs, "image") && !slices.Contains(outs, "text")))
+		// another magpie (X-Magpie-Drawers) already classifies every row by
+		// kind ("image", "video", "decision", or serving API) and prefixes ids
+		// with its upstream provider id, so trust its kind instead of re-running
+		// name heuristics against prefixed ids (#10826).
+		remote := headers["X-Magpie-Drawers"] != ""
+		films := r.Kind == "video" || !remote && (r.Kind == "" && (r.Domain == "VideoGeneration" || slices.Contains(outs, "video") && !slices.Contains(outs, "text")) || FilmsID(id) || r.Kind == "" && xaiFilms(url, id))
+		drawer := !films && !decision && (r.Kind == "image" || !remote && (DrawsID(id) && !strings.Contains(bareID(id), "deep-research") ||
+			r.Kind == "" && (r.Domain == "ImageGeneration" || slices.Contains(outs, "image") && !slices.Contains(outs, "text"))))
 		// and none the list says answers without text (Ark's 3D models)
 		md := mdModel{ID: id}
 		md.Modalities.Output = outs
@@ -1262,6 +1437,13 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 		if name == "" {
 			name = id
 		}
+		by, shown, byShown := strings.TrimSpace(r.By), strings.TrimSpace(r.LabelShown), strings.TrimSpace(r.ByShown)
+		if r.Label == "" || shown == name {
+			shown = ""
+		}
+		if by == "" || byShown == by {
+			byShown = ""
+		}
 		input := imageInput(ins)
 		apis := EndpointAPIs(r.Endpoints)
 		if native := EndpointAPIs(r.Native); len(native) > 0 {
@@ -1270,17 +1452,20 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 		if len(apis) == 0 {
 			apis = targetAPIs(r.TypeTarget)
 		}
-		m := Model{ID: id, Name: name, Plain: plain, By: strings.TrimSpace(r.By), ImageInput: input, APIs: apis, Draws: drawer, Films: films, Decides: decision, Serves: serves,
+		m := Model{ID: id, Name: name, Plain: plain, Shown: shown, By: by, ByShown: byShown, ImageInput: input, APIs: apis, Draws: drawer, Films: films, Decides: decision, Serves: serves,
 			InputModalities: ins, OutputModalities: outs}
-		if n, ok := r.ContextLength.(float64); ok && n > 0 {
-			m.Context = int(n)
-		} else if n, ok := r.Window.(float64); vercel && ok && n > 0 {
-			m.Context = int(n) // Vercel's context_window
+		if n, ok := positiveTokens(r.ContextLength); ok {
+			m.Context = n
+		} else if n, ok := positiveTokens(r.Window); ok {
+			m.Context = n
+		} else if n, ok := positiveTokens(r.MaxInput); ok {
+			m.Context = n
 		}
-		if n, ok := r.Output.(float64); ok && n > 0 {
-			m.Output = int(n)
+		if n, ok := positiveTokens(r.Output); ok {
+			m.Output = n
 		}
 		m.Efforts = levelsOf(r.Levels)
+		m.LlamaCpp = r.OwnedBy == "llamacpp"
 		if SyntheticAPI(url) {
 			syntheticFacts(&m, r)
 		}
@@ -1291,16 +1476,17 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 			m.Images = *input
 		}
 		m.Tiers = tiersOf(r.Tiers)
+		m.Ends = endsOn(r.ShutdownDate)
 		var pr *Price
 		if len(r.Price) > 0 && json.Unmarshal(r.Price, &pr) == nil && pr != nil && pr.sane() {
 			m.Price = pr
 		}
 		if codex != nil {
 			codexFacts(&m, r, codex)
-		} else if n, ok := r.MaxWindow.(float64); ok && headers["X-Magpie-Drawers"] != "" && m.Context > 0 && int(n) > m.Context {
+		} else if n, ok := positiveTokens(r.MaxWindow); ok && headers["X-Magpie-Drawers"] != "" && m.Context > 0 && n > m.Context {
 			// another magpie's word on the most its model may be raised
 			// to above context_length (Copilot's tiered windows, #7296)
-			m.MaxContext = int(n)
+			m.MaxContext = n
 		}
 		kimiFacts(&m, r)
 		if images, ok := r.SupportsImages.(bool); ok && m.ImageInput == nil {
@@ -1382,10 +1568,23 @@ func (m *liveModalities) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// endsOn is the day a list's shutdown_date gives (2027-01-06, or a time on
+// it), "" for null, none or anything that is no date: a day that can't be
+// read is not known, never past.
+func endsOn(v any) string {
+	s, _ := v.(string)
+	day, _, _ := strings.Cut(strings.TrimSpace(s), "T")
+	if _, err := time.Parse(time.DateOnly, day); err != nil {
+		return ""
+	}
+	return day
+}
+
 type liveModel struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	DisplayName string `json:"display_name"`
+	OwnedBy     any    `json:"owned_by"` // llama-server says "llamacpp"; not a string everywhere
 	// object ({"input":[…],"output":[…]} or Volcengine Ark's
 	// {"input_modalities":[…],"output_modalities":[…]}), or a flat string
 	// array (["text","image"]); any odd value mustn't lose the whole list
@@ -1396,13 +1595,18 @@ type liveModel struct {
 	// what Volcengine Ark's list says a model is for: "LLM",
 	// "VideoGeneration", "ImageGeneration"…
 	Domain string `json:"domain"`
+	// the day the vendor stops serving the model, or null (OpenAI's); any,
+	// as an odd value mustn't lose the whole list
+	ShutdownDate any `json:"shutdown_date"`
 	// the paths the model is served on, where the vendor says: Command
 	// Code's Claude models on /messages alone, its open ones on
 	// /chat/completions and /responses
 	Endpoints []string `json:"supported_endpoints"`
 	// the context window, where the list tells it (OpenRouter, Command
-	// Code); any, as a vendor's odd value mustn't lose the whole list
+	// Code, LiteLLM's max_input_tokens); any, as a vendor's odd value
+	// mustn't lose the whole list
 	ContextLength any `json:"context_length"`
+	MaxInput      any `json:"max_input_tokens"`
 	// what another magpie's list tells of each model: the APIs its own
 	// provider serves it on, where a request goes on as it is rather
 	// than translated (native_endpoints), its longest reply and its
@@ -1414,6 +1618,10 @@ type liveModel struct {
 	// another magpie's name for the model with its provider there after
 	// it, and "image", "video" or "decision" for its other models
 	Label string `json:"magpie_label"`
+	// Label and By as that magpie's own lists say them, when the user
+	// gave the subscription a name there (Model.Shown, Model.ByShown)
+	LabelShown string `json:"magpie_label_shown"`
+	ByShown    string `json:"magpie_by_shown"`
 	// the provider serving the model there, the first in a chain of
 	// magpies (Model.By)
 	By string `json:"magpie_by"`
@@ -1551,17 +1759,28 @@ func kimiFacts(m *Model, r liveModel) {
 	}
 }
 
+// positiveTokens returns v as a whole positive token count within int range;
+// strings, negatives, zero, fractions and out-of-range numbers return false so
+// an odd vendor field never corrupts or drops the rest of the list.
+func positiveTokens(v any) (int, bool) {
+	n, ok := v.(float64)
+	if !ok || n <= 0 || n >= math.Exp2(strconv.IntSize-1) || math.Trunc(n) != n {
+		return 0, false
+	}
+	return int(n), true
+}
+
 // codexFacts reads what a Codex catalog entry says of its model into m:
 // the window, the most it may be raised to and whether it takes images,
 // where the row says nothing else of them. The entry itself is kept
 // whole in m.Codex.
 func codexFacts(m *Model, r liveModel, raw json.RawMessage) {
 	m.Codex = raw
-	if n, ok := r.Window.(float64); ok && n > 0 && m.Context == 0 {
-		m.Context = int(n)
+	if n, ok := positiveTokens(r.Window); ok && m.Context == 0 {
+		m.Context = n
 	}
-	if n, ok := r.MaxWindow.(float64); ok && int(n) > m.Context {
-		m.MaxContext = int(n)
+	if n, ok := positiveTokens(r.MaxWindow); ok && n > m.Context {
+		m.MaxContext = n
 	}
 	if xs, ok := r.Inputs.([]any); ok && m.InputModalities == nil {
 		in := []string{}
@@ -1691,7 +1910,10 @@ func Decorate(live []Model, known []Model) []Model {
 			if m.Name == "" || m.Name == m.ID {
 				fallback[i] = k.Name
 			}
-			m.Efforts, m.Released, m.Provider = k.Efforts, k.Released, k.Provider
+			if !m.TemplateEffort { // the loaded GGUF's template knows its own levels
+				m.Efforts = k.Efforts
+			}
+			m.Released, m.Provider = k.Released, k.Provider
 			m.Reasoning = m.Reasoning || k.Reasoning
 			if m.ImageInput == nil {
 				m.ImageInput = k.ImageInput
@@ -1713,7 +1935,7 @@ func Decorate(live []Model, known []Model) []Model {
 		}
 		out = append(out, m)
 	}
-	fillNames(out, fallback, false)
+	fillNames(nil, out, fallback, false)
 	return out
 }
 
@@ -1772,7 +1994,7 @@ func strs(v any) []string {
 // VercelGateway reports whether u is at Vercel's AI Gateway
 // (ai-gateway.vercel.sh), whose model list marks each row's type.
 func VercelGateway(u string) bool {
-	x, err := url.Parse(strings.TrimSpace(u))
+	x, err := urlmemo.Parse(strings.TrimSpace(u))
 	return err == nil && strings.EqualFold(x.Hostname(), "ai-gateway.vercel.sh")
 }
 

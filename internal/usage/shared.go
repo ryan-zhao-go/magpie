@@ -5,12 +5,15 @@ package usage
 // its own, and brings the others' down to usage-others beside usage.jsonl.
 // The Usage page adds them to this computer's, each row saying which
 // computer it was made on. What goes is what the ledger shows of a call —
-// times, tokens, models, providers, status — never a request's content.
+// times, tokens, models, providers, status — and the git repository its
+// session ran in (host/owner/repo, shared_repo.go), never a folder or a
+// request's content.
 
 import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,9 +34,10 @@ const SharedDays = 90
 
 // SharedDay is one computer's calls of one day, as it puts them on the server.
 type SharedDay struct {
-	Computer string       `json:"computer"` // its id
-	Name     string       `json:"name"`     // what it is called, its host name
-	Day      string       `json:"day"`      // 2006-01-02, the day where it is
+	Computer string       `json:"computer"`       // its id
+	Name     string       `json:"name"`           // what it is called, its host name or hand-set name
+	Host     string       `json:"host,omitempty"` // OS host name up to the first dot, when Name differs (#10790)
+	Day      string       `json:"day"`            // 2006-01-02, the day where it is
 	Calls    []SharedCall `json:"calls"`
 	// Served are the rids of the calls its gateway served through a
 	// plugin that lists its account's calls (auth.calls), the plugin's
@@ -47,6 +51,10 @@ type SharedDay struct {
 type SharedCall struct {
 	Record
 	Source string `json:"source,omitempty"`
+	// Repo is the git repository the call's session ran in, as gitrepo.Key
+	// writes it: host/owner/repo. "" for none, for one with no remote, for a
+	// call of no session, and from a magpie before it.
+	Repo string `json:"repo,omitempty"`
 }
 
 func dir() string { return filepath.Dir(provider.Path()) }
@@ -103,6 +111,14 @@ func validID(id string) bool {
 	return true
 }
 
+// HostName returns this computer's OS host name up to its first dot
+// (matching gateway's X-Magpie-Via), or "" if unavailable. Swapped in tests.
+var HostName = func() string {
+	h, _ := os.Hostname()
+	h, _, _ = strings.Cut(strings.TrimSpace(h), ".")
+	return strings.TrimSpace(h)
+}
+
 // ValidComputer is whether id can be another computer's id: a folder name
 // and a file name's first part, nothing else.
 func ValidComputer(id string) bool { return validID(id) }
@@ -110,17 +126,22 @@ func ValidComputer(id string) bool { return validID(id) }
 // OwnDays are this computer's calls since the day of since, by day, as the
 // Usage page lists them: a call another magpie passed on here is left to
 // that computer, which counts it itself, and where the request archive
-// keeps a call is this computer's own.
-func OwnDays(since time.Time) map[string][]SharedCall {
+// keeps a call is this computer's own. unsure are the days with calls whose
+// repository may be known later (FillRepos).
+func OwnDays(since time.Time) (days map[string][]SharedCall, unsure map[string][]string) {
 	reader := LogCalls
 	if reader == nil {
 		reader = sessions.Calls
 	}
-	rows, _, _, _ := ledgerWith(since, Filter{}, gatewayRecords(since.Add(-24*time.Hour)), reader(since))
+	logs := reader(since)
+	rows, _, _, _ := ledgerWith(since, Filter{}, gatewayRecords(since.Add(-24*time.Hour)), logs)
+	// a session file's call whose twin was written from CC Switch: the
+	// other computers count the record (ccswitch.go)
+	held := ccsHeldAs.Load()
 	out := map[string][]SharedCall{}
 	for i := len(rows) - 1; i >= 0; i-- { // oldest first
 		r := rows[i]
-		if r.Via != "" {
+		if r.Via != "" || held.holds(&r.Record) {
 			continue
 		}
 		r.Archive, r.Computer, r.ClientIP, r.ClientFwd = "", "", "", "" // the address a call came from stays here
@@ -130,7 +151,7 @@ func OwnDays(since time.Time) map[string][]SharedCall {
 		day := r.Time.Local().Format(time.DateOnly)
 		out[day] = append(out[day], SharedCall{Record: r.Record, Source: r.Source})
 	}
-	return out
+	return out, nameRepos(out, folders(out, since, logs))
 }
 
 // sharedFile is where another computer's day is kept here.
@@ -164,6 +185,13 @@ func KeepShared(d SharedDay) error {
 	if d.Name != "" && d.Day >= latestDay(d.Computer) {
 		edit.WriteAtomic(nameFile(d.Computer), []byte(d.Name))
 	}
+	// Keep unchanged days cached even when sync replaces a single day.
+	next := make(passedFrom)
+	if prev := passedAs.Load(); prev != nil {
+		next = maps.Clone(*prev)
+		delete(next, f)
+	}
+	passedAs.Store(&next)
 	return os.Chmod(f, 0o600)
 }
 

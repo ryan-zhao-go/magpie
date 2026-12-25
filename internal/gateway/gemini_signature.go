@@ -444,7 +444,7 @@ func (t *sigTidy) write(b []byte) []byte {
 			t.buf = append(t.buf, b...)
 		}
 		if t.sse {
-			if i := bytes.LastIndexByte(t.buf, '\n'); i >= 0 {
+			if i := lineEnded(t.buf, len(b)); i >= 0 {
 				noteGeminiSigners(t.buf[:i+1], t.by)
 				t.buf = append(t.buf[:0], t.buf[i+1:]...)
 			}
@@ -455,7 +455,7 @@ func (t *sigTidy) write(b []byte) []byte {
 	if !t.sse {
 		return nil
 	}
-	i := bytes.LastIndexByte(t.buf, '\n')
+	i := lineEnded(t.buf, len(b))
 	if i < 0 {
 		return nil
 	}
@@ -658,6 +658,23 @@ func dropSignatures(req *Request, drop func(sig string) bool) *Request {
 // account rests for it.
 var signatureRefused = lazyre.New(`(?i)\b(invalid|corrupted) thought signature`)
 
+// historyRefusedWords is a relay serving Gemini through Anthropic's API
+// (anthropic-genai-bridge) turning a model turn away as not the one it
+// signed: 500 "Error handling request Signed GenAI history no longer
+// matches its text Part boundaries", or "… contains content outside its
+// Part layout" (#9566, xiaoqun666; _iryssss on X, whose 36 failures came
+// with redaction on).
+var historyRefusedWords = lazyre.New(`(?i)\bsigned genai history\b`)
+
+// historyRefused says a vendor turned the request's history away as not
+// the one it signed, at whatever error status it gave. It is the
+// history's doing, not the account's or a moment's: the same turn is
+// refused on every ask and every account, so it is never asked again in
+// place (busy, passing) and no account rests for it (restAfterMarked).
+func historyRefused(status int, body []byte) bool {
+	return status >= 400 && historyRefusedWords.Match(wordsOf(body))
+}
+
 // signaturesReach says a request built for provider p on API to carries
 // Gemini's signatures there: Gemini's own API (Vertex AI, AI Studio, Code
 // Assist) or its OpenAI-compatible one.
@@ -741,19 +758,19 @@ func geminiBodySignatures(body []byte, by string, keep bool) []byte {
 	}
 	var q map[string]json.RawMessage
 	var contents []map[string]json.RawMessage
-	if json.Unmarshal(body, &q) != nil || json.Unmarshal(q["contents"], &contents) != nil {
+	if decodeJSONView(body, &q) != nil || decodePart(q["contents"], &contents, shareRaw) != nil {
 		return body
 	}
 	changed := false
 	for _, c := range contents {
 		var parts []map[string]json.RawMessage
-		if json.Unmarshal(c["parts"], &parts) != nil {
+		if decodePart(c["parts"], &parts, shareRaw) != nil {
 			continue
 		}
 		edited := false
 		for _, p := range parts {
 			var sig string
-			if json.Unmarshal(p["thoughtSignature"], &sig) != nil || sig == "" || sig == skipSignature {
+			if decodePart(p["thoughtSignature"], &sig, shareRaw) != nil || sig == "" || sig == skipSignature {
 				continue
 			}
 			if keep && !foreignSignature(sig, by) {

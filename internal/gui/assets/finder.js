@@ -302,6 +302,8 @@ function places() {
   const libIds = Array.isArray(libShown) ? new Set(libShown.map(([id]) => id)) : null;
   tabs("library", libIds ? LIB_TABS.filter(([id]) => libIds.has(id)) : LIB_TABS, (id) => `#view-library .lib-tabs .opt[data-seg="${id}"]`);
   tabs("usage", USE_TABS, (id) => `#usageTab .opt[data-seg="${id}"]`);
+  // the agents on other computers (remoteagents.js), not in the panel
+  if (mode !== "panel") tabs("agents", [["others", "Other computers"]], (id) => `#view-agents .ra-head .opt[data-seg="${id}"]`);
   if (pageOn("providers")) {
     for (const p of providers?.providers || []) {
       const name = p.name || p.id;
@@ -382,7 +384,7 @@ function elseFind(fq, dry) {
       const r = el("div", "row pref find-row");
       r.dataset.key = x.key;
       const who = el("div", "who");
-      who.append(el("div", "name", x.name));
+      who.append(el("div", x.key === v ? "name page-name" : "name", x.name));
       if (x.sub) who.append(el("div", "sub", x.sub));
       const go = el("button", "text", t("Open"));
       go.type = "button";

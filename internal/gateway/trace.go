@@ -102,8 +102,10 @@ type Route struct {
 	SealedTask    bool         `json:"sealedTask,omitempty"`    // only ChatGPT accounts can read this subagent's task
 	LeadAccount   string       `json:"leadAccount,omitempty"`   // the parent account put first for a sealed task
 	// Compaction: the key or account that sealed the native compaction
-	// the request carries, the only one it went to (#1099): Routing says
-	// so, not that it is the only one on for the model (#2639)
+	// the request carries (#1099); it goes to that one alone, or with a
+	// ChatGPT account's, to the subscription's other ChatGPT accounts too
+	// (#7384). Alone, Routing says so, not that it is the only one on for
+	// the model (#2639)
 	Compaction string `json:"compaction,omitempty"`
 	// Subagent is a Codex, Claude Desktop or Antigravity CLI subagent's
 	// request put on the model set for its subagents, or kept on the one
@@ -358,6 +360,13 @@ type SeatPrice struct {
 	Output    float64 `json:"output"`
 	CacheRead float64 `json:"cacheRead,omitempty"`
 	Peak      bool    `json:"peak,omitempty"`
+	// a media request's: Each is a Unit's price ("image", "megapixel",
+	// "second", "minute", or a million "character"s or "token"s) when it
+	// isn't priced by the token of text, Free when its model is said to
+	// cost nothing there
+	Unit string  `json:"unit,omitempty"`
+	Each float64 `json:"each,omitempty"`
+	Free bool    `json:"free,omitempty"`
 }
 
 // Weighed is one account or key as routing weighed it.
@@ -406,6 +415,7 @@ type Weighed struct {
 	Pace     float64           `json:"pace,omitempty"`     // remaining allowance per hour until its window resets
 	Due      *time.Time        `json:"due,omitempty"`      // when the allowance window used for pace resets
 	Tokens   float64           `json:"tokens,omitempty"`   // least used: tokens it served lately
+	Calls    *float64          `json:"calls,omitempty"`    // least used, of a media request: those it answered lately, none being a 0 told
 	Free     bool              `json:"free,omitempty"`     // its model costs nothing there (free first)
 	Expires  *time.Time        `json:"expires,omitempty"`  // free quota by expiry: when a free one's quota is first lost (free, then cheapest: a paid one's too)
 	LateTTFT float64           `json:"lateTtft,omitempty"` // speed first: its ms to the first token lately, 0 if not measured (speed.go)
@@ -485,6 +495,10 @@ type Weighed struct {
 	CapWindow string `json:"capWindow,omitempty"`
 	CapOwn    bool   `json:"capOwn,omitempty"`
 	CapSpends string `json:"capSpends,omitempty"`
+	// CapPace: held as CapWindow is kept to its pace and more of it is
+	// used than its time gone by (provider/cap_pace.go): Capped is then
+	// the share of its time gone by, CapBack when time has caught up
+	CapPace bool `json:"capPace,omitempty"`
 	// PastCap: at or past the usage cap set on it, and not held there as
 	// the request is one the caps don't hold, Claude Code's auto mode
 	// check (capsPass, maoye_eth on X)
@@ -496,6 +510,10 @@ type Weighed struct {
 	// not to spend extra usage, or its extra usage is at the cap set on
 	// its Usage credits (provider.ClaudeExtraUsage)
 	ExtraUsage bool `json:"extraUsage,omitempty"`
+	// Wallet: beside NoCredits, a plugin's account held so as it isn't let
+	// spend its vendor's wallet balance past the plan, Open Design's
+	// (provider.HoldsWallet)
+	Wallet bool `json:"wallet,omitempty"`
 	// Unread: held (Capped) by a careful provider as its usage can't be
 	// told, why: not read yet, the read failed, or too old near its cap
 	// (provider.Provider.CapCareful)
@@ -514,11 +532,20 @@ type Weighed struct {
 	SpendRate   float64    `json:"spendRate,omitempty"`
 	// Budget: the SpendCap is the provider's budget for SpendPeriod (day,
 	// week or month, #1410), not a key's; SpendFlight is what its
-	// requests under way are held at besides Spent, BudgetUnread that
-	// what it spent can't be read, so it is held rather than guessed
-	Budget       bool    `json:"budget,omitempty"`
-	BudgetUnread bool    `json:"budgetUnread,omitempty"`
-	SpendFlight  float64 `json:"spendFlight,omitempty"`
+	// requests under way are held at besides Spent
+	Budget      bool    `json:"budget,omitempty"`
+	SpendFlight float64 `json:"spendFlight,omitempty"`
+	// SpendUnread: why what the key or the provider spent can't be told,
+	// so it is held rather than guessed: which file of the usage log can't
+	// be read
+	SpendUnread string `json:"spendUnread,omitempty"`
+	// BudgetTokens: the Budget is one of tokens (SpendCap 0): TokensUsed
+	// of BudgetTokens over SpendPeriod, TokensFlight held by requests
+	// under way, BudgetCacheReads that cache reads count
+	BudgetTokens     int64 `json:"budgetTokens,omitempty"`
+	TokensUsed       int64 `json:"tokensUsed,omitempty"`
+	TokensFlight     int64 `json:"tokensFlight,omitempty"`
+	BudgetCacheReads bool  `json:"budgetCacheReads,omitempty"`
 	// Credits: an account that goes on past its allowance on its credits
 	// (spendsCredits: a Codex account let spend them, a plugin's holding a
 	// trial's): all but used up, it still answers, and goes before those
@@ -529,6 +556,9 @@ type Weighed struct {
 	// them only after everything else (restLast), or a plugin's, after its
 	// provider's other accounts (creditsBehind)
 	CreditsLast bool `json:"creditsLast,omitempty"`
+	// SignedOut: an account its own code marks signed out
+	// (provider.SignedOut), tried after every other candidate (restLast)
+	SignedOut bool `json:"signedOut,omitempty"`
 	// Busy: the load its plugin reported for the model, a percent over
 	// the user's settings.BusyLoad, so it was tried after every ready
 	// candidate that isn't (restLast)
@@ -544,6 +574,9 @@ type Weighed struct {
 	// Aside: a key made for another protocol than the keys routed over,
 	// tried only after them
 	Aside bool `json:"aside,omitempty"`
+	// Refused: it turned this conversation away earlier (refusedConvs),
+	// so it is tried only after the others
+	Refused bool `json:"refused,omitempty"`
 	// Reserve: an account or key held back, its provider's accounts at
 	// once (provider.AtOnce, this many) taken by those before it in the
 	// user's order: tried, aside, only after they all failed
@@ -640,6 +673,9 @@ type Try struct {
 	// Upstream: the provider an aggregator said answered behind it
 	// (OpenRouter's DeepInfra, Novita …)
 	Upstream string `json:"upstream,omitempty"`
+	// Remote: what a Remote magpie that answered it said of its own
+	// routing: the member there, and its route's id (remote_route.go)
+	Remote *RemoteRoute `json:"remote,omitempty"`
 	// Counted: the model its reply's usage says the request was counted
 	// against, when that names one (Usage.Counted)
 	Counted string `json:"counted,omitempty"`
@@ -692,7 +728,8 @@ type Try struct {
 	// row's kind is that failure's and not the later try's
 	errType string
 	// Queued: ms it waited for one of its key's or account's slots, the
-	// provider's MaxConcurrency out already (concurrency.go)
+	// provider's MaxConcurrency out already (concurrency.go), or for the
+	// account's one turn near its usage cap (cap_near.go, #10763)
 	Queued int64 `json:"queued,omitempty"`
 	// Net: where its time went up to its reply's first byte (TryNet)
 	Net *TryNet `json:"net,omitempty"`
@@ -742,6 +779,8 @@ type planned struct {
 	// dry: planned for a preview (PlanGroup), every pool's state left as
 	// it was
 	dry bool
+	// media, decides: what the request is, as each candidate has it
+	media, decides bool
 }
 
 // shown is the account or key w is of as a message names it: an account
@@ -816,6 +855,10 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 	if wg.tokens != nil {
 		w.Tokens = wg.tokens[c.rest]
 	}
+	if wg.calls != nil {
+		n := wg.calls[c.rest]
+		w.Calls = &n
+	}
 	if wg.free != nil {
 		w.Free = wg.free[c.rest]
 	}
@@ -826,7 +869,7 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 		w.LateTTFT, w.LateTPS = math.Round(sp[0]), math.Round(sp[1]*10)/10
 	}
 	if pr, ok := wg.price[c.restID()]; ok {
-		w.Price = &SeatPrice{Input: pr.in, Output: pr.out, CacheRead: pr.cache, Peak: pr.peak}
+		w.Price = pr.tell()
 	}
 	if n, ok := wg.window[c.restID()]; ok {
 		w.Context = n

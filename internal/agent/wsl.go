@@ -2,16 +2,19 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -78,6 +81,12 @@ type place struct {
 	// gen: a place made for a headless generation (gen.go), whose files
 	// go to another computer
 	gen bool
+	// held is what the change going on there does to the stash, kept until
+	// its file is written (once); nil with none
+	held *heldStash
+	// drafts are the files that change is made in, their text in memory
+	// (edit.Once) to their path
+	drafts map[string]string
 }
 
 func here(home string) place { return place{home: home} }
@@ -601,8 +610,10 @@ var wslKinds = []wslKind{
 	{id: "stepcode", name: "StepCode", dir: ".stepcode", in: stepcodeIn,
 		asleep: wslOwnAsleep("stepcode", "model")},
 	// only its settings.json: its sign-in, sessions and prompt history,
-	// read on this machine for Claude Code here, aren't read in a distro
-	{id: "claude", name: "Claude Code", dir: ".claude", bin: "claude", in: claudeIn,
+	// read on this machine for Claude Code here, aren't read in a distro.
+	// Its version says whether it still has an auto mode check of its own
+	// (claudeLocalCheckEnds)
+	{id: "claude", name: "Claude Code", dir: ".claude", bin: "claude", in: claudeIn, version: true,
 		asleep: func(key string) func(map[string]string) []Option {
 			switch key {
 			case "model":
@@ -896,16 +907,24 @@ var wslKinds = []wslKind{
 	{id: "antigravity", name: "Antigravity", file: ".antigravity-server/bin/*/language_server", in: antigravityIn,
 		restart: newNotice("{agent} in WSL {distro} reads its gateway as its language server starts there — restart Antigravity, still in WSL mode, to use magpie's models."),
 		asleep: func(key string) func(map[string]string) []Option {
-			if key != "effort" {
-				return nil
-			}
-			// the live one's asks the distro's files whether it is wired
-			return func(cur map[string]string) []Option {
-				if !prefixed(cur["model"]) {
-					return nil
+			// the live one's ask the distro's files whether it is wired
+			switch key {
+			case "effort":
+				return func(cur map[string]string) []Option {
+					if !prefixed(cur["model"]) {
+						return nil
+					}
+					return pickedEfforts("antigravity")
 				}
-				return pickedEfforts("antigravity")
+			case "flash", "flashlite":
+				return func(cur map[string]string) []Option {
+					if !prefixed(cur["model"]) {
+						return nil
+					}
+					return withVia(nil, "antigravity", magpieID+"/")
+				}
 			}
+			return nil
 		}},
 	// Block's goose, by its folder alone: a goose command may be pressly's
 	// database migration tool
@@ -1212,17 +1231,26 @@ func wslAgent(k wslKind, d distro) *Agent {
 	}
 	// what a set leaves is kept at once, in case the distro stops before
 	// the next look
+	kept := func(set func(string) error) func(string) error {
+		if set == nil {
+			return nil
+		}
+		return func(v string) error {
+			err := set(v)
+			for _, g := range a.Fields {
+				g.Get()
+			}
+			wslSave()
+			return err
+		}
+	}
 	for i := range a.Fields {
 		f := &a.Fields[i]
-		if set := f.Set; set != nil {
-			f.Set = func(v string) error {
-				err := set(v)
-				for _, g := range a.Fields {
-					g.Get()
-				}
-				wslSave()
-				return err
-			}
+		f.Set, f.Back = kept(f.Set), kept(f.Back)
+	}
+	if whole := a.whole; whole != nil {
+		a.whole = func(do func(in *Agent) error) error {
+			return kept(func(string) error { return whole(do) })("")
 		}
 	}
 	return a
@@ -1239,9 +1267,15 @@ func unreached(a *Agent, err error) *Agent {
 		if a.Fields[i].Set != nil {
 			a.Fields[i].Set = func(string) error { return err }
 		}
+		if a.Fields[i].Back != nil {
+			a.Fields[i].Back = func(string) error { return err }
+		}
 	}
 	if a.Sync != nil {
 		a.Sync = func() error { return err }
+	}
+	if a.whole != nil {
+		a.whole = func(func(in *Agent) error) error { return err }
 	}
 	return a
 }
@@ -1393,8 +1427,8 @@ func wslAgentsOf(ds []distro) []*Agent {
 			k := wslKindOf("omp")
 			k.id, k.name = "omp#"+name, "omp · "+name
 			k.in = func(at place) *Agent {
-				return ompAt(at, at.join(".omp", "profiles", name, "agent"),
-					func() ompProviderEntry { return ompProviderAt(at.gw(), at.version) })
+				dir := at.join(".omp", "profiles", name, "agent")
+				return ompAt(at, dir, func() ompProviderEntry { return ompProviderAt(at.gw(), at.ompVersion(dir)) })
 			}
 			out = append(out, wslAgent(k, d))
 		}
@@ -1577,6 +1611,23 @@ var wslRun = func(timeout time.Duration, args ...string) ([]byte, error) {
 	// one that says WSL must be updated isn't run again for hours
 	proc.WSLSaid(out, err)
 	return out, err
+}
+
+// wslRunTo is wslRun, with what wsl.exe prints told to w as it comes.
+func wslRunTo(timeout time.Duration, w io.Writer, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := proc.CommandContext(ctx, "wsl.exe", args...)
+	cmd.Env = append(os.Environ(), "WSL_UTF8=1")
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = io.MultiWriter(&out, w), &errOut
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		ee.Stderr = errOut.Bytes() // as cmd.Output() keeps it
+	}
+	proc.WSLSaid(out.Bytes(), err)
+	return out.Bytes(), err
 }
 
 // wslRootWait is how long wslRoot waits for Windows to open a distro's
@@ -2154,7 +2205,8 @@ const wslProbeVersion = 2
 // both (as proc.UserPath did on a Mac or Linux, 9f407cafa).
 //
 // The folders are those of proc.UserBinDirs: fnm's default and then its
-// versions, mise's installs, ~/.npmrc's prefix and Homebrew's among them
+// versions, mise's installs, ~/.npmrc's prefix, Homebrew's and the omp
+// Tern installs (TomXPRIME on #11351) among them
 // (千里不再 on Discord: a WSL Pi from fnm, not run yet so with no ~/.pi,
 // wasn't found). The shell isn't asked interactively for the PATH ~/.bashrc
 // builds: under timeout(1) an interactive bash stops itself on the
@@ -2176,7 +2228,7 @@ var wslProbeScript = sync.OnceValue(func() string {
 		`for v in $nd $(ls "$nv/versions/node" 2>/dev/null | sort -t. -k1.2,1nr -k2,2nr -k3,3nr); do d="$nv/versions/node/$v/bin"; [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; ` +
 		`if [ -n "$fr" ]; then for d in "$fr/aliases/default/bin" $(vs "$fr/node-versions" | sed "s|.*|$fr/node-versions/&/installation/bin|"); do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; fi; ` +
 		`for d in $(vs "$HOME/.local/share/mise/installs/node" | sed "s|.*|$HOME/.local/share/mise/installs/node/&/bin|"); do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; ` +
-		`for d in "$HOME/.local/share/mise/shims" "$HOME/.asdf/shims" "$HOME/.npm/bin" ${np:+"$np/bin"} "$HOME/.cargo/bin" "$HOME/.deno/bin" /home/linuxbrew/.linuxbrew/bin "$HOME/.linuxbrew/bin"; do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; return 1; }; ` +
+		`for d in "$HOME/.local/share/mise/shims" "$HOME/.asdf/shims" "$HOME/.npm/bin" ${np:+"$np/bin"} "$HOME/.cargo/bin" "$HOME/.deno/bin" /home/linuxbrew/.linuxbrew/bin "$HOME/.linuxbrew/bin" "${XDG_DATA_HOME:-$HOME/.local/share}/tern/omp/bin"; do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; return 1; }; ` +
 		`wslcmd() { p=$(command -v "$1" 2>/dev/null) && case "$p" in /*) wslwin "$p" || { echo "$p"; return 0; };; esac; inpath "$1" "$PATH" || wslbin "$1"; }; `
 	s += `echo "home:$HOME"; `
 	for _, k := range wslKinds {
@@ -2632,6 +2684,9 @@ var wslViaCandidates = func() []string {
 // another process looks for new vias every 3s. A var for the tests.
 var wslViaListening = func(ip string) bool {
 	addr := net.JoinHostPort(ip, gateway.Port())
+	if netguard.Held(addr) != nil {
+		return false
+	}
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
 		if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
 			c.Close()

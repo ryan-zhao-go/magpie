@@ -28,7 +28,7 @@ window.currencyPrefs = function currencyPrefs(s, keep) {
   $("#inUncachedSegs").replaceChildren(segsOO(s.inUncached, (v) => savePrefs({ ...keep, inUncached: v })));
   if (s.inUncached) $("#usageMore").open = true;
   $("#dayStartSegs").replaceChildren(segs([...Array(7).keys()].map((h) => [h, h + ":00"]), s.dayStart || 0, (v) => savePrefs({ ...keep, dayStart: v })));
-  window.timeZonePref ? timeZonePref(s, keep) : import("./timezone.js").then(() => timeZonePref(s, keep), () => {});
+  modDraw("timeZonePref", () => import("./timezone.js"), () => timeZonePref(s, keep));
   const rate = s.fx?.rate, sub = $("#currencySub");
   const said = (id) => id === "provider" ? t("Each provider's costs in what it sells in: yuan for DeepSeek, Kimi, Zhipu and other Chinese vendors, dollars for the rest")
     : t("What a cost — the Usage page's, the tray panel's, the TUI's and the CLI's — is shown as; a vendor's own balance, already in its own currency, is never converted");
@@ -62,8 +62,9 @@ function quotaEveryPref(s) {
 }
 
 // what an allowance card shows beside a window's reset time, which always
-// stays, and its row of resets (settings.CardHide, Yi_timeL on X, who
-// found the cards cluttered, then asked for the resets' row off too):
+// stays, and its row of resets with the Auto-use resets lines
+// (settings.CardHide, Yi_timeL on X, who found the cards cluttered, then
+// asked for the resets off too; app.js's resetsShown):
 // every part ticked unless taken off; seldom changed, so under Advanced,
 // open when one is off
 const CARD_PARTS = [["pace", "Pace number"], ["whole", "Whole-window estimate"], ["cost", "Whole-window API price"], ["resets", "Resets"]];

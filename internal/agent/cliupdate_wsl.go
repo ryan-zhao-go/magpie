@@ -206,11 +206,15 @@ func wslBrewLatest(u *updater) (string, error) {
 }
 
 // wslRunUpdate runs an update in the distro, as its user, with u's folder
-// first on PATH, and says what it printed.
+// first on PATH, and says what it printed, which u.out is told as it
+// comes.
 var wslRunUpdate = func(timeout time.Duration, u *updater) ([]byte, error) {
 	args := []string{"-d", u.wsl, "-e", "sh", "-c", `d="$1"; shift; PATH="$d:$HOME/.local/bin:$HOME/.bun/bin:$PATH"; export PATH; exec env NONINTERACTIVE=1 HOMEBREW_NO_ENV_HINTS=1 NO_COLOR=1 CLINE_NO_AUTO_UPDATE=1 "$@" 2>&1`, "sh", u.path}
 	if u.path == "" {
 		args[len(args)-1] = "/usr/bin" // wsl.exe drops an empty argument
+	}
+	if u.out != nil {
+		return wslRunTo(timeout, u.out, append(args, u.cmd...)...)
 	}
 	return wslRun(timeout, append(args, u.cmd...)...)
 }
@@ -228,6 +232,9 @@ func (a *Agent) wslCLIInfo() (c CLI, ok bool) {
 		return c, false
 	}
 	c.Version, c.Path = w.version(), w.bin
+	if kind == "omp" && c.Version != "" {
+		c.OmpOld = a.ompOld(ompFound{path: c.Path, version: c.Version})
+	}
 	u := wslHowInstalled(d, spec, w.bin, w.real)
 	if u == nil {
 		return c, true
@@ -263,6 +270,9 @@ func (a *Agent) updateWSL() (CLI, error) {
 			u.cmd = append(u.cmd, v)
 		}
 	}
+	live, done := startLive(a.ID, u.shown())
+	defer done()
+	u.out = live
 	out, err := wslRunUpdate(updateTimeout, u)
 	wslProbes.forget(d.Name + "\x00" + kind)
 	if u.via == "brew" {
@@ -274,10 +284,10 @@ func (a *Agent) updateWSL() (CLI, error) {
 		if msg == "" {
 			msg = err.Error()
 		}
-		return c, fmt.Errorf("%s: %s", u.shown(), msg)
+		return c, &UpdateError{Command: u.shown(), Output: tail(out), msg: fmt.Sprintf("%s: %s", u.shown(), msg)}
 	}
 	if c.Update && c.Version == before {
-		return c, fmt.Errorf("%s is still %s after %s; %s is out", a.Name, c.Version, u.shown(), c.Latest)
+		return c, &UpdateError{Command: u.shown(), Output: tail(out), msg: fmt.Sprintf("%s is still %s after %s; %s is out", a.Name, c.Version, u.shown(), c.Latest)}
 	}
 	// the package says its new version, but that isn't the CLI running
 	// (cliupdate.go's runsBroken)

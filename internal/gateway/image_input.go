@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -38,7 +37,7 @@ func hasImage(proto provider.Protocol, body []byte) bool {
 }
 
 // hasUnportableCurrentImage reports a current Responses image with no URL to
-// carry to another protocol. A file_id belongs to the Responses provider that
+// carry to another protocol, its image_url a string or an object with a url. A file_id belongs to the Responses provider that
 // stored it; translating it as a URL or dropping it would mislead the model.
 func hasUnportableCurrentImage(body []byte) bool {
 	missing := errors.New("current image has no portable source")
@@ -150,13 +149,13 @@ func walkImagesIn(proto provider.Protocol, body []byte, src bool, swap func(imag
 func imageWordIn(proto provider.Protocol, body []byte) bool {
 	switch proto {
 	case provider.Anthropic:
-		return bytes.Contains(body, []byte(`"image"`))
+		return bodyHas(body, `"image"`)
 	case provider.Chat:
-		return bytes.Contains(body, []byte(`"image_url"`))
+		return bodyHas(body, `"image_url"`)
 	case provider.Responses:
-		return bytes.Contains(body, []byte(`"input_image"`))
+		return bodyHas(body, `"input_image"`)
 	case provider.Gemini:
-		return bytes.Contains(body, []byte(`"inlineData"`)) || bytes.Contains(body, []byte(`"fileData"`))
+		return bodyHas(body, `"inlineData"`) || bodyHas(body, `"fileData"`)
 	}
 	return true
 }
@@ -364,7 +363,14 @@ func imageSrc(proto provider.Protocol, kind string, block map[string]json.RawMes
 			return "", true
 		}
 		var url string
-		decodePart(block["image_url"], &url, copyAll)
+		if decodePart(block["image_url"], &url, copyAll) != nil {
+			// Chat's spelling, an object with a url, as some clients send it
+			var obj struct {
+				URL string `json:"url"`
+			}
+			decodePart(block["image_url"], &obj, copyAll)
+			url = obj.URL
+		}
 		return url, true
 	case provider.Anthropic:
 		if kind != "image" {

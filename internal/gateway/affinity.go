@@ -87,8 +87,14 @@ const (
 	// refuses the reasoning the first sealed (invalid_encrypted_content;
 	// npikng161274 on X).
 	stickKeep = 30 * 24 * time.Hour
-	// sticksKept is how many conversations, the latest, are kept on disk.
+	// sticksKept is how many conversations, the latest, are kept on disk,
+	// and what each in-memory stickKeep map trims back to past sticksMost.
 	sticksKept = 4096
+	// sticksMost bounds the in-memory stickKeep maps: past it, entries
+	// older than stickKeep go, and then the oldest down to sticksKept, so
+	// eviction runs at most once every sticksKept new conversations
+	// (trimMap, #10395).
+	sticksMost = sticksKept * 2
 )
 
 // coldAfter is how long p's vendor keeps a prompt cached without it being
@@ -102,6 +108,20 @@ func coldAfter(p provider.Provider) time.Duration {
 		return deepseekCold
 	}
 	return cacheCold
+}
+
+// cacheOutlastsTurns says p's vendor documents keeping a prompt cache
+// unread for hours, so In turn, which goes round at each message the user
+// sends, keeps a conversation where its cache is until it goes cold
+// (coldAfter): DeepSeek's own API, whose context caching guide
+// (api-docs.deepseek.com/guides/kv_cache, read 12-22) clears an unused
+// cache "usually within a few hours to a few days". Not the ChatGPT
+// backend, whose hour (chatGPTCold) was measured, not documented, on a
+// plan whose allowance In turn is picked to spread, nor Anthropic's hour,
+// which the agent asks for one write at a time (hourCache): there In turn
+// goes round as the user picked it to.
+func cacheOutlastsTurns(p provider.Provider) bool {
+	return p.VendorHost() == deepseekHost
 }
 
 // Affinity is what the trace tells of a request's conversation and whether
@@ -138,8 +158,16 @@ type Affinity struct {
 	// key or account its session's main conversation is on: withSession),
 	// "probe" (a group or keys routed Speed first gave its turn to one not
 	// measured lately, at a new turn: probeLead), "measured" (that probe
-	// answered the last turn, and routing puts another first now).
+	// answered the last turn, and routing puts another first now),
+	// "share" (routed by weight, the one that answered it has run more
+	// than weightSlack requests further over its share than the round's
+	// pick, at a new turn: weightedAhead), "compacted" (it goes on from a
+	// plain summary, and stays on the ChatGPT account it is on where
+	// routing would have put another first: stayCompacted).
 	Why string `json:"why"`
+	// compacted: it goes on from a plain summary on the ChatGPT account
+	// put first, whatever Why it is there for (stayCompacted)
+	compacted bool
 	// pin is the account the gone one named by X-Magpie-Account, for the
 	// refusal of a strict group set to refuse it (goneError)
 	pin string
@@ -158,17 +186,22 @@ type Affinity struct {
 	LeadModel string `json:"leadModel,omitempty"`
 	// Forked is, for Why "strict", that the conversation is a fork of
 	// another nobody had answered under its own id yet, kept on the
-	// account the one it branched from is on (forkOf)
+	// account the one it branched from is on (forkOf); for "compacted",
+	// that it is the summary of another, on that one's account
 	Forked bool `json:"forked,omitempty"`
 }
 
 type stick struct {
-	rest       string
-	who        string // the key or account, however many were on
-	model      string // the model it answered as: a group may have several on one account
-	effort     string // the effort the group's member it answered as is fixed at
-	turn       int
-	at         time.Time
+	rest   string
+	who    string // the key or account, however many were on
+	model  string // the model it answered as: a group may have several on one account
+	effort string // the effort the group's member it answered as is fixed at
+	turn   int
+	at     time.Time
+	// turnFor is how long before at the turn it answered began: the user's
+	// change of who goes first made since then, while the turn ran, waits
+	// for the next one (placed). 0 from a file written before it was kept
+	turnFor    time.Duration
 	cacheRead  int
 	cacheWrite int
 	hour       hourCache
@@ -187,6 +220,30 @@ type stick struct {
 	// Strict the member pinned to another since is that account gone,
 	// not the same one (Anifalak on Discord). Kept on disk too
 	pin string
+}
+
+// placed is when routing last had a say in where the conversation goes:
+// as the turn it was last answered in began. An order or a routing the
+// user chose after that hasn't counted for it yet.
+func (st stick) placed() time.Time { return st.at.Add(-st.turnFor) }
+
+// among is which of cs answered it last, -1 for none that ok takes: the
+// account and the model that answered. A group with Opus and Sonnet both
+// on one Claude account, a rule sending the turn to Opus, had the turn's
+// next request kept to the account and so to Sonnet, its first member
+// there; the account alone when the model is gone, and behind a remote
+// magpie the provider there alone (sameVendor).
+func (st stick) among(cs []candidate, ok func(candidate) bool) int {
+	for _, same := range []func(candidate) bool{
+		func(c candidate) bool { return c.who() == st.who && c.model == st.model && c.effort == st.effort },
+		func(c candidate) bool { return c.who() == st.who && c.model == st.model },
+		func(c candidate) bool { return c.sameVendor(st.who, st.model) },
+	} {
+		if i := slices.IndexFunc(cs, func(c candidate) bool { return same(c) && ok(c) }); i >= 0 {
+			return i
+		}
+	}
+	return -1
 }
 
 // hourCache is the part of a conversation's prompt the vendor said it keeps
@@ -235,6 +292,8 @@ var sticks = struct {
 	// handing over to this one) are read again when a conversation is missed
 	from string
 	mod  time.Time
+	// when m and forks are trimmed (trimMap)
+	bound, forksBound mapBound
 }{m: map[string]stick{}, opening: map[string]stick{}, forks: map[string]string{}}
 
 // sticksSaving keeps one write of the file at a time, the latest last.
@@ -244,16 +303,26 @@ var sticksSaving sync.Mutex
 // file is written: what is answered meanwhile goes in the same write, so a
 // gateway answering many requests a second writes it once in a while, not
 // once a request (up to 512 conversations marshalled, written and renamed
-// on every answer, each after the last). A crash loses the last moment's;
-// flushSticks, as the gateway ends, loses nothing. In a test binary it is
-// 0, the file written at once, as it was: a write left waiting would
-// outlive the test and write into its temp folder as it is removed.
+// on every answer, each after the last). A crash loses the last
+// sticksWindow's; flushSticks, as the gateway ends, loses nothing. In a
+// test binary it is 0, the file written at once, as it was: a write left
+// waiting would outlive the test and write into its temp folder as it is
+// removed.
 var sticksFlushAfter = func() time.Duration {
 	if testing.Testing() {
 		return 0
 	}
-	return 2 * time.Second
+	return sticksWindow
 }()
+
+// sticksWindow is sticksFlushAfter outside a test binary. Every answer
+// moves its conversation's time, so a busy gateway has a write waiting
+// always, and the window is how often the whole file is written: at two
+// seconds, a gateway keeping 812 KB of conversations wrote it 30 times a
+// minute, about 24 MB (abcd___1 on Discord: 303 GB written in 17 days).
+// A conversation answered in the last minute before a crash may go to
+// another key after the restart: one cache built again, not lost answers.
+const sticksWindow = time.Minute
 
 // sticksFlush is the write noteSticks has waiting, for the file at path.
 var sticksFlush struct {
@@ -333,6 +402,9 @@ type savedStick struct {
 	// Probed is its probed, absent from a file written before it was
 	// kept: such a stick was no probe's, kept by its cache as it was
 	Probed bool `json:"probed,omitempty"`
+	// TurnFor is its turnFor, in nanoseconds, absent from a file written
+	// before it was kept: such a stick was placed as it was answered
+	TurnFor time.Duration `json:"turnFor,omitempty"`
 }
 
 func sticksPath() string { return filepath.Join(filepath.Dir(provider.Path()), "affinity.json") }
@@ -366,10 +438,22 @@ func stickOf(key string) (stick, bool) {
 			continue
 		}
 		sticks.m[k] = stick{rest: v.Rest, who: v.Who, model: v.Model, effort: v.Effort, turn: v.Turn, at: v.At, cacheRead: v.CacheRead, cacheWrite: v.CacheWrite,
-			hour: hourCache{tokens: v.CacheHour, at: v.CacheHourAt}, stoodIn: v.StoodIn, pin: v.Pin, probed: v.Probed}
+			hour: hourCache{tokens: v.CacheHour, at: v.CacheHourAt}, stoodIn: v.StoodIn, pin: v.Pin, probed: v.Probed, turnFor: v.TurnFor}
 	}
+	// read before the trim: the file's may be the oldest of them all, and
+	// it is what this request asked for
 	st, ok := sticks.m[key]
+	trimSticks(time.Now())
 	return st, ok
+}
+
+// convAnswered is whether key's conversation was answered while its
+// stick is kept.
+func convAnswered(key string) bool {
+	sticks.Lock()
+	defer sticks.Unlock()
+	st, had := stickOf(key)
+	return had && time.Since(st.at) <= stickKeep
 }
 
 // saveSticks writes the latest conversations' answerers to the file, only
@@ -545,6 +629,10 @@ func appendSavedStick(b []byte, st *stick) ([]byte, error) {
 	if st.probed {
 		b = append(b, `,"probed":true`...)
 	}
+	if st.turnFor != 0 {
+		b = append(b, `,"turnFor":`...)
+		b = strconv.AppendInt(b, int64(st.turnFor), 10)
+	}
 	return append(b, '}'), nil
 }
 
@@ -597,7 +685,27 @@ type turnAt struct{ msg, part int }
 // turnBegun is turnIn, and where the turn the request is in began: the
 // zero turnAt when the user said nothing yet.
 func turnBegun(req *Request) (turn int, within bool, at turnAt) {
-	answered, results := false, false
+	var f turnFold
+	for n, m := range req.Messages {
+		f.add(n, m)
+	}
+	return f.turn, f.within, f.at
+}
+
+// turnFold is turnBegun of the messages added.
+type turnFold struct {
+	turn   int
+	within bool
+	at     turnAt
+	// answered: the model spoke last; results: a tool did, and the user
+	// hasn't since
+	answered, results bool
+	// begun is told where each turn begins, in order, by whoever asks
+	begun func(turnAt)
+}
+
+// add reads m, message n of the request.
+func (f *turnFold) add(n int, m Message) {
 	read := func(m Message, here turnAt) {
 		said, result := saysAnything(m), false
 		for _, p := range m.Parts {
@@ -610,46 +718,182 @@ func turnBegun(req *Request) (turn int, within bool, at turnAt) {
 		}
 		switch {
 		case result:
-			within = true
-			results = true
-		case results && toolsImages(m):
+			f.within = true
+			f.results = true
+		case f.results && toolsImages(m):
 			// a tool's images, with no words but pi's heading, as match
 			// reads them; the user's words, with images or without,
 			// begin a turn (saidWithResults)
-			within = true
+			f.within = true
 		case said:
-			turn++
-			within = false
-			at = here
-		case answered:
-			within = turn > 0
+			f.turn++
+			f.within = false
+			f.at = here
+			if f.begun != nil {
+				f.begun(here)
+			}
+		case f.answered:
+			f.within = f.turn > 0
 		}
-		answered = false
+		f.answered = false
 	}
-	for n, m := range req.Messages {
-		if m.Role == "assistant" {
-			answered = true
-			results = false
-			continue
+	if m.Role == "assistant" {
+		f.answered = true
+		f.results = false
+		return
+	}
+	if m.Role != "user" {
+		return
+	}
+	// a message of its own the parse joined after the results (opens)
+	// is read as the message it was: Codex's next message after a turn
+	// that ended on its tool results, read as one with them, was the
+	// tool loop going on, and the user's new turn was kept where the
+	// old one was, its rules never asked (zyh6036 on X)
+	from := 0
+	for i, p := range m.Parts {
+		if p.opens && i > from {
+			readBoth(read, m, n, from, i)
+			from = i
 		}
-		if m.Role != "user" {
-			continue
+	}
+	readBoth(read, m, n, from, len(m.Parts))
+}
+
+// readBoth reads m's parts from from to end, one message as the agent had it:
+// as two when the user's next message is in it, after tool results
+// (nextSaid).
+func readBoth(read func(Message, turnAt), m Message, n, from, end int) {
+	if i := nextSaid(m.Parts[from:end]); i > 0 {
+		read(Message{Role: m.Role, Parts: m.Parts[from : from+i]}, turnAt{n, from})
+		from += i
+	}
+	read(Message{Role: m.Role, Parts: m.Parts[from:end]}, turnAt{n, from})
+}
+
+// interruptedNote heads what Claude Code tells its model of a turn the
+// user stopped: "[Request interrupted by user]", "[Request interrupted by
+// user for tool use]".
+const interruptedNote = "[Request interrupted by user"
+
+// nextSaid is where in parts, one user message, the user's next message
+// begins after tool results, 0 when they hold none. Claude Code sends the
+// two as one when the turn before was cut short: stopped with Esc while a
+// tool ran, or broken off by an error (magpie restarted, a lost
+// connection) once the tool had answered. Read as tool results alone, that
+// next turn was the old one going on: it stayed on the model the group had
+// before it was edited, its rules never asked (missdeerme on X).
+//
+// Words after the note of an interruption are the user's. Without one, only
+// a text that can't be the agent's is: Claude Code puts its own notices,
+// a skill's text and a message sent mid-turn beside results too
+// (besideResults), and a turn is not to begin in the middle of one.
+func nextSaid(parts []Part) int {
+	last := -1
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i].Kind == ToolResult {
+			last = i
+			break
 		}
-		// a message of its own the parse joined after the results (opens)
-		// is read as the message it was: Codex's next message after a turn
-		// that ended on its tool results, read as one with them, was the
-		// tool loop going on, and the user's new turn was kept where the
-		// old one was, its rules never asked (zyh6036 on X)
-		from := 0
-		for i, p := range m.Parts {
-			if p.opens && i > from {
-				read(Message{Role: m.Role, Parts: m.Parts[from:i]}, turnAt{n, from})
-				from = i
+	}
+	if last < 0 || last == len(parts)-1 {
+		return 0
+	}
+	at, stopped, said := 0, false, false
+	for i := last + 1; i < len(parts); i++ {
+		switch p := parts[i]; p.Kind {
+		case Image, File:
+			// a picture of the user's, if words of theirs come with it
+			at = cmp.Or(at, i)
+		case Text:
+			t := strings.TrimSpace(p.Text)
+			switch {
+			case strings.HasPrefix(t, interruptedNote):
+				at, stopped, said = 0, true, false
+			case t == "" || t[0] == '<' || agentNotice(t) || midTurnHead.MatchString(t):
+			case stopped || !besideResults(t):
+				at, said = cmp.Or(at, i), true
 			}
 		}
-		read(Message{Role: m.Role, Parts: m.Parts[from:]}, turnAt{n, from})
 	}
-	return turn, within, at
+	if !said {
+		return 0
+	}
+	return at
+}
+
+// notesBeside are how the texts Claude Code puts beside tool results
+// begin, besides the notices agentNotice knows: a sub-agent's or another
+// session's message, its asks to go on after a reply cut short, a skill
+// loaded before, what a fork is asked.
+var notesBeside = []string{
+	"The coordinator sent a message", "Another Claude session sent a message",
+	"The previous response ", "Your previous response ", "Your response above ",
+	"Your claude.ai usage limit ", "Skill /", "Tool loaded.", "Caveat: ",
+	"Describe your ", "Stop hook feedback:", "Continue from where you left off.",
+}
+
+// besideResults says text, beside tool results and with no note of an
+// interruption before it, may be the agent's: a note in brackets, a skill's
+// or an instruction's heading, one of notesBeside, or an ask for a summary
+// of the conversation. In doubt it is, and the turn goes on as it did.
+func besideResults(text string) bool {
+	if text[0] == '[' || text[0] == '#' {
+		return true
+	}
+	for _, lead := range notesBeside {
+		if strings.HasPrefix(text, lead) {
+			return true
+		}
+	}
+	return asksSummary(text)
+}
+
+// opened is the user message a turn began with, by where it did.
+func (at turnAt) opened(req *Request) Message {
+	m := req.Messages[at.msg]
+	parts := m.Parts[at.part:]
+	if i := slices.IndexFunc(parts[min(1, len(parts)):], func(p Part) bool { return p.opens }); i >= 0 {
+		parts = parts[:i+1]
+	}
+	return Message{Role: m.Role, Parts: parts}
+}
+
+// turnSaid is what the user began the request's turn with, as a short
+// hash of it, and which of the request's turns begun with the same words
+// this one is, from 1: "continue" sent again and again is a turn each time.
+// It tells a turn from another where how many came before it can't, as an
+// agent drops or sums up the conversation's older messages in the middle
+// of a turn. A message of images or files alone goes by how many there are
+// and how long. "" and 0 when the user said nothing yet.
+func turnSaid(req *Request) (said string, nth int) {
+	var words []string
+	f := turnFold{begun: func(at turnAt) {
+		m := at.opened(req)
+		w := userSaid(m)
+		if w == "" {
+			for _, p := range m.Parts {
+				if p.Kind == Image || p.Kind == File {
+					w += "\x00" + p.MediaType + " " + strconv.Itoa(len(p.Data)+len(p.URL))
+				}
+			}
+		}
+		words = append(words, w)
+	}}
+	for n, m := range req.Messages {
+		f.add(n, m)
+	}
+	if len(words) == 0 {
+		return "", 0
+	}
+	last := words[len(words)-1]
+	for _, w := range words {
+		if w == last {
+			nth++
+		}
+	}
+	h := sha256.Sum256([]byte(last))
+	return hex.EncodeToString(h[:12]), nth
 }
 
 // strictKeep is, for a conversation that stays strictly where it is
@@ -687,7 +931,7 @@ func strictKeep(scope, mode string, in http.Header, body, written []byte, cs []c
 		w := pl.left[i]
 		w.Unlisted, w.Capped, w.CapBack = false, 0, nil
 		w.CapAmount, w.CapCount, w.CapUnit = 0, 0, ""
-		w.CapWindow, w.CapOwn, w.CapSpends = "", false, ""
+		w.CapWindow, w.CapOwn, w.CapSpends, w.CapPace = "", false, "", false
 		pl.left = slices.Delete(slices.Clone(pl.left), i, i+1)
 		back, order = append(back, c), append(order, w)
 	}
@@ -741,16 +985,9 @@ func strictStick(scope string, in http.Header, key string, written []byte) (stic
 	at := scope + "|" + hid
 	if had {
 		if from, ok := sticks.forks[at]; !ok || from == key {
-			sticks.forks[at] = key
+			keepFork(at, key, time.Now())
 		} else if pst, ok := stickOf(from); !ok || time.Since(pst.at) > stickKeep {
-			sticks.forks[at] = key // the one it was is gone
-		}
-		if len(sticks.forks) > 4096 {
-			for h, k := range sticks.forks {
-				if pst, ok := sticks.m[k]; !ok || time.Since(pst.at) > stickKeep {
-					delete(sticks.forks, h)
-				}
-			}
+			keepFork(at, key, time.Now()) // the one it was is gone
 		}
 		return st, had, false
 	}
@@ -810,7 +1047,7 @@ func goneError(group string, a *Affinity) string {
 		who += " (" + AccountHeader + ": " + a.pin + ")"
 	}
 	return "This conversation stays on " + who + " (Stays: Strict), which is no longer in " + group +
-		": switched off, deleted, taken out of the group, or pinned to another account. magpie doesn't move the conversation to another account, as the group is set to refuse it. Start a new conversation to go on; a new one is routed as usual."
+		": switched off, deleted, signed out, taken out of the group, or pinned to another account. magpie doesn't move the conversation to another account, as the group is set to refuse it. Start a new conversation to go on; a new one is routed as usual."
 }
 
 // historyID is the hash of how a conversation's history begins: its turns
@@ -960,33 +1197,23 @@ func affineAt(key, scope, mode string, rotate, spread, inOrder, hoursOver bool, 
 	if had && time.Since(st.at) > stickKeep {
 		had = false
 	}
-	if had && mode == "" && !a.Within && (reorderedSince(st, cs) || reroutedSince(scope, st)) {
+	if had && mode == "" && !a.Within && (reorderedSince(st, cs) || reroutedSince(scope, st, cs)) {
 		// the user put the accounts in another order after this
-		// conversation was last answered: the order they chose counts at
+		// conversation's last turn began: the order they chose counts at
 		// its next turn, whatever the old answerer cached (Richyisaflower
 		// on X: B moved above A, the conversation went on to A); or
-		// changed the group's routing (#6708). Session and Strict, the
+		// changed the group's routing (#6708), or put another model ahead
+		// of the one it is on (missdeerme on X). Session and Strict, the
 		// user's own, and a turn under way keep it
 		had = false
 	}
 	if had {
 		a.Last, a.LastTurn, a.At, a.CacheRead, a.CacheWrite = st.rest, st.turn, st.at, st.cacheRead, st.cacheWrite
 	}
-	// the account and the model that answered: a group with Opus and
-	// Sonnet both on one Claude account, a rule sending the turn to Opus,
-	// had the turn's next request kept to the account and so to Sonnet,
-	// its first member there; the account alone when the model is gone,
-	// and behind a remote magpie the provider there alone (sameVendor)
 	at := -1
-	for _, same := range []func(candidate) bool{
-		func(c candidate) bool { return c.who() == st.who && c.model == st.model && c.effort == st.effort },
-		func(c candidate) bool { return c.who() == st.who && c.model == st.model },
-		func(c candidate) bool { return c.sameVendor(st.who, st.model) },
-	} {
-		for i, c := range cs {
-			if had && at < 0 && same(c) && (mode != provider.AffinityStrict || st.pinned(c)) {
-				at, a.Last = i, c.rest // as it goes by now
-			}
+	if had {
+		if at = st.among(cs, func(c candidate) bool { return mode != provider.AffinityStrict || st.pinned(c) }); at >= 0 {
+			a.Last = cs[at].rest // as it goes by now
 		}
 	}
 	switch {
@@ -995,6 +1222,12 @@ func affineAt(key, scope, mode string, rotate, spread, inOrder, hoursOver bool, 
 	case !had:
 		a.Why = "first"
 	case at < 0:
+		a.Why, a.pin = "gone", st.pin
+	case signedOutBehind(pl.order, at):
+		// its sign-in is gone (signed_out.go), and another can answer:
+		// it would only refuse the conversation, under Strict too, whose
+		// next turn ended at its 401 until the account was turned off by
+		// hand (gaubeebangeel on X)
 		a.Why, a.pin = "gone", st.pin
 	case mode == provider.AffinityStrict:
 		// whatever it is — resting, all but used up, past its cap
@@ -1105,10 +1338,30 @@ func affineAt(key, scope, mode string, rotate, spread, inOrder, hoursOver bool, 
 		// one key or account it has (#1016), or every one used up — it
 		// doesn't move
 		a.Why = "spent"
+	case !a.Within && !rotate && mode == "" && at > 0 && pl.order[0].Rest == nil && !pl.order[0].Aside && weightedAhead(cs[0], cs[at]):
+		// routed by weight, the one that kept it has run more than
+		// weightSlack requests further over its share than the round's
+		// pick: the new turn goes to the pick, sent the conversation
+		// afresh, or one cached conversation took every request while
+		// accounts weighted alike sat idle (gaubeebangeel on X). Within
+		// a turn it stays; Stays: Session or Strict, the user's own,
+		// keep it where it is
+		a.Why = "share"
 	case mode == provider.AffinitySession:
 		a.Why = "session"
 	case a.Within:
 		a.Why = "turn"
+	case rotate && mode == "" && cacheOutlastsTurns(cs[at].p) && st.cacheRead+st.cacheWrite >= cacheWorth && time.Since(st.at) <= coldAfter(cs[at].p):
+		// In turn sends each message the user sends to the next key, a
+		// move costing what the vendor cached. DeepSeek's own API keeps
+		// an unused cache for hours, so going round there sent the whole
+		// conversation again uncached at every turn while the last key
+		// still held it (danuonuo365 on X: the key changed after one
+		// turn, inside five minutes, and the cache was lost each time).
+		// With Stays on Auto, a DeepSeek conversation stays while its
+		// cache is warm and goes round once it is cold; every other
+		// vendor, and Within a turn, Session and Off, go round as before
+		a.Why = "cache"
 	case mode == provider.AffinityTurn, rotate:
 		a.Why = "new-turn"
 	case st.cacheRead+st.cacheWrite < cacheWorth:
@@ -1315,6 +1568,7 @@ func leastHeldAt(scope, key string, cs []candidate, pl planned, ready bool) ([]c
 		}
 		return member(who, model, effort)
 	}
+	behind := spentBehind(cs, now)
 	held := map[string]int{}
 	sticks.Lock()
 	defer sticks.Unlock()
@@ -1335,7 +1589,7 @@ func leastHeldAt(scope, key string, cs []candidate, pl planned, ready bool) ([]c
 	seat := func(c candidate) string { return seatOf(c.who(), c.model, c.effort) }
 	best := -1
 	for i, c := range cs {
-		if pl.order[i].Rest != nil || pl.order[i].Aside || standsIn(pl.order, i) || lastBehind(pl.order, i) || busyBehind(pl.order, i) || ready && i > 0 && !readyForNew(pl.order, i) {
+		if pl.order[i].Rest != nil || pl.order[i].Aside || standsIn(pl.order, i) || lastBehind(pl.order, i) || busyBehind(pl.order, i) || behind[i] || ready && i > 0 && !readyForNew(pl.order, i) {
 			continue
 		}
 		if best < 0 || held[seat(c)] < held[seat(cs[best])] {
@@ -1416,12 +1670,32 @@ func busyBehind(order []Weighed, i int) bool {
 	return i > 0 && i < len(order) && order[i].Busy > 0 && order[0].Busy == 0
 }
 
+// spentBehind says, of each of cs, whether it has a window used up
+// (candidate.full: any of them, the week as much as the five hours) while
+// cs[0] has room: behindOthers put it behind every one with room, and
+// spreading a conversation or taking a turn never brings it forward past
+// them (gaubeebangeel on X: In turn gave an Open Design account its turn
+// with its 7 days used up, and Open Design answered it on the wallet).
+// Read before a lock is taken: full reads the allowances and Claude's
+// limits file.
+func spentBehind(cs []candidate, now time.Time) []bool {
+	out := make([]bool, len(cs))
+	if len(cs) < 2 || cs[0].usedUp(now) {
+		return out
+	}
+	for i := 1; i < len(cs); i++ {
+		out[i] = cs[i].usedUp(now)
+	}
+	return out
+}
+
 // lastBehind says whether order[i] is a Codex account on its credits set
 // to spend them last (Weighed.CreditsLast) while one that isn't leads:
 // restLast put it behind every such one, and spreading a conversation or
 // taking a turn never brings it forward past them.
 func lastBehind(order []Weighed, i int) bool {
-	return i > 0 && i < len(order) && order[i].CreditsLast && !order[0].CreditsLast
+	// and one signed out, behind them all, the same (signedOutBehind)
+	return i > 0 && i < len(order) && order[i].CreditsLast && !order[0].CreditsLast || signedOutBehind(order, i)
 }
 
 // withLead puts first, for a subagent's conversation nobody has answered
@@ -1568,11 +1842,13 @@ func spreadsSessions(mode, routing string) bool {
 }
 
 // after puts first the one after cs[at], round from the end, that isn't
-// resting, nor a fallback while the provider's own leads (standsIn).
+// resting, nor a fallback while the provider's own leads (standsIn), nor
+// used up while cs[0] has room (spentBehind).
 func after(cs []candidate, pl planned, at int) ([]candidate, planned) {
+	behind := spentBehind(cs, time.Now())
 	for d := 1; d < len(cs); d++ {
 		i := (at + d) % len(cs)
-		if pl.order[i].Rest != nil || pl.order[i].Aside || standsIn(pl.order, i) || lastBehind(pl.order, i) || busyBehind(pl.order, i) {
+		if pl.order[i].Rest != nil || pl.order[i].Aside || standsIn(pl.order, i) || lastBehind(pl.order, i) || busyBehind(pl.order, i) || behind[i] {
 			continue // a turn goes round the keys routed over only
 		}
 		if i > 0 {
@@ -1596,13 +1872,15 @@ func after(cs []candidate, pl planned, at int) ([]candidate, planned) {
 // building it afresh elsewhere. A reply that reports no usage at all
 // (Input 0) counts as no cache, as it did.
 func answered(key string, c candidate, turn int, u Usage) {
-	answeredStanding(key, c, turn, u, false, false)
+	answeredStanding(key, c, turn, u, false, false, time.Now())
 }
 
 // answeredStanding is answered, with whether c stood in for a member
-// listed ahead of its own (standsInFor), and whether the request was
-// within a turn (Affinity.Within), which a probe's mark lasts through.
-func answeredStanding(key string, c candidate, turn int, u Usage, stoodIn, within bool) {
+// listed ahead of its own (standsInFor), whether the request was within a
+// turn (Affinity.Within), which a probe's mark lasts through, and when it
+// was asked: the turn's beginning (stick.placed), unless within one c has
+// answered already.
+func answeredStanding(key string, c candidate, turn int, u Usage, stoodIn, within bool, asked time.Time) {
 	probed := probeLead(c)
 	cacheRead, cacheWrite := u.CacheRead, u.CacheWrite
 	if cacheRead == 0 && cacheWrite == 0 {
@@ -1619,17 +1897,13 @@ func answeredStanding(key string, c candidate, turn int, u Usage, stoodIn, withi
 		stoodIn = stoodIn || st.stoodIn
 		// a probe's turn's tool rounds are the probe's still
 		probed = probed || within && st.probed
-	}
-	hour = hour.after(u, now)
-	sticks.m[key] = stick{rest: c.rest, who: c.who(), model: c.model, effort: c.effort, turn: turn, at: now, cacheRead: cacheRead, cacheWrite: cacheWrite, hour: hour, stoodIn: stoodIn, probed: probed, pin: pinOf(c.p)}
-	delete(sticks.opening, key)
-	if len(sticks.m) > 4096 {
-		for k, st := range sticks.m {
-			if now.Sub(st.at) > stickKeep {
-				delete(sticks.m, k)
-			}
+		if within {
+			asked = st.placed()
 		}
 	}
+	hour = hour.after(u, now)
+	keepStick(key, stick{rest: c.rest, who: c.who(), model: c.model, effort: c.effort, turn: turn, at: now, cacheRead: cacheRead, cacheWrite: cacheWrite, hour: hour, stoodIn: stoodIn, probed: probed, pin: pinOf(c.p), turnFor: max(now.Sub(asked), 0)}, now)
+	delete(sticks.opening, key)
 	sticks.Unlock()
 	noteSticks()
 }
@@ -1680,8 +1954,11 @@ func unanswered(key string, c candidate) {
 // under a different Azure OpenAI resource; masking may replace Azure with ***.
 // OpenAI-compatible Responses relays also reject foreign reasoning with
 // "invalid encrypted reasoning" (#10206) or "encrypted reasoning was created
-// for a different account or provider" (#10212).
-var foreignReasoning = lazyre.New(`(?i)invalid_encrypted_content|invalid[ _]encrypted[ _](summary|content|reasoning)|encrypted[ _]content.{0,80}could not be (verified|decrypted)|could not (decrypt|verify).{0,40}encrypted[ _]content|encrypted[ _]reasoning.{0,80}created[ _]for[ _]a[ _]different[ _](account|provider|organization)|could not (decode|decrypt).{0,20}compaction[ _]blob|requested[ _]item.{0,80}created[ _]under[ _]a[ _]different[ _](azure|\*\*\*)[ _]openai[ _]resource`)
+// for a different account or provider" (#10212). Mistral, which seals
+// none of its own, refuses every seal: "Reasoning items with
+// encrypted_content are not supported" (jtbbtnt54249 on X); its own API is
+// sent none (mistralPlainReasoning), a relay in front of it is asked again.
+var foreignReasoning = lazyre.New(`(?i)invalid_encrypted_content|reasoning[ _]items[ _]with[ _]encrypted[ _]content[ _]are[ _]not[ _]supported|invalid[ _]encrypted[ _](summary|content|reasoning)|encrypted[ _]content.{0,80}could not be (verified|decrypted)|could not (decrypt|verify).{0,40}encrypted[ _]content|encrypted[ _]reasoning.{0,80}created[ _]for[ _]a[ _]different[ _](account|provider|organization)|could not (decode|decrypt).{0,20}compaction[ _]blob|requested[ _]item.{0,80}created[ _]under[ _]a[ _]different[ _](azure|\*\*\*)[ _]openai[ _]resource`)
 
 // refusedSeals remembers, per conversation and the key or account that
 // refused it, what another one sealed: its reasoning, and the sealed copy
@@ -1694,11 +1971,14 @@ var foreignReasoning = lazyre.New(`(?i)invalid_encrypted_content|invalid[ _]encr
 // when the conversation comes back to it (sealedWho).
 var refusedSeals = struct {
 	sync.Mutex
-	m map[string]sealsRefused // scope|conversation|who → what it refused
+	m     map[string]sealsRefused // scope|conversation|who → what it refused
+	bound mapBound                // when m is trimmed (trimMap)
 }{m: map[string]sealsRefused{}}
 
 type sealsRefused struct {
 	at    time.Time
+	used  time.Time // when a request last went by it (lastUsed)
+	conv  string    // the conversation, whose turn under way keeps it (keepRefused)
 	seals map[[sha256.Size]byte]bool
 }
 
@@ -1779,15 +2059,8 @@ func noteRefused(key, who string, ss [][sha256.Size]byte) {
 	for _, s := range ss {
 		r.seals[s] = true
 	}
-	r.at = now
-	refusedSeals.m[k] = r
-	if len(refusedSeals.m) > 4096 {
-		for k, r := range refusedSeals.m {
-			if now.Sub(r.at) > stickKeep {
-				delete(refusedSeals.m, k)
-			}
-		}
-	}
+	r.at, r.conv = now, key
+	keepRefused(k, r, now)
 }
 
 // withoutRefused takes out of a Responses request what who already
@@ -1800,6 +2073,9 @@ func withoutRefused(key, who string, body []byte) ([]byte, bool) {
 	if ok && time.Since(r.at) > stickKeep {
 		delete(refusedSeals.m, k)
 		ok = false
+	}
+	if ok {
+		keepRefused(k, r, time.Now())
 	}
 	refusedSeals.Unlock()
 	if !ok {
@@ -2063,7 +2339,8 @@ func withoutCompactionOf(body []byte, kinds []string) ([]byte, bool) {
 // agent's wait.
 var overflowLearned = struct {
 	sync.Mutex
-	m map[string]map[string]refusedLong // conversation → provider\x00model → what it refused
+	m     map[string]map[string]refusedLong // conversation → provider\x00model → what it refused
+	bound mapBound                          // when m is trimmed (trimMap)
 }{m: map[string]map[string]refusedLong{}}
 
 // refusedLong is a request a conversation's member refused as too long:
@@ -2073,6 +2350,7 @@ var overflowLearned = struct {
 // remembered yields.
 type refusedLong struct {
 	at    time.Time
+	used  time.Time // when a request last went by it (keepOverflow)
 	bytes int
 }
 
@@ -2085,22 +2363,9 @@ func noteOverflow(key string, c candidate, size int) {
 	m := overflowLearned.m[key]
 	if m == nil {
 		m = map[string]refusedLong{}
-		overflowLearned.m[key] = m
 	}
 	m[c.p.ID+"\x00"+c.model] = refusedLong{at: now, bytes: size}
-	if len(overflowLearned.m) > 4096 {
-		for k, m := range overflowLearned.m {
-			old := true
-			for _, r := range m {
-				if now.Sub(r.at) <= stickKeep {
-					old = false
-				}
-			}
-			if old {
-				delete(overflowLearned.m, k)
-			}
-		}
-	}
+	keepOverflow(key, m, now)
 }
 
 // forgetOverflow drops what was remembered of c's model refusing this
@@ -2144,6 +2409,9 @@ func behindOverflow(key string, cs []candidate, pl planned, size int) ([]candida
 			continue
 		}
 		ready, readyW = append(ready, c), append(readyW, pl.order[i])
+	}
+	if noted != nil {
+		keepOverflow(key, noted, time.Now())
 	}
 	overflowLearned.Unlock()
 	if len(behind) == 0 || len(ready) == 0 {
@@ -2194,7 +2462,7 @@ func withoutKinds(body []byte, kinds ...string) ([]byte, bool) {
 // first sealed; a moment's wait costs far less. Strict needs none of it:
 // its one is the last left, asked again as the last one is.
 func keptAgain(aff *Affinity, c candidate, hw *holdWriter, asked bool) (time.Duration, bool) {
-	if asked || aff == nil || !aff.Kept || aff.Why == "strict" || c.rest != aff.Last || c.p.RetryInPlaceOff {
+	if asked || aff == nil || !aff.Kept || aff.Why == "strict" || c.rest != aff.Last || c.retryInPlaceOff() {
 		return 0, false
 	}
 	if !hw.failed() || hw.turnedAway || hw.refused || hw.code() == http.StatusTooManyRequests || !busy(hw.code(), hw.errBody()) {
@@ -2208,9 +2476,10 @@ func keptAgain(aff *Affinity, c candidate, hw *holdWriter, asked bool) (time.Dur
 
 // staysWithin keeps a tool-result request on the account holding its turn
 // while its lane is full (#9058). QueueWait still bounds that wait; a new
-// turn or a candidate reached after a failure gives way as before.
+// turn or a candidate reached after a failure gives way as before, but for
+// a conversation that goes on from a plain summary (stayCompacted).
 func staysWithin(aff *Affinity, c candidate) bool {
-	return aff != nil && aff.Kept && aff.Within && c.rest == aff.Last
+	return aff != nil && aff.Kept && (aff.Within || aff.compacted) && c.rest == aff.Last
 }
 
 // cacheHolds says whether what the conversation has cached would keep it
@@ -2221,21 +2490,32 @@ func cacheHolds(st stick, p provider.Provider) bool {
 	return st.cacheRead+st.cacheWrite >= cacheWorth && (time.Since(st.at) <= coldAfter(p) || st.hour.warm(time.Now()))
 }
 
-// reorderedSince: the user changed the order of the accounts of the
-// provider that last answered st after it did. Only that provider's
-// reorder counts: one of another provider's moves no conversation here.
-// reroutedSince says whether the user changed the routing of the group
-// scope is (Group.RoutedAt) after the conversation was last answered: the
-// new routing counts at its next turn, as a reorder does (#6708).
-func reroutedSince(scope string, st stick) bool {
+// reroutedSince says whether the user changed what answers the group
+// scope is after the conversation's last turn began: its routing
+// (Group.RoutedAt, #6708), or, for the member it is on, what is listed
+// ahead of it, in the group or in one in it (candidate.rerouted). The new
+// choice counts at its next turn, as a reorder does. An edit that puts
+// nothing ahead of that member isn't one: its cache is kept.
+func reroutedSince(scope string, st stick, cs []candidate) bool {
 	gid, ok := strings.CutPrefix(scope, provider.GroupPrefix)
-	return ok && st.at.Before(provider.GroupRoutedAt(gid))
+	if !ok {
+		return false
+	}
+	if st.placed().Before(provider.GroupRoutedAt(gid)) {
+		return true
+	}
+	i := st.among(cs, func(candidate) bool { return true })
+	return i >= 0 && st.placed().Before(cs[i].rerouted)
 }
 
+// reorderedSince: the user changed the order of the accounts of the
+// provider that last answered st after that turn began. Only that
+// provider's reorder counts: one of another provider's moves no
+// conversation here.
 func reorderedSince(st stick, cs []candidate) bool {
 	for _, c := range cs {
 		if c.who() == st.who {
-			return st.at.Before(provider.ReorderedAt(c.p.ID))
+			return st.placed().Before(provider.ReorderedAt(c.p.ID))
 		}
 	}
 	return false

@@ -222,6 +222,8 @@ func (m model) updateProviders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			what = tr("serves only through routing groups")
 		}
 		return m, saveProvider(p.ID, func(p *provider.Provider) { p.Unlisted = on }, p.Name+" "+what)
+	case "l":
+		m.openLimitRests(p)
 	case "o":
 		off := !p.Off
 		what := tr("switched on")
@@ -250,6 +252,52 @@ func (m model) updateProviders(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// limitRestName names what a provider's keys and accounts rest for
+// (provider.LimitRests), in the app editor's words.
+func limitRestName(v string) string {
+	switch v {
+	case provider.LimitRestQuota:
+		return tr("Only out of quota")
+	case provider.LimitRestNever:
+		return tr("Never")
+	}
+	return tr("Out of quota or rate limited")
+}
+
+// openLimitRests picks what p's keys and accounts rest for, where the
+// app's editor offers it.
+func (m *model) openLimitRests(p provider.Provider) {
+	if !p.TakesLimitRestOff() {
+		m.flash, m.flashOK = trf("%s's limits are the vendor's own: it always rests for them", p.Name), false
+		return
+	}
+	var items []agent.Option
+	for _, v := range []string{provider.LimitRestBoth, provider.LimitRestQuota, provider.LimitRestNever} {
+		note := limitRestName(v)
+		if v == p.LimitRests() {
+			note = "● " + tr("now") + " · " + note
+		}
+		items = append(items, agent.Option{Value: v, Note: note})
+	}
+	id, name := p.ID, p.Name
+	m.pk = picker{
+		crumbs: []string{tr("providers"), name, tr("rests")},
+		input:  newInput(""),
+		items:  items,
+		onPick: func(v string) tea.Cmd {
+			return func() tea.Msg {
+				if err := provider.SetLimitRests(id, v); err != nil {
+					return flashMsg{text: err.Error()}
+				}
+				return flashMsg{text: trf("%s rests: %s", name, limitRestName(v)), ok: true}
+			}
+		},
+	}
+	m.pk.refilter()
+	m.mode = modePick
+	m.back = modeList
+}
+
 type quotaGroupStep int
 
 const (
@@ -261,6 +309,8 @@ const (
 	quotaGroupMethodStep
 	quotaGroupResetStep
 	quotaGroupPeriodStep
+	quotaGroupExpiringStep
+	quotaGroupExpiresStep
 	quotaGroupModelsStep
 	quotaGroupStatsStep
 	quotaGroupAlertStep
@@ -298,7 +348,7 @@ func quotaGroupAsk(e quotaGroupEditor) ask {
 	case quotaGroupAdvancedStep:
 		a.crumbs = append(a.crumbs, e.group.Name, tr("advanced"))
 		in.Placeholder = tr("advanced fields? yes")
-		a.hint = tr("its URL, method, reset, period, models, statistics-only flag and alert stay folded until yes is typed")
+		a.hint = tr("its URL, method, reset, period, expiring credits, models, statistics-only flag and alert stay folded until yes is typed")
 	case quotaGroupURLStep:
 		a.crumbs = append(a.crumbs, e.group.Name, tr("URL"))
 		in.Placeholder = tr("https://relay.example.com/month")
@@ -319,6 +369,16 @@ func quotaGroupAsk(e quotaGroupEditor) ask {
 		in.Placeholder = tr("day, week, month, or none")
 		in.SetValue(e.group.Period)
 		a.hint = tr("the period renews on this computer's clock")
+	case quotaGroupExpiringStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("expiring"))
+		in.Placeholder = tr("sum(data.batches.*.left)")
+		in.SetValue(e.group.RunsOut)
+		a.hint = tr("how much is lost unspent soon, in the limit's unit; empty for none")
+	case quotaGroupExpiresStep:
+		a.crumbs = append(a.crumbs, e.group.Name, tr("expires at"))
+		in.Placeholder = tr("data.batches.*.expires_at")
+		in.SetValue(e.group.RunsOutAt)
+		a.hint = tr("a path in the reply; through a list, the soonest time ahead")
 	case quotaGroupModelsStep:
 		a.crumbs = append(a.crumbs, e.group.Name, tr("models"))
 		in.Placeholder = tr("claude-opus-5-5,gpt-5.5")
@@ -419,6 +479,15 @@ func quotaGroupAtStep(e quotaGroupEditor, value string) (quotaGroupEditor, error
 			e.group.Period = period
 		default:
 			return e, fmt.Errorf("%s", tr("the period is day, week, month, or none"))
+		}
+		e.step = quotaGroupExpiringStep
+	case quotaGroupExpiringStep:
+		e.group.RunsOut = strings.TrimSpace(value)
+		e.step = quotaGroupExpiresStep
+	case quotaGroupExpiresStep:
+		e.group.RunsOutAt = strings.TrimSpace(value)
+		if (e.group.RunsOut == "") != (e.group.RunsOutAt == "") {
+			return e, fmt.Errorf("%s", tr("expiring needs both how much and when"))
 		}
 		e.step = quotaGroupModelsStep
 	case quotaGroupModelsStep:
@@ -540,6 +609,7 @@ func refetchCmd(id string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		before, had := p.ListedIDs()
+		ctx, keys := provider.CountKeysRead(ctx)
 		ms, dropped, err := p.Refetch(ctx)
 		if h := provider.RemoteReachHint(*p, err); h != "" {
 			// a Remote magpie not connected to: what to check there
@@ -554,6 +624,10 @@ func refetchCmd(id string) tea.Cmd {
 			if c := listChangeNote(q.ListChangeSince(before, had)); c != "" {
 				text += " · " + c
 			}
+		}
+		if keys.Unread > 0 {
+			// the others' lists are what was read (#9997)
+			text += " · " + trf("%d of %d keys not read", keys.Unread, keys.Keys)
 		}
 		if len(dropped) > 0 {
 			text += " · " + trf("gone from its list, so no longer picked: %s", strings.Join(dropped, ", "))
@@ -708,6 +782,9 @@ func (m *model) openProviderModels(id string) {
 				verb = "off"
 			} else {
 				ids = append(slices.Clone(ids), model)
+				// one turned off here and on again that a ChatGPT
+				// account's list doesn't have is still offered
+				p.ByHand = append(p.ByHand, model)
 			}
 			p.Models = ids
 			// a toggle is a pick made now: the last model listed since
@@ -1067,7 +1144,7 @@ func (m model) viewProviders() string {
 	var rows []row
 	var w [4]int
 	for _, p := range m.provs {
-		r := row{name: p.Name, id: p.ID}
+		r := row{name: p.Shown(), id: p.ID}
 		switch {
 		case p.Off:
 			r.key = "○ " + tr("switched off")
@@ -1106,6 +1183,9 @@ func (m model) viewProviders() string {
 		}
 		if p.Unlisted {
 			notes = append(notes, tr("groups only"))
+		}
+		if v := p.LimitRests(); v != provider.LimitRestBoth {
+			notes = append(notes, trf("rests: %s", limitRestName(v)))
 		}
 		r.note = strings.Join(notes, " · ")
 		// a plugin's account showing its defaults alone says why, as the
@@ -1184,7 +1264,9 @@ var readQuotas = func(asked bool) ([]provider.SubscriptionQuota, bool) {
 		provider.AskClaudeUsage() // the page opened, or r pressed
 		ctx = provider.Asked(ctx)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	// the page is up, and asks again while a read is under way
+	provider.UsageSeen()
+	ctx, cancel := context.WithTimeout(provider.InParts(ctx), 12*time.Second)
 	defer cancel()
 	// a WorkBuddy (China) account's line says how its daily check-in went,
 	// as its card in the app does
@@ -1592,8 +1674,14 @@ func (m model) updateUsage(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	default:
 		return m, nil
 	}
-	m.sum, m.direct = usage.Summaries(m.period)
+	m.reloadUsage()
 	return m, nil
+}
+
+// reloadUsage reads the period's calls again.
+func (m *model) reloadUsage() {
+	m.sum, m.direct = usage.Summaries(m.period)
+	m.unread = usage.LogUnread()
 }
 
 func fmtTokens(n int) string {
@@ -1748,6 +1836,13 @@ func (m model) viewUsage() string {
 		b.WriteString("\n")
 	}
 	d := m.direct
+	if m.unread != nil {
+		// calls may be missing, not none made (#11204)
+		b.WriteString(pad + "  " + sBad.Render("! "+trf("couldn't read %s, so calls may be missing here", m.unread.Where())) + "\n\n")
+	}
+	if s.Calls == 0 && d.Calls == 0 && m.unread != nil {
+		return strings.TrimRight(b.String(), "\n")
+	}
 	if s.Calls == 0 && d.Calls == 0 {
 		b.WriteString(pad + "  " + sMuted.Render(tr("no calls in this time · route an agent through magpie and its usage shows up here")))
 		return b.String()
@@ -1760,10 +1855,10 @@ func (m model) viewUsage() string {
 	if s.Calls > 0 && d.Calls > 0 {
 		room = max(2, room/2)
 	}
-	if s.Calls == 0 {
-		b.WriteString(pad + "  " + sMuted.Render(tr("no calls through magpie in this time")) + "\n\n")
-	} else {
+	if s.Calls > 0 {
 		m.usageBlock(&b, s, room, names)
+	} else if m.unread == nil {
+		b.WriteString(pad + "  " + sMuted.Render(tr("no calls through magpie in this time")) + "\n\n")
 	}
 	// the calls the agents made on their own, as the app's Requests tab
 	// counts them beside the gateway's (Kumo31 on Discord)

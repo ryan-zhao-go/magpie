@@ -69,6 +69,7 @@ var keySlotRoutes = map[string]keySlotKind{
 	"POST /api/generate":            keySlotLazy,
 	"POST /v1beta/models/{call...}": keySlotLazy,
 	"POST " + interactionsPath:      keySlotLazy,
+	"POST " + interactionsQuotaPath: keySlotLazy,
 	CodexPath + "/":                 keySlotLazy,
 	"POST /v1/systemone":            keySlotEager,
 	"POST /v1" + AlphaSearchPath:    keySlotEager,
@@ -91,6 +92,9 @@ var keySlotRoutes = map[string]keySlotKind{
 	"POST /audio/speech":            keySlotEager,
 	"GET /v1/realtime":              keySlotEager, // a session holds its slot while it lasts
 	"GET /realtime":                 keySlotEager,
+	"GET " + voiceLivePath:          keySlotEager,
+	"POST /v1/realtime/sd":          keySlotEager, // the offer alone: the session goes on after it
+	"POST /realtime/sd":             keySlotEager,
 	"POST /v1/videos":               keySlotEager,
 	"POST /videos":                  keySlotEager,
 	// DeepSeek's chat page: a turn's rounds go through the Messages

@@ -35,11 +35,13 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	syncatomic "sync/atomic"
 
 	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // vscodeDefault is chat.defaultModel, a key with a dot in it, escaped for
@@ -192,7 +194,19 @@ var vscodeBundles = map[string]desktopApp{
 // app folders' and Spotlight's bundles are read, and taken only when every
 // one found is the same portable build: a launcher, or no doubt, decides
 // which of two installs the user runs.
+//
+// A state poll asks it for each build from several rows (the build's own,
+// Zoo Code's, the preview's), each time resolving every launcher's links:
+// it is kept for the poll's hold (provider.Held).
 func vscodePortableData(k vscodeKind) string {
+	key := "vscode portable\x00" + vscodeOS + "\x00" + k.id + "\x00" + os.Getenv("PATH")
+	return provider.Held(key, func() string { vscodePortableLooks.Add(1); return vscodePortableNow(k) })
+}
+
+// vscodePortableLooks counts vscodePortableNow's runs, for a test.
+var vscodePortableLooks syncatomic.Int64
+
+func vscodePortableNow(k vscodeKind) string {
 	for bin := range binsFrom(binAt(k.bin), k.bin) {
 		if at := scoopShim(bin); at != "" {
 			bin = at
@@ -626,7 +640,9 @@ func vscodeURL() string { return gatewayV1() + "/chat/completions" }
 // Code k is shown it.
 func vscodeGroupJSON(k vscodeKind, vendor string) map[string]any {
 	list := []any{}
-	for _, m := range sharedModels(k.id) {
+	shared := sharedModels(k.id)
+	noTemperature := noTemperatureIn(shared)
+	for _, m := range shared {
 		context := m.Context
 		if context == 0 {
 			context = unknownWindow(128000) // what VS Code takes a model of unknown window for
@@ -655,6 +671,13 @@ func vscodeGroupJSON(k vscodeKind, vendor string) map[string]any {
 		if len(m.Efforts) > 0 {
 			entry["supportsReasoningEffort"] = m.Efforts
 			entry["reasoningEffortFormat"] = "chat-completions"
+		}
+		if noTemperature[m.ID] && vendor == vscodeEndpoint {
+			// null leaves out the temperature Copilot Chat has for every
+			// model (byok/node/openAIEndpoint.ts,
+			// _applyConfiguredModelOptions, since 2026-06-29); one before
+			// that passes the key over
+			entry["modelOptions"] = map[string]any{"temperature": nil, "top_p": nil}
 		}
 		list = append(list, entry)
 	}

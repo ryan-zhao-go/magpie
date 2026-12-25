@@ -97,6 +97,10 @@ type Config struct {
 	Endpoint  string `json:"endpoint,omitempty"`
 	Region    string `json:"region,omitempty"`
 	PathStyle bool   `json:"pathStyle,omitempty"`
+	// S3 and WebDAV alone: the User-Agent every request goes with, for a
+	// server that takes a key only from the app it was made for
+	// (useragent.go); none is Go's own, as ever
+	UserAgent string `json:"userAgent,omitempty"`
 	// Container is a container's address as the Azure portal gives it,
 	// a SAS token after it or not, which Configure and PreviewWith read
 	// into URL, Endpoint and Password (ParseAzureContainer): never saved.
@@ -205,8 +209,8 @@ type Config struct {
 // Manual is AutoEvery's never: sync runs only when asked.
 const Manual = -1
 
-// AutoChoices are the minutes SetAuto takes, Manual first.
-var AutoChoices = []int{Manual, 3, 15, 30, 60}
+// AutoChoices are the minutes SetAuto takes, Manual first (#847, #10960).
+var AutoChoices = []int{Manual, 3, 15, 30, 60, 360, 720}
 
 // auto is how often c syncs by itself; 0 when it doesn't.
 func (c Config) auto() time.Duration {
@@ -228,18 +232,19 @@ type Server struct {
 	Endpoint  string `json:"endpoint,omitempty"`
 	Region    string `json:"region,omitempty"`
 	PathStyle bool   `json:"pathStyle,omitempty"`
+	UserAgent string `json:"userAgent,omitempty"`
 	Branch    string `json:"branch,omitempty"`
 	GitName   string `json:"gitName,omitempty"`
 	GitEmail  string `json:"gitEmail,omitempty"`
 }
 
 func (c Config) where() Server {
-	return Server{URL: c.URL, User: c.User, Password: c.Password, Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, Branch: c.Branch,
+	return Server{URL: c.URL, User: c.User, Password: c.Password, Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, UserAgent: c.UserAgent, Branch: c.Branch,
 		GitName: c.GitName, GitEmail: c.GitEmail}
 }
 
 func (s Server) config() Config {
-	return Config{URL: s.URL, User: s.User, Password: s.Password, Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, Branch: s.Branch,
+	return Config{URL: s.URL, User: s.User, Password: s.Password, Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, UserAgent: s.UserAgent, Branch: s.Branch,
 		GitName: s.GitName, GitEmail: s.GitEmail}
 }
 
@@ -553,6 +558,7 @@ func Configure(c Config) error {
 	}
 	c.URL, c.User = strings.TrimSpace(c.URL), strings.TrimSpace(c.User)
 	c.Endpoint, c.Region = strings.TrimSpace(c.Endpoint), strings.TrimSpace(c.Region)
+	c.UserAgent = strings.Trim(c.UserAgent, " ")
 	c.Branch = strings.TrimSpace(c.Branch)
 	c.GitName, c.GitEmail = strings.TrimSpace(c.GitName), strings.TrimSpace(c.GitEmail)
 	if c.GitName == DefaultCommitName && c.GitEmail == DefaultCommitEmail {
@@ -563,6 +569,9 @@ func Configure(c Config) error {
 			c.Endpoint = ""
 		}
 		c.Region, c.PathStyle = "", false
+		if c.Kind() != "WebDAV" {
+			c.UserAgent = ""
+		}
 	}
 	if c.Azure() { // a SAS token or key, no user; a SAS URL is its token
 		c.User, c.Password = "", azureToken(c.Password)
@@ -814,6 +823,7 @@ type View struct {
 	AccountKey bool   `json:"accountKey,omitempty"`
 	Region     string `json:"region,omitempty"`
 	PathStyle  bool   `json:"pathStyle,omitempty"`
+	UserAgent  string `json:"userAgent,omitempty"`
 	Branch     string `json:"branch,omitempty"`
 	// GitName and GitEmail are who GitHub sync commits as, none for
 	// CommitDefault (Config.GitName)
@@ -900,6 +910,7 @@ type OtherView struct {
 	AccountKey  bool   `json:"accountKey,omitempty"`
 	Region      string `json:"region,omitempty"`
 	PathStyle   bool   `json:"pathStyle,omitempty"`
+	UserAgent   string `json:"userAgent,omitempty"`
 	Branch      string `json:"branch,omitempty"`
 	GitName     string `json:"gitName,omitempty"`
 	GitEmail    string `json:"gitEmail,omitempty"`
@@ -923,7 +934,7 @@ func Status() View {
 		Keys: c.Keys, Agents: c.Agents, Library: c.library(), Memory: c.memoryOn(), Error: st.Error, Notice: st.Notice,
 		Skills: yes(c.Skills), MCP: yes(c.MCP),
 		Providers: c.syncs("providers"), Settings: c.syncs("settings"), Profiles: c.syncs("profiles"),
-		Kind: strings.ToLower(c.Kind()), Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, Branch: c.Branch,
+		Kind: strings.ToLower(c.Kind()), Endpoint: c.Endpoint, Region: c.Region, PathStyle: c.PathStyle, UserAgent: c.UserAgent, Branch: c.Branch,
 		GitName: c.GitName, GitEmail: c.GitEmail, CommitDefault: commitDefault,
 		Auto: int(c.auto() / time.Minute), FollowServer: c.FollowServer, Drive: GDriveAvailable(), Account: GDriveAccount(c.URL)}
 	if st.Key == stateKey(c) {
@@ -967,7 +978,7 @@ func Status() View {
 	v.Container, v.AccountKey = c.azureView()
 	if o := c.Other; o != nil {
 		v.Other = &OtherView{Kind: strings.ToLower(o.config().Kind()), URL: o.URL, User: o.User, PasswordSet: o.Password != "",
-			Endpoint: o.Endpoint, Region: o.Region, PathStyle: o.PathStyle, Branch: o.Branch, GitName: o.GitName, GitEmail: o.GitEmail}
+			Endpoint: o.Endpoint, Region: o.Region, PathStyle: o.PathStyle, UserAgent: o.UserAgent, Branch: o.Branch, GitName: o.GitName, GitEmail: o.GitEmail}
 		v.Other.Container, v.Other.AccountKey = o.config().azureView()
 	}
 	for kind, s := range c.Servers {
@@ -975,7 +986,7 @@ func Status() View {
 			v.Servers = map[string]OtherView{}
 		}
 		ov := OtherView{Kind: kind, URL: s.URL, User: s.User, PasswordSet: s.Password != "",
-			Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, Branch: s.Branch, GitName: s.GitName, GitEmail: s.GitEmail}
+			Endpoint: s.Endpoint, Region: s.Region, PathStyle: s.PathStyle, UserAgent: s.UserAgent, Branch: s.Branch, GitName: s.GitName, GitEmail: s.GitEmail}
 		ov.Container, ov.AccountKey = s.config().azureView()
 		v.Servers[kind] = ov
 	}
@@ -1324,7 +1335,7 @@ func hashes(b backup.Bundle) map[string]string {
 			settingsHash = h([]any{s, *b.GatewayKeys, *b.AccountGroups})
 		}
 	}
-	providers := []any{syncedProviders(b.Providers), b.Icons, b.Groups}
+	providers := []any{syncedProviders(b.Providers), b.Icons, syncedGroups(b.Groups)}
 	if b.Searches != nil && len(*b.Searches) > 0 { // as before them, without one
 		providers = append(providers, *b.Searches)
 	}
@@ -1333,6 +1344,9 @@ func hashes(b backup.Bundle) map[string]string {
 	}
 	if len(b.GroupOrder) > 0 { // as before it, when never arranged
 		providers = append(providers, map[string][]string{"groupOrder": b.GroupOrder})
+	}
+	if b.AutoGroups != nil && !b.AutoGroups.Zero() { // as before them, when left as they come
+		providers = append(providers, map[string]provider.AutoGroupChoices{"autoGroups": *b.AutoGroups})
 	}
 	if b.Plugins != nil && len(*b.Plugins) > 0 { // as before them, without one
 		providers = append(providers, map[string][]plugin.Entry{"plugins": *b.Plugins})
@@ -1404,12 +1418,25 @@ func syncedProviders(ps []provider.Provider) []provider.Provider {
 	for i := range ps {
 		ps[i].KeepLogin, ps[i].KeepLoginAs, ps[i].SwitchOnly, ps[i].RestartApp = false, "", false, false
 		ps[i].KeepSelf, ps[i].AutoSwitch, ps[i].AutoSwitchSet = false, false, false
+		ps[i].PiAutoSwitch, ps[i].PiPool = false, nil
+		ps[i].CodexContinue = ""
 		ps[i].Isolated = false
 		// when it was edited goes with a change, never makes one: a
 		// bundle from before the stamps hashes as it did
 		ps[i].Edited = time.Time{}
 	}
 	return ps
+}
+
+// syncedGroups is gs as they are compared and uploaded: this computer's
+// own Routing-stage pin (First) and local reroute stamps (RoutedAt,
+// BehindAt), kept by Mirror and never synced, left out.
+func syncedGroups(gs []provider.Group) []provider.Group {
+	gs = slices.Clone(gs)
+	for i := range gs {
+		gs[i].First, gs[i].RoutedAt, gs[i].BehindAt = "", time.Time{}, nil
+	}
+	return gs
 }
 
 // unset says whether b holds nothing of its own in part p: no provider,
@@ -1479,8 +1506,16 @@ func libraryUnset(l *library.Bundle) bool {
 		return true
 	}
 	in := l.Instructions
+	// a set's sub-rules are the user's, empty or not (library/instr_pack.go)
+	for _, m := range l.Subs {
+		if len(m) > 0 {
+			return false
+		}
+	}
 	return blank(l.Texts) && blank(l.Extra) && !in.NoMemory &&
-		!slices.ContainsFunc(in.Sets, func(s library.InstrSet) bool { return s.ID != "" && s.ID != "default" || s.Name != "" || s.File != "" }) &&
+		!slices.ContainsFunc(in.Sets, func(s library.InstrSet) bool {
+			return s.ID != "" && s.ID != "default" || s.Name != "" || s.File != "" || len(s.Subs) > 0
+		}) &&
 		len(l.MCP) == 0 && len(l.Skills) == 0 && lenOf(l.SkillGroups) == 0 &&
 		lenOf(l.Subagents) == 0 && lenOf(l.Commands) == 0 && lenOf(l.Rules) == 0 && lenOf(l.Hooks) == 0 &&
 		lenOf(l.Env) == 0 && lenOf(l.Plugins) == 0 &&
@@ -1551,7 +1586,8 @@ func take(to *backup.Bundle, from backup.Bundle, part string) {
 			}
 			searches = &ss
 		}
-		to.Providers, to.Icons, to.Groups, to.Searches, to.Order, to.GroupOrder = ps, from.Icons, from.Groups, searches, from.Order, from.GroupOrder
+		to.Providers, to.Icons, to.Groups, to.Searches, to.Order, to.GroupOrder = ps, from.Icons, syncedGroups(from.Groups), searches, from.Order, from.GroupOrder
+		to.AutoGroups = from.AutoGroups
 		to.Plugins = from.Plugins
 		if from.Proxies != nil { // the saved proxies the providers name, their passwords as the keys are
 			px := slices.Clone(*from.Proxies)
@@ -1699,6 +1735,11 @@ func bring(b backup.Bundle, part string, own map[string]bool) error {
 		}
 		if err := provider.MirrorGroupOrder(b.GroupOrder); err != nil {
 			return err
+		}
+		if b.AutoGroups != nil { // nil from a magpie before them: the choices here stay
+			if err := provider.MirrorAutoGroupChoices(*b.AutoGroups); err != nil {
+				return err
+			}
 		}
 		// the plugins the providers come from, added here; never taken
 		// away, and one that can't be added is said, not a failed sync

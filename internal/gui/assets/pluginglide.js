@@ -8,19 +8,28 @@
 // (pm-room, Discover's own: app.js's view-room is trimmed as the page
 // scrolls): a view's height when it is picked, so the page never jumps up
 // as a short kind is drawn, trimmed to what the bar at the top needs once
-// the glide is done; All gives it back. Never more than that: a long kind
-// needs none, so whatever way the kind came (the Agents page's More in
-// Plugins, a wheel during the glide), the page's next scroll or draw takes
-// the rest, and the end is the last card, the install bar and the footer
-// (WaiooT on X: a view's height of nothing above the bar under Agents).
+// the glide is done; All keeps only what holds the view where it is. Never
+// more than that: a long kind needs none, so whatever way the kind came
+// (the Agents page's More in Plugins, a wheel during the glide), the page's
+// next scroll or draw takes the rest, and the end is the last card, the
+// install bar and the footer (WaiooT on X: a view's height of nothing above
+// the bar under Agents).
 // The glide is our own, the strong ease-in-out of a move on screen, under
 // 300ms, the same in both engines; a wheel or drag on the way takes over.
 // Reduced motion goes there at once.
+//
+// A strip held at the top already never moves (chen on Discord: 切换的时候,
+// 内容会上下来回抖动, 甚至会把这行按钮顶出页面): the kind, or the origin,
+// picked is drawn from its first card, right under it, in the same frame.
+// What moved it: the room taken away before the new list was in the page
+// (the view fell to its top), the browser keeping the install bar where it
+// was as a long list came in above it (1,100px down), and the draw keeping a
+// shelf of the kind just left.
 (() => {
   const box = el("div", "pm-room");
   box.setAttribute("aria-hidden", "true");
   box.hidden = true;
-  let roomH = 0, roomKind = "", busy = false, heard = null;
+  let roomH = 0, roomKind = "", picked = "\n", from = -1, busy = false, heard = null;
   const set = (h) => {
     roomH = Math.max(0, Math.ceil(h));
     box.hidden = !roomH;
@@ -31,21 +40,25 @@
   const trim = (page) => {
     if (box.isConnected) set(keep(page));
   };
-  // where the page's scroll puts the kind bar at its top
+  // where the page's scroll puts the kind bar at its top: where the bar
+  // is held as the page scrolls under it (plugins.css .pm-hold .pm-bar,
+  // under the page's own held tabs when those are in the page), from where
+  // it sits in the page, not where it is held now. A held box is held
+  // under its view's padding
   const barTop = (page, bar) => {
-    const pad = parseFloat(getComputedStyle(page).paddingTop) || 0;
-    // narrow (no sidebar) the page's tabs stay stuck at its top, on a
-    // strip reaching 6px below them: the bar stops under it, not beneath
-    const head = page.querySelector(":scope > .pm-head"), hs = head && getComputedStyle(head);
-    const over = hs?.position === "sticky" ? (parseFloat(hs.top) || 0) + head.offsetHeight + 6 + 4 : 0;
-    return Math.round(page.scrollTop + bar.getBoundingClientRect().top - page.getBoundingClientRect().top - pad - over);
+    const was = bar.style.position;
+    bar.style.position = "static";
+    const at = bar.getBoundingClientRect().top;
+    bar.style.position = was;
+    const held = (parseFloat(getComputedStyle(bar).top) || 0) + (parseFloat(getComputedStyle(page).paddingTop) || 0);
+    return Math.round(page.scrollTop + at - page.getBoundingClientRect().top - page.clientTop - held);
   };
   // no more room than the bar at the top needs, nor less than keeps the
   // view where it is; a glide on its way keeps what it was given
   const fit = (page) => {
     if (busy || !roomH || !box.isConnected) return;
     const bar = page.querySelector(".pm-bar");
-    const need = bar ? barTop(page, bar) + page.clientHeight - (contentEnd(page) - roomH) : 0;
+    const need = bar && roomKind ? barTop(page, bar) + page.clientHeight - (contentEnd(page) - roomH) : 0;
     set(Math.min(roomH, Math.max(need, keep(page))));
   };
   // cubic-bezier(.77, 0, .175, 1): the curve's t for x, then its y
@@ -59,30 +72,49 @@
   window.pmGlide = {
     // a glide on its way (tests wait for it to land before the next click)
     get busy() { return busy; },
-    // drawBody places it after the shelves on every draw. A kind newly
-    // picked is drawn with a view's height of room, so a short kind never
-    // pulls the page up before the glide; the glide's end trims it.
-    room(kind, page) {
+    // drawBody places it after the shelves on every draw. A kind or an
+    // origin newly picked is drawn with a view's height of room, so a short
+    // list never pulls the page up; land, or the glide's end, trims it.
+    room(kind, page, origin = "") {
       // a kind's tab, or a shelf's See all: heard once the page has drawn
       // the kind picked (its handler runs first, the click bubbling here)
       if (page && heard !== page) {
         heard = page;
         page.addEventListener("click", (e) => {
-          if (e.target.closest?.(".pm-bar .pm-kinds .opt, .pm-sec[data-kind] .pm-more")) pmGlide.to(e, page, page.querySelector(".pm-kinds .opt.on")?.dataset.seg || "");
+          if (e.target.closest?.(".pm-bar .pm-kinds .opt, .pm-sec[data-kind] .pm-more")) pmGlide.to(e, page);
         });
         page.addEventListener("scroll", () => fit(page), { passive: true });
       }
-      if (!kind) set(0);
-      else if (kind !== roomKind && page) set(Math.max(roomH, page.clientHeight));
+      const pick = kind + "\n" + origin;
+      if (pick !== picked && page) {
+        from = page.scrollTop;
+        set(Math.max(roomH, page.clientHeight));
+        // the browser's own scroll anchoring sits this draw out: it runs
+        // after the frame's callbacks, so it is let back in at the next one
+        page.style.overflowAnchor = "none";
+        requestAnimationFrame(() => requestAnimationFrame(() => { page.style.overflowAnchor = ""; }));
+      }
+      picked = pick;
       roomKind = kind;
       // once drawn: a glide this draw starts (its click is heard after it)
       // is busy by then, and keeps it
       if (roomH && page) requestAnimationFrame(() => fit(page));
       return box;
     },
-    to(e, page, kind) {
-      if (!kind) set(0);
+    // the body drawn: after a pick the view is where it was, or, deeper
+    // than the strip's held place, at that place: the new list's start
+    land(page) {
+      if (from < 0) return false;
+      const bar = page.querySelector(".pm-bar"), was = from;
+      from = -1;
+      const at = bar ? Math.min(was, Math.max(0, barTop(page, bar))) : was;
+      if (Math.abs(page.scrollTop - at) >= 1) page.scrollTop = at;
+      arrived(page);
+      return true;
+    },
+    to(e, page) {
       if (!scrollOnPurpose(e, 2500)) return requestAnimationFrame(() => trim(page));
+      if (busy) return; // a pick during a glide: it goes on, to the same place
       busy = true;
       requestAnimationFrame(() => {
         const bar = page.querySelector(".pm-bar");
@@ -106,4 +138,45 @@
       });
     },
   };
+})();
+
+// Discover's strip of kinds, and Installed's (the .pm-bar over its list),
+// held at the top of the view as the cards scroll (the owner, 12-20;
+// plugins.css .pm-hold): whether it is held now (its band shown), its
+// height (the room a control reached with Tab stops under) and the view's
+// padding, which its band reaches over and never past. plugins.js makes
+// the bar again on every draw; the one in the page is watched.
+(() => {
+  const page = document.getElementById("view-plugins");
+  if (!page) return;
+  let bar = null, padTop = 0;
+  const room = new ResizeObserver(() => hold(true));
+  const hold = (measure) => {
+    const now = page.querySelector(".pm-bar");
+    if (now !== bar) {
+      if (bar) room.unobserve(bar);
+      if (now) room.observe(now);
+      bar = now;
+      measure = true;
+    }
+    if (measure) {
+      page.classList.toggle("pm-hold", !!bar);
+      const cs = getComputedStyle(page);
+      padTop = parseFloat(cs.paddingTop) || 0;
+      for (const [k, v] of [["pt", cs.paddingTop], ["pl", cs.paddingLeft], ["pr", cs.paddingRight]]) page.style.setProperty("--pm-" + k, v);
+      if (bar) page.style.setProperty("--pm-held-h", bar.offsetHeight + "px");
+    }
+    // held: at the top it is held at (under the view's top padding), the
+    // page scrolled
+    const stuck = !!bar && page.scrollTop > 0 && bar.getBoundingClientRect().top - page.getBoundingClientRect().top - page.clientTop - padTop <= (parseFloat(getComputedStyle(bar).top) || 0) + 0.5;
+    bar?.classList.toggle("stuck", stuck);
+    page.classList.toggle("pm-barheld", stuck);
+  };
+  room.observe(page);
+  // a draw puts a new bar in, or takes it out (another tab, a search)
+  new MutationObserver(() => {
+    if (page.querySelector(".pm-bar") !== bar) hold();
+  }).observe(page, { childList: true, subtree: true });
+  page.addEventListener("scroll", () => hold(), { passive: true });
+  hold(true);
 })();

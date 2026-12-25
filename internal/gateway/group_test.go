@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/routes"
 	"github.com/yetone/magpie/internal/testenv"
 )
@@ -35,20 +36,29 @@ func (k *keyed) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		`"usage":{"prompt_tokens":3000,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":2500}}}`)
 }
 
+// codexBaseIs has provider.CodexBase be base till the test ends. It is put
+// back only once no usage read the test began is out: one just begun reads
+// it, and fresh waits for those after this.
+func codexBaseIs(t *testing.T, base string) {
+	t.Helper()
+	was := provider.CodexBase
+	provider.CodexBase = base
+	t.Cleanup(func() {
+		if n := provider.ReadsOutEnded(time.Minute); n > 0 {
+			t.Errorf("%d usage reads this test began still ran a minute after it ended", n)
+		}
+		provider.CodexBase = was
+	})
+}
+
 func fresh(t *testing.T) {
 	t.Helper()
 	// an allowance or usage read an earlier test left running (a key's
 	// windows read for restingOf) reads http.DefaultClient and HOME as
-	// this test sets them (#9373); registered first, the wait after this
-	// test runs after every other cleanup, with its fakes let go
+	// this test sets them (#9373)
 	if n := provider.ReadsOutEnded(time.Minute); n > 0 {
 		t.Errorf("%d allowance or usage reads an earlier test began still ran a minute later", n)
 	}
-	t.Cleanup(func() {
-		if n := provider.ReadsOutEnded(time.Minute); n > 0 {
-			t.Errorf("%d allowance or usage reads this test began still ran a minute after it ended", n)
-		}
-	})
 	// an image description an earlier test began, its request canceled,
 	// records its call when it stops, under whatever HOME is set then: a
 	// call to "eye" in this test's usage.jsonl (#6487)
@@ -62,13 +72,9 @@ func fresh(t *testing.T) {
 	t.Setenv("USERPROFILE", home) // Windows finds the home there
 	t.Setenv("XDG_CONFIG_HOME", testenv.TempDir(t))
 	t.Setenv("XDG_CACHE_HOME", testenv.TempDir(t))
-	// after the test's own cleanups have let its vendors answer, and
-	// before HOME is given back
-	t.Cleanup(func() {
-		if !describedAll(describedWithin) {
-			t.Error("an image description this test began was still being made 10s after it ended")
-		}
-	})
+	// a test that goes on 5s after its gateway masked something has its own
+	// save of redact-sent come due as its folder is removed (#11315)
+	t.Cleanup(func() { redact.SetSentPath("") })
 	// a rest recorded here is let go when the test ends too: the next test
 	// in the process may not come through fresh (#6717)
 	noRests()
@@ -83,9 +89,33 @@ func fresh(t *testing.T) {
 	sticks.Unlock()
 	provider.ForgetReorders()
 	t.Cleanup(provider.ForgetReorders)
+	// Registered after TempDir, Setenv, and cache-reset cleanups so LIFO
+	// runs it after the test's own cleanups (fake vendors closed,
+	// plugin.Settle) and before caches are cleared and HOME/XDG_CONFIG_HOME
+	// are restored or removed (#10942: prevents late quotas.json writes
+	// into a TempDir being removed).
+	t.Cleanup(func() {
+		if n := provider.ReadsOutEnded(time.Minute); n > 0 {
+			t.Errorf("%d allowance or usage reads this test began still ran a minute after it ended", n)
+		}
+		if !describedAll(describedWithin) {
+			t.Error("an image description this test began was still being made 10s after it ended")
+		}
+	})
+	// and before those, a page's session turn, which may begin such reads
+	t.Cleanup(func() { endPageWork(t) })
 	refusedSeals.Lock()
 	refusedSeals.m = map[string]sealsRefused{}
 	refusedSeals.Unlock()
+	poolRefused.Lock()
+	poolRefused.m = map[string]time.Time{}
+	poolRefused.Unlock()
+	refusedConvs.Lock()
+	refusedConvs.m = map[string]convRefusals{}
+	refusedConvs.Unlock()
+	xaiRefusals.Lock()
+	xaiRefusals.convs, xaiRefusals.rows = map[string]*xaiConv{}, map[string]*xaiRow{}
+	xaiRefusals.Unlock()
 	sealedWho.Lock()
 	sealedWho.m = map[[sha256.Size]byte]sealing{}
 	sealedWho.Unlock()
@@ -140,12 +170,12 @@ func describedAll(d time.Duration) bool {
 }
 
 // forgetRouting clears what routing keeps for the gateway's life — each
-// provider's turn, each candidate's failures and tokens, each weighted
-// round — so a test run again (-count) starts where it did the first time
-// rather than a turn on, or with a failure already counted.
+// provider's turn, each candidate's failures, tokens and media requests,
+// each weighted round — so a test run again (-count) starts where it did
+// the first time rather than a turn on, or with a failure already counted.
 func forgetRouting() {
 	routed.Lock()
-	routed.used, routed.failures, routed.slow, routed.overloads, routed.answered = map[string]tokenUse{}, map[string]int{}, map[string]slowRun{}, map[string]slowRun{}, map[string]time.Time{}
+	routed.used, routed.calls, routed.failures, routed.slow, routed.overloads, routed.answered = map[string]tokenUse{}, map[string]tokenUse{}, map[string]int{}, map[string]slowRun{}, map[string]slowRun{}, map[string]time.Time{}
 	routed.Unlock()
 	routes.Forget()
 }

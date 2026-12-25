@@ -197,6 +197,9 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 	pp, ok := pluginOfAgent(l.Agent)
 	name, icon := pluginCard(pp)
 	q := SubscriptionQuota{Provider: PluginID(pp.ID), Name: name, Icon: icon, Plan: l.Plan, User: l.User, Windows: []QuotaWindow{}}
+	if WalletPastPlan(pp.ID) {
+		q.Wallet = pp.ID
+	}
 	if !ok {
 		q.Error = "no such plugin provider"
 		return q
@@ -333,6 +336,9 @@ func namedModelWindows(q SubscriptionQuota, models []plugin.Model) SubscriptionQ
 
 // quotaOfPlugin fills q with what the plugin told.
 func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
+	if k := quotaKind(u.Kind, ""); k != "" {
+		q.Kind = k
+	}
 	if u.Plan != "" {
 		q.Plan = u.Plan
 	}
@@ -412,6 +418,12 @@ func quotaOfPlugin(q SubscriptionQuota, u plugin.Usage) SubscriptionQuota {
 		if t, err := time.Parse(time.RFC3339, x.ResetsAt); err == nil {
 			w.ResetsAt = &t
 		}
+		// when the window began, in the vendor's words: a subscription's
+		// month has no length its name or span tells (plugins#2849). One
+		// that isn't before the reset says nothing.
+		if t, err := time.Parse(time.RFC3339, x.StartsAt); err == nil && (w.ResetsAt == nil || t.Before(*w.ResetsAt)) {
+			w.StartsAt = &t
+		}
 		if t, err := time.Parse(time.RFC3339, x.RunsOutAt); err == nil {
 			w.RunsOutAt, w.RunsOut = &t, x.RunsOut
 		}
@@ -489,8 +501,8 @@ func bareID(id string) (string, bool) {
 // pluginUsageFetches are a card's fetch for each plugin account that
 // tells its allowance, but those placed already where their built-in's
 // cards were.
-func pluginUsageFetches(via func(string) context.Context, hidden, placed map[string]bool) []func() SubscriptionQuota {
-	var out []func() SubscriptionQuota
+func pluginUsageFetches(via func(string) context.Context, hidden, placed map[string]bool) []cardFetch {
+	var out []cardFetch
 	for _, pp := range plugin.Cached() {
 		id := PluginID(pp.ID)
 		if hidden[id] || placed[pp.ID] {
@@ -506,7 +518,7 @@ func pluginUsageFetches(via func(string) context.Context, hidden, placed map[str
 }
 
 // pluginUsageFetchesOf are the cards of the plugin provider id.
-func pluginUsageFetchesOf(via func(string) context.Context, id string) []func() SubscriptionQuota {
+func pluginUsageFetchesOf(via func(string) context.Context, id string) []cardFetch {
 	for _, pp := range plugin.Cached() {
 		if pp.ID == id {
 			return perLogin(via(id), pluginUsageLogins(pp), pluginCardFace(pp))
@@ -531,5 +543,5 @@ func PluginAllowanceForTest(usage []byte, now time.Time) Allowance {
 	if json.Unmarshal(usage, &u) != nil {
 		return nil
 	}
-	return allowanceOf(quotaOfPlugin(SubscriptionQuota{}, u).Windows, now)
+	return allowanceOf(aheadWindows(quotaOfPlugin(SubscriptionQuota{}, u), "", now, false), now)
 }

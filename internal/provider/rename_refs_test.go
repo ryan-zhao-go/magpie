@@ -50,6 +50,7 @@ func pickedOnRelay4(s *settings.Settings) {
 	s.AgentContexts = map[string]map[string]int{"codex": {"relay4/m1": 100000, "relay4/*": 200000, "group/fast": 50000, "*": 300000}}
 	s.UsageBound = map[string]string{"relay4": "other", "quota-src": "relay4"}
 	s.UsageCleared = []settings.UsageClear{{Provider: "relay4", Model: "m1", At: 1}, {Provider: "other", At: 2}}
+	s.TranslateSkills = map[string]string{"relay4": settings.SkillsTranslated, "other": settings.SkillsAsWritten}
 	s.RelayCheckins = map[string]bool{"relay4": true, "other": true}
 	s.CheckinAtOf = map[string]string{"relay:relay4": "08:30", "relay:other": "09:00", "trae": "10:00"}
 	s.ClockZones = map[string]string{"checkinAtOf/relay:relay4": "Asia/Shanghai", "checkinAtOf/trae": "UTC"}
@@ -96,6 +97,7 @@ func wantOnRelay5(t *testing.T, s settings.Settings) {
 	check("AgentContexts", s.AgentContexts, map[string]map[string]int{"codex": {"relay5/m1": 100000, "relay5/*": 200000, "group/fast": 50000, "*": 300000}})
 	check("UsageBound", s.UsageBound, map[string]string{"relay5": "other", "quota-src": "relay5"})
 	check("UsageCleared", s.UsageCleared, []settings.UsageClear{{Provider: "relay5", Model: "m1", At: 1}, {Provider: "other", At: 2}})
+	check("TranslateSkills", s.TranslateSkills, map[string]string{"relay5": settings.SkillsTranslated, "other": settings.SkillsAsWritten})
 	check("RelayCheckins", s.RelayCheckins, map[string]bool{"relay5": true, "other": true})
 	check("CheckinAtOf", s.CheckinAtOf, map[string]string{"relay:relay5": "08:30", "relay:other": "09:00", "trae": "10:00"})
 	check("ClockZones", s.ClockZones, map[string]string{"checkinAtOf/relay:relay5": "Asia/Shanghai", "checkinAtOf/trae": "UTC"})
@@ -191,6 +193,18 @@ func TestFoldMovesProviderRefs(t *testing.T) {
 	foldHome(t)
 	told := renamesTold(t)
 	saveAll(t, nvidiaCopy("nvidia", "NVIDIA #001", "nvapi-1"), nvidiaCopy("nvidia-2", "NVIDIA #002", "nvapi-2"))
+	if err := SaveGroup(Group{ID: "fold-acct", Name: "Fold Acct", Members: []string{"nvidia/z-ai/glm-5.3", "nvidia-2/z-ai/glm-5.3"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := FirstInGroup("fold-acct", "nvidia-2/"+KeyID("nvapi-2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveGroup(Group{ID: "fold-mem", Name: "Fold Mem", Members: []string{"nvidia/z-ai/glm-5.3", "nvidia-2/z-ai/glm-5.3"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := FirstInGroup("fold-mem", FirstMemberPrefix+"nvidia-2/z-ai/glm-5.3:high"); err != nil {
+		t.Fatal(err)
+	}
 	s := settings.Load()
 	s.Vision = "nvidia-2/z-ai/glm-5.3"
 	s.DisabledModels = []string{"nvidia-2/deepseek-ai/deepseek-v4"}
@@ -219,5 +233,11 @@ func TestFoldMovesProviderRefs(t *testing.T) {
 	}
 	if want := [][2]string{{"nvidia-2", "nvidia"}}; !slices.Equal(*told, want) {
 		t.Errorf("hooks told %v, want %v", *told, want)
+	}
+	if g, _, _ := FindGroup("group/fold-acct"); g.First != "nvidia/"+KeyID("nvapi-2") {
+		t.Errorf("Fold account pin = %q, want %q", g.First, "nvidia/"+KeyID("nvapi-2"))
+	}
+	if g, _, _ := FindGroup("group/fold-mem"); g.First != FirstMemberPrefix+"nvidia/z-ai/glm-5.3:high" {
+		t.Errorf("Fold member pin = %q, want %q", g.First, FirstMemberPrefix+"nvidia/z-ai/glm-5.3:high")
 	}
 }

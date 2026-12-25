@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,18 +23,19 @@ import (
 
 const webdavUsage = `usage:
   magpie webdav                           whether sync is on, where to, and how the last sync went
-  magpie webdav on <address> [user=…] [keys=no] [agents=no] [library=no]
+  magpie webdav on <address> [user=…] [user-agent=…] [keys=no] [agents=no] [library=no]
                                           keep providers, settings, profiles, agents' models and the library
                                           the same on every computer through a WebDAV folder (a folder named
                                           magpie is made in it), and sync at once; asks for the password
                                           (with a user) and the passphrase
-  magpie webdav set k=v…                  change it: address, user, providers, settings, profiles, keys, agents,
-                                          library, skills, mcp, memory, usage, sign-ins, agent-settings,
+  magpie webdav set k=v…                  change it: address, user, user-agent, providers, settings, profiles, keys,
+                                          agents, library, skills, mcp, memory, usage, sign-ins, agent-settings,
                                           provider-settings-here (yes|no); password= and passphrase= ask for a new one
   magpie webdav now                       sync now (the gateway also syncs by itself while it runs: see auto)
   magpie webdav preview                   what syncing now would change, here and on the server; nothing is changed
   magpie webdav undo-sync [anyway]        put back what the last sync brought in, on this computer only
-  magpie webdav auto off|3|15|30|60       how often the gateway syncs by itself, in minutes; off: only when asked
+  magpie webdav auto off|3|15|30|60|360|720
+                                          how often the gateway syncs by itself, in minutes (or 1h|6h|12h); off: only when asked
   magpie webdav follow on|off             on: this computer takes the server's setup on every sync and sends
                                           none of its own; a change made here is replaced, a copy kept in the
                                           sync folder. off: both ways, as before
@@ -54,6 +56,9 @@ const webdavUsage = `usage:
               is only sent to the server and user it was given for: change either and it is asked for
               again; user= alone for a server that asks for no sign-in. An app password where the server
               has them
+  user-agent  the app's name, for a server that takes a password only from the app it was made for
+              (data.cstcloud.cn): user-agent=Zotero/8.0 for one made for Zotero. None is Go's own;
+              user-agent= alone takes it away
   keys        no: providers go without their API keys, and each computer keeps its own
   providers, settings, profiles, agents, library, memory
               no: that part stays as it is on each computer, never brought in nor sent up; e.g.
@@ -77,8 +82,8 @@ const webdavUsage = `usage:
               them and takes them only when asked (take); this computer lets go of them at its next
               sync. Off unless set, and set on each computer
   agent-settings
-              yes: the agents' own settings go too: Claude Code's settings.json, Codex's config.toml
-              and Pi's settings.json, key by key. Never a key, token or account, magpie's own entries,
+              yes: the agents' own settings go too: Claude Code's settings.json, Codex's config.toml,
+              Pi's settings.json and omp's config.yml, key by key. Never a key, token or account, magpie's own entries,
               the models or the Library's; each computer keeps what it has, a file copied aside before
               it is written. Off unless set, and set on each computer
   provider-settings-here
@@ -101,19 +106,19 @@ const webdavUsage = `usage:
 const s3Usage = `usage:
   magpie s3                               whether sync is on, where to, and how the last sync went
   magpie s3 on s3://<bucket>[/<prefix>] access-key-id=… [endpoint=…] [region=…] [path-style=yes]
-               [keys=no] [agents=no] [library=no]
+               [user-agent=…] [keys=no] [agents=no] [library=no]
                                           keep providers, settings, profiles, agents' models and the library
                                           the same on every computer through an S3-compatible bucket (AWS S3,
                                           Cloudflare R2, Backblaze B2, MinIO, a NAS…), in <prefix>/magpie/,
                                           and sync at once; asks for the secret and the passphrase
   magpie s3 set k=v…                      change it: address, bucket, prefix, endpoint, region, access-key-id,
-                                          path-style, providers, settings, profiles, keys, agents, library, skills, mcp,
-                                          memory, usage, sign-ins, agent-settings, provider-settings-here (yes|no); secret= and
-                                          passphrase= ask for a new one
+                                          path-style, user-agent, providers, settings, profiles, keys, agents, library,
+                                          skills, mcp, memory, usage, sign-ins, agent-settings, provider-settings-here (yes|no);
+                                          secret= and passphrase= ask for a new one
   magpie s3 now                           sync now (the gateway also syncs by itself while it runs: see auto)
   magpie s3 preview                       what syncing now would change, here and on the server; nothing is changed
   magpie s3 undo-sync [anyway]            put back what the last sync brought in, on this computer only
-  magpie s3 auto off|3|15|30|60           how often the gateway syncs by itself, in minutes; off: only when asked
+  magpie s3 auto off|3|15|30|60|360|720   how often the gateway syncs by itself, in minutes (or 1h|6h|12h); off: only when asked
   magpie s3 follow on|off                 on: this computer takes the server's setup on every sync and sends
                                           none of its own; a change made here is replaced, a copy kept in the
                                           sync folder. off: both ways, as before
@@ -131,6 +136,9 @@ const s3Usage = `usage:
   region      none is us-east-1, or auto on R2; AWS says which when it is another
   path-style  yes: the bucket in the path (https://host/bucket/…), as MinIO and most servers of your
               own want; no: in the host name (https://bucket.host/…). Always yes for an IP address
+  user-agent  the app's name, for a server that takes a key only from the app it was made for
+              (s3.cstcloud.cn): user-agent=rclone/v1.71.0 for a key made for Rclone. None is Go's
+              own; user-agent= alone takes it away
   passphrase  the same on every computer: the file is sealed with it on this one, and the server only
               ever sees it sealed. Keep it: without it the file can't be opened. Never the secret
   secret      the access key's, asked for, unechoed, never given on the command line. The one saved is
@@ -158,8 +166,8 @@ const s3Usage = `usage:
               them and takes them only when asked (take); this computer lets go of them at its next
               sync. Off unless set, and set on each computer
   agent-settings
-              yes: the agents' own settings go too: Claude Code's settings.json, Codex's config.toml
-              and Pi's settings.json, key by key. Never a key, token or account, magpie's own entries,
+              yes: the agents' own settings go too: Claude Code's settings.json, Codex's config.toml,
+              Pi's settings.json and omp's config.yml, key by key. Never a key, token or account, magpie's own entries,
               the models or the Library's; each computer keeps what it has, a file copied aside before
               it is written. Off unless set, and set on each computer
   provider-settings-here
@@ -190,7 +198,8 @@ const azureUsage = `usage:
   magpie azure now                        sync now (the gateway also syncs by itself while it runs: see auto)
   magpie azure preview                    what syncing now would change, here and on the server; nothing is changed
   magpie azure undo-sync [anyway]         put back what the last sync brought in, on this computer only
-  magpie azure auto off|3|15|30|60        how often the gateway syncs by itself, in minutes; off: only when asked
+  magpie azure auto off|3|15|30|60|360|720
+                                          how often the gateway syncs by itself, in minutes (or 1h|6h|12h); off: only when asked
   magpie azure follow on|off              on: this computer takes the server's setup on every sync and sends
                                           none of its own. off: both ways, as before
   magpie azure restore                    make this computer's setup the server's; what is here is kept first
@@ -238,7 +247,8 @@ const driveUsage = `usage:
   magpie drive now                        sync now (the gateway also syncs by itself while it runs: see auto)
   magpie drive preview                    what syncing now would change, here and on the server; nothing is changed
   magpie drive undo-sync [anyway]         put back what the last sync brought in, on this computer only
-  magpie drive auto off|3|15|30|60        how often the gateway syncs by itself, in minutes; off: only when asked
+  magpie drive auto off|3|15|30|60|360|720
+                                          how often the gateway syncs by itself, in minutes (or 1h|6h|12h); off: only when asked
   magpie drive follow on|off              on: this computer takes the server's setup on every sync and sends
                                           none of its own. off: both ways, as before
   magpie drive restore                    make this computer's setup the server's; what is here is kept first
@@ -280,7 +290,8 @@ const githubUsage = `usage:
   magpie github now                       sync now
   magpie github preview                   what syncing now would change, here and on the server; nothing is changed
   magpie github undo-sync [anyway]        put back what the last sync brought in, on this computer only
-  magpie github auto off|3|15|30|60       how often the gateway syncs by itself, in minutes
+  magpie github auto off|3|15|30|60|360|720
+                                          how often the gateway syncs by itself, in minutes (or 1h|6h|12h)
   magpie github follow on|off             on: this computer takes the repository's setup and sends none of its own
   magpie github restore                   make this computer's setup the repository's; what is here is kept first
   magpie github undo                       put back what the last restore replaced
@@ -308,7 +319,7 @@ const githubUsage = `usage:
              yes: the sign-ins that can't be copied are kept on the server for this computer
              alone, for another to take when asked (take). Off unless set
   agent-settings
-             yes: the agents' own settings go too (Claude Code, Codex, Pi), without keys, models or
+             yes: the agents' own settings go too (Claude Code, Codex, Pi, omp), without keys, models or
              magpie's own entries. Off unless set
   provider-settings-here
              yes: only the providers' list and keys sync; each provider's settings stay on this computer
@@ -380,10 +391,44 @@ func driveCmd(args []string) error {
 }
 
 func syncCmd(k syncKind, args []string) error {
-	if len(args) == 0 || args[0] == "show" {
+	err := syncRun(k, args)
+	if err == nil {
+		return nil
+	}
+	if how := userAgentHow(err.Error()); how != "" {
+		return fmt.Errorf("%w%s", err, how)
+	}
+	return err
+}
+
+// userAgentHow is the command that sets the app's name, for a sync's error
+// that asks for one; "" for every other.
+func userAgentHow(said string) string {
+	if kind := davsync.AppRefused(said); kind != "" {
+		return " (here: magpie " + kind + " set user-agent=…)"
+	}
+	return ""
+}
+
+func syncRun(k syncKind, args []string) error {
+	// --help after a command says how it is used and does nothing: off
+	// --help turned sync off
+	if len(args) > 1 && slices.ContainsFunc(args[1:], func(a string) bool { return a == "-h" || a == "--help" }) {
+		fmt.Print(k.usage)
+		return nil
+	}
+	if len(args) == 0 {
 		return syncShow(k)
 	}
 	switch args[0] {
+	case "show", "now", "restore", "undo", "preview", "upload", "dismiss", "off":
+		if len(args) > 1 {
+			return fmt.Errorf("magpie %s %s takes nothing after it, not %q", k.cmd, args[0], args[1])
+		}
+	}
+	switch args[0] {
+	case "show":
+		return syncShow(k)
 	case "on":
 		return syncSet(k, args[1:], true)
 	case "set":
@@ -392,13 +437,11 @@ func syncCmd(k syncKind, args []string) error {
 		return syncNow(k)
 	case "auto":
 		if len(args) != 2 {
-			return fmt.Errorf("magpie %s auto off|3|15|30|60", k.cmd)
+			return fmt.Errorf("magpie %s auto off|3|15|30|60|360|720", k.cmd)
 		}
-		m := davsync.Manual
-		if args[1] != "off" {
-			if _, err := fmt.Sscan(args[1], &m); err != nil {
-				return fmt.Errorf("magpie %s auto off|3|15|30|60, not %q", k.cmd, args[1])
-			}
+		m, ok := parseSyncAutoArg(args[1])
+		if !ok {
+			return fmt.Errorf("magpie %s auto off|3|15|30|60|360|720, not %q", k.cmd, args[1])
 		}
 		if err := davsync.SetAuto(m); err != nil {
 			return err
@@ -551,7 +594,7 @@ func syncSet(k syncKind, args []string, on bool) error {
 		next := davsync.Config{Passphrase: c.Passphrase, Keys: c.Keys, Agents: c.Agents, Library: c.Library, Memory: c.Memory, Usage: c.Usage, SignIns: c.SignIns, SignInsExcept: c.SignInsExcept, SignInsPark: c.SignInsPark, AgentFiles: c.AgentFiles, ProviderSettingsHere: c.ProviderSettingsHere,
 			Providers: c.Providers, Settings: c.Settings, Profiles: c.Profiles}
 		if o, ok := c.Kept(k.name); ok { // its server, as it was kept when sync moved from it
-			next.URL, next.User, next.Endpoint, next.Region, next.PathStyle, next.Branch = o.URL, o.User, o.Endpoint, o.Region, o.PathStyle, o.Branch
+			next.URL, next.User, next.Endpoint, next.Region, next.PathStyle, next.UserAgent, next.Branch = o.URL, o.User, o.Endpoint, o.Region, o.PathStyle, o.UserAgent, o.Branch
 			next.GitName, next.GitEmail = o.GitName, o.GitEmail
 		}
 		c = next
@@ -586,6 +629,8 @@ func syncSet(k syncKind, args []string, on bool) error {
 			c.URL = v
 		case key == "user" && k.cmd == "webdav", key == "access-key-id" && k.cmd == "s3":
 			c.User = v
+		case key == "user-agent" && (k.cmd == "s3" || k.cmd == "webdav"): // none: Go's own again
+			c.UserAgent = v
 		case key == "branch" && k.cmd == "github":
 			c.Branch = v
 		case key == "commit-as" && k.cmd == "github": // "name <email>", or default
@@ -661,7 +706,7 @@ func syncSet(k syncKind, args []string, on bool) error {
 				c.Library = &yes
 			}
 		case k.cmd == "s3":
-			return fmt.Errorf("unknown field %q (address, bucket, prefix, endpoint, region, access-key-id, secret, passphrase, path-style, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
+			return fmt.Errorf("unknown field %q (address, bucket, prefix, endpoint, region, access-key-id, secret, passphrase, path-style, user-agent, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
 		case k.cmd == "azure":
 			return fmt.Errorf("unknown field %q (address, prefix, endpoint, secret, passphrase, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
 		case k.cmd == "drive":
@@ -669,7 +714,7 @@ func syncSet(k syncKind, args []string, on bool) error {
 		case k.cmd == "github":
 			return fmt.Errorf("unknown field %q (address, branch, commit-as, token, passphrase, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
 		default:
-			return fmt.Errorf("unknown field %q (address, user, password, passphrase, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
+			return fmt.Errorf("unknown field %q (address, user, password, passphrase, user-agent, providers, settings, profiles, keys, agents, library, skills, mcp, memory, usage, sign-ins, sign-ins-except, sign-ins-park, agent-settings, provider-settings-here)", key)
 		}
 	}
 	if k.cmd == "drive" { // the account signed in with, and the folder
@@ -911,6 +956,9 @@ func syncShow(k syncKind) error {
 		if v.PathStyle {
 			who = append(who, "path-style")
 		}
+		if v.UserAgent != "" {
+			who = append(who, "User-Agent "+v.UserAgent)
+		}
 		if v.User != "" {
 			who = append(who, "access key "+v.User)
 		}
@@ -946,6 +994,9 @@ func syncShow(k syncKind) error {
 	} else {
 		if v.User != "" {
 			who = append(who, v.User)
+		}
+		if v.UserAgent != "" {
+			who = append(who, "User-Agent "+v.UserAgent)
 		}
 		if v.PasswordSet {
 			who = append(who, "password saved")
@@ -1021,14 +1072,14 @@ func syncShow(k syncKind) error {
 
 	switch {
 	case v.Error != "":
-		fmt.Println("  couldn't sync:", v.Error)
+		fmt.Println("  couldn't sync:", v.Error+userAgentHow(v.Error))
 	case v.Last.IsZero():
 		fmt.Println("  " + muted.Render("not synced yet"))
 	default:
 		fmt.Println(" ", green.Render("✓"), "synced", syncWhen(v.Last))
 	}
 	if v.UsageError != "" {
-		fmt.Println("  couldn't share usage:", v.UsageError)
+		fmt.Println("  couldn't share usage:", v.UsageError+userAgentHow(v.UsageError))
 	}
 	if len(v.SignIn) > 0 {
 		fmt.Println("  synced settings use these, not signed in on this computer (sync carries settings, not sign-ins, unless sign-ins=yes; to use one here: magpie accounts add <id>):", strings.Join(v.SignIn, ", "))
@@ -1063,15 +1114,40 @@ func syncShow(k syncKind) error {
 	if v.FollowServer {
 		fmt.Println("  follows the server: takes its setup, sends none of its own (magpie " + cmd + " follow off syncs both ways)")
 	}
+	every := fmtSyncAutoEvery(v.Auto)
 	switch {
 	case v.Auto == 0:
 		fmt.Println(muted.Render("  Syncs only when asked: magpie " + cmd + " now syncs once (magpie " + cmd + " auto 3 syncs by itself again)"))
 	case !gateway.Running():
-		fmt.Println(muted.Render(fmt.Sprintf("  No gateway runs here: nothing syncs by itself until one does (the app, magpie web or magpie serve), every %d minutes; magpie %s now syncs once", v.Auto, cmd)))
+		fmt.Println(muted.Render(fmt.Sprintf("  No gateway runs here: nothing syncs by itself until one does (the app, magpie web or magpie serve), every %s; magpie %s now syncs once", every, cmd)))
 	default:
-		fmt.Println(muted.Render(fmt.Sprintf("  Syncs by itself every %d minutes (magpie %s auto changes it)", v.Auto, cmd)))
+		fmt.Println(muted.Render(fmt.Sprintf("  Syncs by itself every %s (magpie %s auto changes it)", every, cmd)))
 	}
 	return nil
+}
+
+func parseSyncAutoArg(raw string) (int, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "off" {
+		return davsync.Manual, true
+	}
+	if h, ok := strings.CutSuffix(s, "h"); ok {
+		n, err := strconv.Atoi(h)
+		return n * 60, err == nil && n > 0
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil
+}
+
+func fmtSyncAutoEvery(minutes int) string {
+	switch {
+	case minutes == 60:
+		return "1 hour"
+	case minutes > 60 && minutes%60 == 0:
+		return fmt.Sprintf("%d hours", minutes/60)
+	default:
+		return fmt.Sprintf("%d minutes", minutes)
+	}
 }
 
 func syncWhen(t time.Time) string {

@@ -55,11 +55,11 @@ const toolLoopWho = "Tool loop stopped"
 
 // toolResultMarks are what each API's tool result is written with, for a
 // body with fewer than toolLoopRepeats of them to be let by unparsed.
-var toolResultMarks = map[provider.Protocol][][]byte{
-	provider.Responses: {[]byte(`_output"`)}, // function_call_output, custom_tool_call_output, …
-	provider.Chat:      {[]byte(`"tool_call_id"`)},
-	provider.Anthropic: {[]byte(`"tool_result"`)},
-	provider.Gemini:    {[]byte(`"functionResponse"`), []byte(`"function_response"`)},
+var toolResultMarks = map[provider.Protocol][]string{
+	provider.Responses: {`_output"`}, // function_call_output, custom_tool_call_output, …
+	provider.Chat:      {`"tool_call_id"`},
+	provider.Anthropic: {`"tool_result"`},
+	provider.Gemini:    {`"functionResponse"`, `"function_response"`},
 }
 
 // toolLoopGuard is body as r goes on, with the model told of the tool
@@ -82,6 +82,7 @@ func (s *Server) toolLoopGuard(w http.ResponseWriter, r *http.Request, from prov
 		// model was told first
 	}
 	why := loop.why()
+	req.startAlone = readsStartAlone(r)
 	s.answeredHere(r, from, body, toolLoopWho, why, func() {
 		writeLocalText(w, from, req, loop.notice(conversationLang(from, body)))
 	})
@@ -118,7 +119,7 @@ func loopIn(from provider.Protocol, body []byte) (_ *Request, _ toolLoop, ok boo
 func mayLoop(from provider.Protocol, body []byte) bool {
 	n := 0
 	for _, m := range toolResultMarks[from] {
-		n += bytes.Count(body, m)
+		n += bodyCount(body, m, toolLoopRepeats-n)
 	}
 	return n >= toolLoopRepeats
 }
@@ -200,6 +201,28 @@ func tailOfIn(from provider.Protocol, body []byte, keep int, bare bool) (_ []byt
 	if !list.IsArray() || list.Index <= 0 {
 		return body, true
 	}
+	head, rest := body[:list.Index], body[list.Index+len(list.Raw):]
+	if bare {
+		head, rest = append(append([]byte(`{"`), conversationKey[from]...), `":`...), []byte("}")
+	}
+	talk := body[list.Index : list.Index+len(list.Raw)]
+	if ends, ok := talkEndsOf(talk); ok {
+		n := ends.len()
+		if n <= keep {
+			return body, true
+		}
+		out := make([]byte, 0, len(head)+len(talk)-ends.at(n-keep-1)+2+len(rest))
+		out = append(append(out, head...), '[')
+		ends.each(talk, n-keep, func(el []byte) bool {
+			if out[len(out)-1] != '[' {
+				out = append(out, ',')
+			}
+			out = append(out, el...)
+			return true
+		})
+		out = append(out, ']')
+		return append(out, rest...), false
+	}
 	// the newest tailItems items, in a ring: a list of every item was
 	// some 90 KB a 1,000-item Codex input, made on every agent turn
 	type item struct {
@@ -218,10 +241,6 @@ func tailOfIn(from provider.Protocol, body []byte, keep int, bare bool) (_ []byt
 	}
 	first, last := ring[n%keep], ring[(n-1)%keep]
 	items := last.index + len(last.raw) - first.index + 2
-	head, rest := body[:list.Index], body[list.Index+len(list.Raw):]
-	if bare {
-		head, rest = append(append([]byte(`{"`), conversationKey[from]...), `":`...), []byte("}")
-	}
 	// a slice made to its size, not a bytes.Buffer: under -race the
 	// Buffer's Grow allocates its slice twice
 	out := make([]byte, 0, len(head)+items+len(rest))
@@ -240,8 +259,9 @@ func tailOfIn(from provider.Protocol, body []byte, keep int, bare bool) (_ []byt
 // toolLoop is a conversation's newest exchange and how many turns in a row
 // it was made.
 type toolLoop struct {
-	calls []Part // the turn's calls, for the notice to name
-	turns int
+	calls   []Part // the turn's calls, for the notice to name
+	turns   int
+	refusal string
 }
 
 // toolLoopOf is the loop msgs end in, when their last toolLoopRepeats
@@ -257,7 +277,34 @@ func toolLoopOf(msgs []Message) (toolLoop, bool) {
 	if n < toolLoopRepeats {
 		return toolLoop{}, false
 	}
-	return toolLoop{calls: last.calls, turns: n}, true
+	return toolLoop{calls: last.calls, turns: n, refusal: toolRefusal(last.calls, runs[len(runs)-1].parts)}, true
+}
+
+var customToolName = lazyre.New(`^[a-zA-Z0-9_-]+$`)
+
+// Codex can refuse a custom tool in plain text, without an error flag
+// (#7099). Only after finding a loop, recognize the complete diagnostic
+// for a call in its newest turn. Never quote a snippet of arbitrary
+// output in the log or in a reply the agent can send on its next turn.
+func toolRefusal(calls, said []Part) string {
+	const prefix = "unsupported custom tool call: "
+	for _, p := range said {
+		if p.Kind != ToolResult || p.CallID == "" || len(p.Images) != 0 || len(p.Audio) != 0 {
+			continue
+		}
+		name, ok := strings.CutPrefix(p.Text, prefix)
+		if !ok || name == "" || len(name) > 64 || !customToolName.MatchString(name) {
+			continue
+		}
+		// A function call to exec_command can carry the refusal
+		// of exec too, as in the original #7099 regression test.
+		for _, c := range calls {
+			if c.ID == p.CallID && (name == c.Name || name == "exec" && c.Name == "exec_command") {
+				return prefix + name
+			}
+		}
+	}
+	return ""
 }
 
 // mayRepeat is false when msgs, a conversation's newest items, end in two
@@ -609,6 +656,9 @@ func (l toolLoop) called() string {
 
 // why is what the Routing, Usage and Sessions views say of the turn.
 func (l toolLoop) why() string {
+	if l.refusal != "" {
+		return fmt.Sprintf("tool loop: the client refused the call %d turns in a row (%s; %s); answered by magpie, sent nowhere", l.turns, l.refusal, l.called())
+	}
 	return fmt.Sprintf("tool loop: the same tool call got the same result %d turns in a row (%s); answered by magpie, sent nowhere", l.turns, l.called())
 }
 
@@ -618,11 +668,22 @@ func (l toolLoop) why() string {
 // named as the GUI in that language names it (Korean, which the GUI
 // hasn't, as English does).
 func (l toolLoop) notice(lang string) string {
-	f, ok := toolLoopNotices[lang]
-	if !ok {
-		f = toolLoopNotices[langEN]
+	if _, ok := toolLoopNotices[lang]; !ok {
+		lang = langEN
 	}
-	return fmt.Sprintf(f, l.turns, l.called())
+	if l.refusal != "" {
+		return fmt.Sprintf(toolRefusalNotices[lang], l.turns, l.refusal, l.called())
+	}
+	return fmt.Sprintf(toolLoopNotices[lang], l.turns, l.called())
+}
+
+var toolRefusalNotices = map[string]string{
+	langEN:   "This turn was stopped before it reached the model. The client refused the same tool call %d times in a row: %s (%s). Ask the agent to use a tool the client supports.",
+	langZH:   "这一轮在发给模型之前已被停止。客户端拒绝了同一个工具调用，连续 %d 次返回同一错误：%s（%s）。请让 Agent 改用客户端支持的工具。",
+	langZHTW: "這一輪在送給模型之前已被停止。用戶端拒絕了同一個工具呼叫，連續 %d 次傳回相同的錯誤：%s（%s）。請讓 Agent 改用用戶端支援的工具。",
+	langJA:   "このターンはモデルに送る前に止めました。クライアントが同じツール呼び出しを %d 回続けて拒否しました：%s（%s）。クライアントが対応するツールを使うようエージェントに伝えてください。",
+	langKO:   "이 turn은 모델에 보내기 전에 중단했어요. 클라이언트가 같은 툴콜을 %d번 연속으로 거부했어요: %s (%s). 에이전트에게 클라이언트가 지원하는 툴을 사용해 달라고 해 주세요.",
+	langDE:   "Dieser Zug wurde angehalten, bevor er das Modell erreichte. Der Client hat denselben Tool-Aufruf %d-mal hintereinander abgelehnt: %s (%s). Bitte den Agenten, ein vom Client unterstütztes Tool zu verwenden.",
 }
 
 // toolLoopNotices are the notice in each language, given the turns and
