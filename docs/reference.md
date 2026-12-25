@@ -3446,8 +3446,14 @@ models are named `provider/model`.
   placeholder.
 - Every reply names who answered in `X-Magpie-Provider` (the provider)
   and `X-Magpie-Model` (`provider/model`), and so does the usage log. A
+  conversation's reply, a stream too, also says its route's id in
+  `X-Magpie-Route`: once the reply is over,
+  `GET /v1/magpie/usage/requests?period=last:24h&route=<id>` has a row for
+  each of its tries, with its tokens and its `cost` in US dollars
+  (`priced` is false when no price is known), and
+  `GET /v1/magpie/route?id=<id>` the tries themselves. A
   caller with a gateway key, or from another computer, isn't told: its
-  replies carry neither, nor a vendor's names for your organization or
+  replies carry none of the three, nor a vendor's names for your organization or
   account (`Openai-Organization`, `Anthropic-Organization-Id`). Its
   `/v1/models` gives each model in the fields clients read alone (`id`,
   `object`, `created`, `owned_by`, `display_name` and `name`, the window, reply
@@ -4695,7 +4701,9 @@ make release-linux    # dist/: the Linux app for this machine's arch
 
 The release targets and `make app` pack the UI's files into one zip first
 (`make assets-pack`, `build/assetpack`; embedded by `-tags packedassets`),
-which takes about 6 MB off each binary, and gzip the JSON snapshots the
+which takes about 6 MB off each binary, and writes the page's scripts in
+ASCII (`internal/jsascii`: WebKit keeps a script with one character past
+Latin-1 at two bytes a character for as long as a window is open), and gzip the JSON snapshots the
 library's market and Codex's catalog ship with (`build/datapack`), about
 0.9 MB more. The chat page's zip goes in with its text as Zstandard and
 without the KaTeX .woff and .ttf fonts no browser loads beside their .woff2

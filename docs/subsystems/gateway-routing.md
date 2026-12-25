@@ -2000,11 +2000,14 @@ request as it arrives.
 
 `GET /v1/magpie/route?id=<route>[&at=<unix seconds>]` answers one route
 by its id, for the Routing page of a magpie that sent this one the request
-(enocxzlw on X: show the routing behind a Remote magpie). A reply to
-another magpie (`magpieAsks`) says its route's id in `X-Magpie-Route`
+(enocxzlw on X: show the routing behind a Remote magpie). A reply says its
+route's id in `X-Magpie-Route`
 (`routeHeader` in [`remote_route.go`](../../internal/gateway/remote_route.go)),
-beside `X-Magpie-Model`; `routingUntold` takes it off a reply to any other
-shared caller. The asking magpie's Remote magpie try keeps the member, the
+beside `X-Magpie-Model`; `routingUntold` takes it off a reply to a
+shared caller that isn't another magpie (`magpieAsks`). An agent on this
+computer finds the request's rows by it, `cost` among them, in
+`GET /v1/magpie/usage/requests?route=<id>` (FremontDango on Discord): the
+cost is known only once the reply is over, so no header can say it. The asking magpie's Remote magpie try keeps the member, the
 id and the fingerprint of the key it went with (`Try.Remote`, `heardThere`,
 `provider.KeyID`; never the secret), and its Routing page's "Routing there"
 asks through `GET /api/gateway/remote-route?provider=&key=&route=&at=`
@@ -2029,7 +2032,7 @@ A failed read is never an empty routing. A magpie before route ids sends
 no `X-Magpie-Route`, and the page shows the member it named alone, with no
 fold. Only conversation tries carry it: embeddings, images, video and
 decision requests don't. `TestRemoteMagpieRouteThere`,
-`TestRouteHeaderOnlyToMagpie`, `TestRemoteMagpieRouteOlder` and
+`TestRouteHeaderFindsTheRequest`, `TestRemoteMagpieRouteOlder` and
 `TestAskRemoteRoute`; `routing-remote-there.test.cjs`.
 
 The same answer says why a request went where it did (#10922, Arobotmaster;
@@ -4325,7 +4328,10 @@ run, the run's events gain an empty `KStart`, which begins the reply
 quiet, for up to `translatedQuietLongest`. The client gets the protocol's
 own pings, held like any frames-only stream (`holdLead`). The run's own
 start, later, adds its usage. A failure in the first minute is still a
-status. The gain is bounded: Claude Code 2.1.316 turns every 10s with
+status. One after it is told in the stream, but for a message of words the
+interactive mode didn't take: that is asked again as `claude -p` in the
+same stream, once
+([Claude subscription bridge](claude-subscription-bridge.md)). The gain is bounded: Claude Code 2.1.316 turns every 10s with
 bytes into a ping of its own and counts 30 pings in a row, so a stream of
 pings and comments alone ends 600s after its last other event. The
 reply's start goes out when the hold lets it go, about 4 minutes in, and
@@ -7342,7 +7348,11 @@ text already masked.
   `keepRetry`; a magpie is told it where a shared caller isn't,
   `routingUntold`). `passing` doesn't retry it on the same remote, and
   patience doesn't put it in its next round (`routedThere`): the remote's
-  own retries and patience had their turn. This magpie's other members
+  own retries and patience had their turn. A Claude subscription's try
+  that was asked again as `claude -p` in the client's open stream, and
+  failed there too, is left out the same way (`askedInFull`, which is
+  either of the two; `askedTwiceHeader` never leaves this magpie). This
+  magpie's other members
   are still asked, and a remote that can't be reached, or refuses before
   routing, can still be asked again unless it sends `X-Should-Retry: false`.
   A remote key at its session cap (#10166) refuses a new conversation this
